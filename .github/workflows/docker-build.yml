@@ -1,0 +1,169 @@
+# CI：Docker 镜像构建 + 推送 GitHub Container Registry（GHCR）（多阶段构建 + BuildKit 层缓存）
+#
+# 触发：main 分支 push（镜像相关路径）或任意 PR
+#   - push 到 main：构建并推送「应用-only（Dockerfile.app）」与「单体 all-in-one（Dockerfile）」
+#   - PR：只构建验证（不推送），防止坏镜像进入发布链
+# 🔴 2026-09-28：**原 `test` job（`pytest tests/api`）已删除**。公开库口径改为「生产发布版」，
+#    `tests/` 整体不进公开仓 ⇒ 无测试可跑；若留着，pytest 会返回 5（no tests ran）
+#    ⇒ `build` 的 `needs: test` 不满足 ⇒ **镜像不构建**（正是 `R-0121` 的事故形态）。
+#    ⚠️ 随 test job 一并消失的还有两道 alembic 前置门（`upgrade head` + `check`，后者能抓
+#      「迁移与模型不同步」）。要恢复这道质量门又不引入测试套件，做法 = 在下面 `build` job
+#      里加 `services.postgres`（`pgvector/pgvector:pg18`）+ 三步：
+#      `pip install -r requirements.txt` → `python -m alembic upgrade head` → `python -m alembic check`。
+#
+# ⚠️ 本文件是**开源侧覆盖版**（源：dev 仓 scripts/public/overrides/docker-build.yml）：
+#    公开仓库**不**发私有镜像仓库（阿里云 ACR）的登录与推送 ——
+#      · 开源使用者没有该私有仓库的凭据，登录步骤必然失败（实测 docker/login-action
+#        报 `Username and password required`，09-14 起连续 3 次把公开仓 build job 打红）；
+#      · 其地址（含账号 ID）属于作者私有资源，不应出现在公开仓库。
+#    公开侧只推 GHCR（用内置 GITHUB_TOKEN，无需任何额外 Secret）。
+#
+# 所需 Secret：无
+#
+# 拉取方式：
+#   docker pull ghcr.io/putaomeiyoupi/integrarail:allinone
+#
+# ⚠️ 与 dev 仓同名文件的**差异清单**（同步时对照，勿把私有侧的东西带进来）：
+#    · 无 `test` job（公开仓没有 tests/）；
+#    · 无 ACR 登录 step 与 ACR 的 tags 行；
+#    · 镜像名是 `integrarail`（dev 仓是 `sunshinerose`）；
+#    · 主分支是 `main`（dev 仓是 `master`）。
+#    ⇒ 除这四点外，2026-10-22 的性能优化（并发去重 / vtag 独立 job / 两镜像并行）**已同步**。
+
+name: Docker Build
+
+on:
+  push:
+    branches: [main]
+    # 打 `v*` Tag 也要触发：GitHub 官方明确「Path filters are not evaluated for pushes of tags」
+    # ⇒ tag push 不受下面 `paths` 过滤影响，命中本行即触发。
+    tags: ['v*']
+    paths:
+      - 'app/**'
+      - 'frontend/**'
+      - 'migrations/**'
+      - 'requirements*.txt'
+      - 'Dockerfile*'
+      - 'entrypoint.sh'
+      - '.dockerignore'
+      - '.github/workflows/docker-build.yml'
+  pull_request:
+
+# 并发去重（2026-10-22 从 dev 仓同步）：「先推 main 再推 tag」是**同一个 commit**
+#   ⇒ 会创建两个 run、各跑一整条流水线 ⇒ 用 `github.sha` 作 group 让后到的取消先到的。
+#   ⚠️ 不能用 `github.ref`（tag 与分支是不同组，去不掉这对重复），也不能用固定串
+#      （那会把连续两个不同 commit 的验证也取消掉）。
+concurrency:
+  group: docker-build-${{ github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # 版本 tag 计算独立成 job（2026-10-22 同步自 dev 仓）：两个镜像 job 共用同一份 outputs，
+  # 各算一次就要复制脚本且极易漂移。本 job 不需要 checkout，只读写环境变量。
+  vtag:
+    name: Compute version tags
+    runs-on: ubuntu-latest
+    outputs:
+      ghcr_app: ${{ steps.v.outputs.ghcr_app }}
+      ghcr_all: ${{ steps.v.outputs.ghcr_all }}
+    steps:
+      # 版本 tag：打 `v*` Tag 时额外产出语义化版本 tag（`<version>` / `<major>.<minor>` / `<major>`），
+      # 便于使用者锁定「某个版本对应哪份镜像」并在回滚时拿到确定坐标。
+      # 🔴 本仓库 app 与 allinone **共用同一个镜像名**（`ghcr.io/<owner>/integrarail`），只靠 tag 区分
+      #   ⇒ 版本 tag **必须带镜像后缀**（`:1.0.0-app` / `:1.0.0-allinone`），
+      #   否则两个构建会**互相覆盖**同一个 `:1.0.0`（后推的赢，先推的那个镜像就丢了）。
+      # ⚠️ 本 step 刻意不加 `if:` —— 用 step 级 `if` 跳过时 outputs 是**未定义**（不是空串）；
+      #    改为脚本内提前 `exit 0`，保证 outputs **总有定义**，下面 `tags:` 里那两行随之展开为空行。
+      # 预发布（形如 `1.0.0-rc.1`）只推精确版本一档，避免算出 `1.0.0-rc` 这种畸形 tag。
+      - name: Compute version tags (v* tag pushes only)
+        id: v
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" != "tag" ] || [[ "${GITHUB_REF_NAME}" != v* ]]; then
+            {
+              echo "ghcr_app="
+              echo "ghcr_all="
+            } >> "$GITHUB_OUTPUT"
+            echo "非 v* Tag 事件（ref_type=${GITHUB_REF_TYPE} ref=${GITHUB_REF_NAME}）⇒ 不追加版本 tag"
+            exit 0
+          fi
+          V="${GITHUB_REF_NAME#v}"
+          GHCR="ghcr.io/putaomeiyoupi/integrarail"
+          if [[ "$V" == *-* ]]; then TS=("$V"); else TS=("$V" "${V%.*}" "${V%%.*}"); fi
+          {
+            echo "ghcr_app<<__E1__"; for T in "${TS[@]}"; do echo "${GHCR}:${T}-app";      done; echo "__E1__"
+            echo "ghcr_all<<__E2__"; for T in "${TS[@]}"; do echo "${GHCR}:${T}-allinone"; done; echo "__E2__"
+          } >> "$GITHUB_OUTPUT"
+          echo "额外版本 tag（${#TS[@]} 档）：$(IFS=' '; echo "${TS[*]}")"
+
+  # 2026-10-22：原「一个 build job 串行推两个镜像」拆成两个 **并行** job（dev 仓同步）。
+  # ⚠️ gha 缓存加 `scope`：并行后两个 job 必须分开存 BuildKit 缓存，否则互相覆盖。
+  build-app:
+    name: Build and push app image (Dockerfile.app)
+    needs: vtag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # provenance/sbom=false：不附加 buildx 默认生成的 OCI attestation manifest，兼容性更好
+      - name: Build and push app image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.app
+          push: ${{ github.event_name == 'push' }}
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/putaomeiyoupi/integrarail:app
+            ${{ needs.vtag.outputs.ghcr_app }}
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,scope=app,mode=max
+
+  build-allinone:
+    name: Build and push all-in-one image (Dockerfile)
+    needs: vtag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push all-in-one image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: ${{ github.event_name == 'push' }}
+          provenance: false
+          sbom: false
+          tags: |
+            ghcr.io/putaomeiyoupi/integrarail:allinone
+            ${{ needs.vtag.outputs.ghcr_all }}
+          cache-from: type=gha,scope=allinone
+          cache-to: type=gha,scope=allinone,mode=max

@@ -1,0 +1,306 @@
+<view class="page" wx:if="{{contract}}">
+  <!-- 合同头 -->
+  <view class="card">
+    <view class="card-title">{{contract.contract_no}}</view>
+    <view class="row"><text class="k">合同外部编号</text><text class="v">{{contract.external_no || '—'}}</text></view>
+    <view class="row"><text class="k">客户</text><text class="v">{{contract.customer_name || '—'}}</text></view>
+    <view class="row"><text class="k">状态</text><text class="v"><text class="tag {{contract.statusClass}}">{{contract.statusText}}</text></text></view>
+    <view class="row"><text class="k">签约日期</text><text class="v">{{contract.signDate}}</text></view>
+    <view class="row"><text class="k">税率</text><text class="v">{{contract.taxRateText}}</text></view>
+    <view class="row"><text class="k">合同总额</text><text class="v amt">{{contract.amountText}}</text></view>
+    <view class="row" wx:if="{{contract.remark}}"><text class="k">备注</text><text class="v">{{contract.remark}}</text></view>
+  </view>
+
+  <!-- 金额汇总（对齐 Web 端合同详情口径） -->
+  <view class="card">
+    <view class="card-title">金额汇总</view>
+    <view class="kv-grid">
+      <view class="kv-cell"><text class="kv-k">已下单金额</text><text class="kv-v">{{contract.orderedAmountText}}</text></view>
+      <view class="kv-cell"><text class="kv-k">已计价金额</text><text class="kv-v">{{contract.pricedAmountText}}</text></view>
+      <view class="kv-cell"><text class="kv-k">已申请金额</text><text class="kv-v">{{contract.appliedAmountText}}</text></view>
+      <view class="kv-cell"><text class="kv-k">已收款金额</text><text class="kv-v">{{contract.receivedAmountText}}</text></view>
+    </view>
+  </view>
+
+  <!-- 分段 -->
+  <view class="seg">
+    <view class="seg-item {{tab==='items'?'on':''}}" data-t="items" bindtap="switchTab">物资明细</view>
+    <view class="seg-item {{tab==='order'?'on':''}}" data-t="order" bindtap="switchTab">下单</view>
+    <view class="seg-item {{tab==='arrive'?'on':''}}" data-t="arrive" bindtap="switchTab">到货</view>
+    <view class="seg-item {{tab==='transfer'?'on':''}}" data-t="transfer" bindtap="switchTab">移交</view>
+  </view>
+
+  <!-- 明细 -->
+  <block wx:if="{{tab==='items'}}">
+    <!-- 引导条：默认落在明细 tab，而照片挂在到货/移交记录上，不给提示就会被认为「没有这功能」 -->
+    <view class="att-tip" bindtap="goVoucher">
+      <text>现场照片挂在「到货 / 移交」记录上</text>
+      <text class="att-tip-go">去查看 ›</text>
+    </view>
+    <view class="search-bar">
+      <input class="search-input" placeholder="搜索物资名称 / 规格 / 编码" value="{{searchKey}}" bindinput="onSearchInput" confirm-type="search" />
+      <view wx:if="{{searchKey}}" class="search-clear" bindtap="clearSearch">✕</view>
+    </view>
+    <view wx:if="{{items.length===0}}" class="empty">暂无明细</view>
+    <block wx:elif="{{filteredItems.length===0}}">
+      <view class="empty">未找到匹配的物资</view>
+    </block>
+    <view wx:for="{{filteredItems}}" wx:key="id" class="card">
+      <view class="card-title">{{item.name}} <text class="muted">{{item.material_code || ''}}</text></view>
+      <view class="row"><text class="k">规格</text><text class="v">{{item.spec || '—'}}</text></view>
+      <view class="row"><text class="k">数量 / 单位</text><text class="v">{{item.plannedText}}</text></view>
+      <view class="row"><text class="k">单价</text><text class="v">{{item.priceText}}</text></view>
+      <view class="row"><text class="k">行金额</text><text class="v">{{item.amountText}}</text></view>
+      <view class="row"><text class="k">已下单/到货/移交/已计价</text><text class="v">{{item.deliveredText}} / {{item.arrivedText}} / {{item.transferredText}} / {{item.pricedText}}</text></view>
+    </view>
+  </block>
+
+  <!-- 下单 -->
+  <block wx:elif="{{tab==='order'}}">
+    <view class="btn-row" wx:if="{{canWrite}}">
+      <button class="btn-ghost" style="flex:1" bindtap="openOrder">+ 下单</button>
+    </view>
+    <view wx:if="{{orders.length===0}}" class="empty">暂无下单记录</view>
+    <view wx:for="{{orders}}" wx:key="id" id="row-orders-{{item.id}}" class="card {{item.hl ? 'card-hl' : ''}}">
+      <view class="card-title">{{item.shipment_no}} <text class="tag tag-open">{{item.kindText}}</text></view>
+      <view class="row"><text class="k">物资编码</text><text class="v">{{item.material_code || '—'}}</text></view>
+      <view class="row"><text class="k">数量</text><text class="v">{{item.qtyText}}</text></view>
+      <view class="row"><text class="k">日期</text><text class="v">{{item.dateText}}</text></view>
+      <view class="row" wx:if="{{item.order_no}}"><text class="k">对应下单单号</text><text class="v">{{item.order_no}}</text></view>
+    </view>
+  </block>
+
+  <!-- 到货 -->
+  <block wx:elif="{{tab==='arrive'}}">
+    <view class="btn-row" wx:if="{{canWrite}}">
+      <button class="btn-ghost" style="flex:1" bindtap="openArrival">+ 到货</button>
+    </view>
+    <view wx:if="{{arrivals.length===0}}" class="empty">暂无到货记录</view>
+    <view wx:for="{{arrivals}}" wx:key="id" id="row-arrivals-{{item.id}}" class="card {{item.hl ? 'card-hl' : ''}}">
+      <view class="card-title">{{item.shipment_no}} <text class="tag tag-open">{{item.kindText}}</text></view>
+      <view class="row"><text class="k">物资编码</text><text class="v">{{item.material_code || '—'}}</text></view>
+      <view class="row"><text class="k">数量</text><text class="v">{{item.qtyText}}</text></view>
+      <view class="row"><text class="k">日期</text><text class="v">{{item.dateText}}</text></view>
+      <view class="row" wx:if="{{item.order_no}}"><text class="k">对应下单单号</text><text class="v">{{item.order_no}}</text></view>
+      <view class="row" wx:if="{{item.serial_numbers}}"><text class="k">序列号</text><text class="v" user-select>{{item.serial_numbers}}</text></view>
+      <!-- 现场照片（2026-10-25）：懒加载 —— 默认不请求，展开才拉，避免几十条记录各发一次请求 -->
+      <view class="att-block">
+        <view class="att-head" data-list="arrivals" data-id="{{item.id}}" data-owner-type="supply_shipment" bindtap="toggleAtt">
+          <text class="att-head-title">{{item.attLoaded && item.attachments.length ? '现场照片 · ' + item.attachments.length : '现场照片'}}</text>
+          <text class="att-head-go">{{item.attLoaded && item.attOpen ? '收起' : '查看'}}</text>
+        </view>
+        <block wx:if="{{item.attOpen}}">
+          <view wx:if="{{!item.attachments.length && canWrite}}" class="att-empty">暂无现场照片，点下方「+ 拍照 / 选照片」补充</view>
+          <view wx:elif="{{!item.attachments.length}}" class="att-empty">暂无现场照片</view>
+          <view wx:for="{{item.attachments}}" wx:for-item="att" wx:for-index="ai" wx:key="id"
+                class="att-row" data-list="arrivals" data-id="{{item.id}}" data-ai="{{ai}}" bindtap="openAtt">
+            <text class="att-kind">{{att.kindText}}</text>
+            <text class="att-name">{{att.name}}</text>
+            <text class="att-size">{{att.sizeText}}</text>
+          </view>
+          <view wx:if="{{canWrite}}" class="att-add" data-list="arrivals" data-id="{{item.id}}" data-owner-type="supply_shipment" bindtap="addAtt">+ 拍照 / 选照片</view>
+        </block>
+      </view>
+    </view>
+  </block>
+
+  <!-- 移交 -->
+  <block wx:elif="{{tab==='transfer'}}">
+    <view class="btn-row" wx:if="{{canWrite}}">
+      <button class="btn-ghost" bindtap="openTransfer">+ 移交</button>
+    </view>
+    <view wx:if="{{transfers.length===0}}" class="empty">暂无记录</view>
+    <view wx:for="{{transfers}}" wx:key="id" id="row-transfers-{{item.id}}" class="card {{item.hl ? 'card-hl' : ''}}">
+      <view class="card-title">{{item.transfer_no || ('移交#' + item.id)}}</view>
+      <view class="row"><text class="k">数量</text><text class="v">{{item.qtyText}}</text></view>
+      <view class="row"><text class="k">日期</text><text class="v">{{item.dateText}}</text></view>
+      <!-- §4.7：to_display 是 v3 地址簿字段（0116 已删列），后端 TransferRecordRead 只返回 to_warehouse_name -->
+      <view class="row"><text class="k">源仓 → 目标</text><text class="v">{{item.from_warehouse_name || '—'}} → {{item.to_warehouse_name || '—'}}</text></view>
+      <view class="row" wx:if="{{item.handler}}"><text class="k">经手人</text><text class="v">{{item.handler}}</text></view>
+      <view class="att-block">
+        <view class="att-head" data-list="transfers" data-id="{{item.id}}" data-owner-type="supply_transfer" bindtap="toggleAtt">
+          <text class="att-head-title">{{item.attLoaded && item.attachments.length ? '交接凭证 · ' + item.attachments.length : '交接凭证'}}</text>
+          <text class="att-head-go">{{item.attLoaded && item.attOpen ? '收起' : '查看'}}</text>
+        </view>
+        <block wx:if="{{item.attOpen}}">
+          <view wx:if="{{!item.attachments.length && canWrite}}" class="att-empty">暂无交接凭证，点下方「+ 拍照 / 选照片」补充</view>
+          <view wx:elif="{{!item.attachments.length}}" class="att-empty">暂无交接凭证</view>
+          <view wx:for="{{item.attachments}}" wx:for-item="att" wx:for-index="ai" wx:key="id"
+                class="att-row" data-list="transfers" data-id="{{item.id}}" data-ai="{{ai}}" bindtap="openAtt">
+            <text class="att-kind">{{att.kindText}}</text>
+            <text class="att-name">{{att.name}}</text>
+            <text class="att-size">{{att.sizeText}}</text>
+          </view>
+          <view wx:if="{{canWrite}}" class="att-add" data-list="transfers" data-id="{{item.id}}" data-owner-type="supply_transfer" bindtap="addAtt">+ 拍照 / 选照片</view>
+        </block>
+      </view>
+    </view>
+  </block>
+
+</view>
+
+<!-- 供货下单弹层 -->
+<view wx:if="{{showOrder}}" class="mask" bindtap="closeSheet"></view>
+<view wx:if="{{showOrder}}" class="sheet">
+  <view class="sheet-title">下单跟踪</view>
+  <view class="field"><label class="req">物资</label>
+    <picker range="{{materialOptions}}" range-key="label" value="{{orderForm.itemIndex}}" bindchange="onOrderItem">
+      <view class="picker-val">{{materialOptions[orderForm.itemIndex].label}}</view>
+    </picker>
+  </view>
+  <view class="field"><label>对应采购合同</label>
+    <picker range="{{purchaseOptions}}" range-key="label" value="{{orderForm.pIndex}}" bindchange="onOrderPItem">
+      <view class="picker-val {{orderForm.purchase_item_id ? '' : 'placeholder'}}">{{orderForm.pLabel || '不选择（仅供货下单）'}}</view>
+    </picker>
+  </view>
+  <view class="field"><label class="req">目的仓（我方仓或客户仓）</label>
+    <picker range="{{whOptions}}" range-key="label" value="{{orderForm.whIndex}}" bindchange="onOrderWh">
+      <view class="picker-val {{orderForm.from_warehouse_id ? '' : 'placeholder'}}">{{orderForm.from_warehouse_id ? whOptions[orderForm.whIndex].label : '请选择（必选）'}}</view>
+    </picker>
+  </view>
+  <view class="field"><label class="req">数量</label><input type="digit" value="{{orderForm.qty}}" data-f="qty" bindinput="onOrderField" placeholder="0.00" /></view>
+  <view wx:if="{{orderWarn}}" class="err">{{orderWarn}}</view>
+  <view class="field"><label class="req">日期</label><input value="{{orderForm.shipment_date}}" data-f="shipment_date" bindinput="onOrderField" placeholder="yyyy-mm-dd" /></view>
+  <view class="field"><label>预计到货日期</label><input value="{{orderForm.expected_date}}" data-f="expected_date" bindinput="onOrderField" placeholder="选填 yyyy-mm-dd" /></view>
+  <view class="field"><label>收货方</label><input value="{{orderForm.receiver}}" data-f="receiver" bindinput="onOrderField" /></view>
+  <view class="field"><label>备注</label><input value="{{orderForm.remark}}" data-f="remark" bindinput="onOrderField" /></view>
+  <button class="btn-primary" loading="{{submitting}}" bindtap="submitOrder">保存</button>
+  <button class="btn-ghost" style="margin-top:16rpx" bindtap="closeSheet">取消</button>
+  <view wx:if="{{orderErr}}" class="err" style="margin-top:12rpx">{{orderErr}}</view>
+</view>
+
+<!-- 供货到货弹层 -->
+<view wx:if="{{showArrival}}" class="mask" bindtap="closeArrival"></view>
+<view wx:if="{{showArrival}}" class="sheet">
+  <view class="sheet-title">到货跟踪</view>
+  <view class="field"><label class="req">物资</label>
+    <picker range="{{arrivalMaterialOptions}}" range-key="label" value="{{arriveForm.itemIndex}}" bindchange="onArriveItem">
+      <view class="picker-val">{{arrivalMaterialOptions[arriveForm.itemIndex].label}}</view>
+    </picker>
+  </view>
+  <view class="field"><label class="req">对应下单单号</label>
+    <picker range="{{orderOptions}}" range-key="label" value="{{arriveForm.orderIndex}}" bindchange="onArriveOrder">
+      <view class="picker-val {{arriveForm.order_no ? '' : 'placeholder'}}">{{arriveForm.orderLabel || '请选择对应下单单号'}}</view>
+    </picker>
+  </view>
+  <view class="field"><label>本单剩余未到货数量</label><input value="{{arriveForm.orderRemaining}}" disabled placeholder="选择下单单号后自动计算" /></view>
+  <view wx:if="{{arriveWarn}}" class="err">{{arriveWarn}}</view>
+  <view class="field"><label class="req">数量</label><input type="digit" value="{{arriveForm.qty}}" data-f="qty" bindinput="onArriveField" placeholder="0.00" /></view>
+  <view class="field"><label class="req">日期</label><input value="{{arriveForm.shipment_date}}" data-f="shipment_date" bindinput="onArriveField" placeholder="yyyy-mm-dd" /></view>
+  <view class="field"><label>到货方</label><input value="{{arriveForm.receiver}}" data-f="receiver" bindinput="onArriveField" /></view>
+  <view class="field"><label>设备序列号（选填，每台一行，数量须与到货数量一致）</label>
+    <textarea value="{{arriveForm.serial_numbers}}" data-f="serial_numbers" bindinput="onArriveField" placeholder="每台到货设备一行，例如：SN-001 / SN-002" />
+  </view>
+  <view wx:if="{{arriveSerialList.length || arriveSerialWarn}}" class="serial-box">
+    <view wx:if="{{arriveSerialList.length}}" class="serial-chips">
+      <text wx:for="{{arriveSerialList}}" wx:key="s" class="serial-chip {{item.dup ? 'serial-dup' : 'serial-ok'}}">{{item.s}}</text>
+    </view>
+    <view wx:if="{{arriveSerialWarn}}" class="err" style="margin-top:4px">{{arriveSerialWarn}}</view>
+  </view>
+  <button class="btn-primary" bindtap="openCamera" loading="{{ocrLoading}}">扫码 / 拍照识别</button>
+  <button class="btn-primary" style="margin-top:16rpx" loading="{{submitting}}" bindtap="submitArrival">保存</button>
+  <button class="btn-ghost" style="margin-top:16rpx" bindtap="closeArrival">取消</button>
+  <view wx:if="{{arriveErr}}" class="err" style="margin-top:12rpx">{{arriveErr}}</view>
+</view>
+
+<!-- 识别序列号（扫码 / 拍照文字）全屏 -->
+<view wx:if="{{showCamera}}" class="mask camera-mask" bindtap="closeCamera"></view>
+<view wx:if="{{showCamera}}" class="camera-sheet">
+  <!-- 微信 <camera> 的 mode 仅在初始化时生效、不能动态变更：切换模式时必须销毁重建，否则拍照会失败 -->
+  <camera wx:if="{{showCamera && cameraMode==='scanCode' && !showScanPicker}}" mode="scanCode" device-position="back" flash="off" binderror="onCameraError" bindscancode="onCameraScan" class="camera-view"></camera>
+  <camera wx:if="{{showCamera && cameraMode==='normal' && !showScanPicker}}" mode="normal" device-position="back" flash="off" binderror="onCameraError" class="camera-view"></camera>
+  <view class="scan-foot">
+    <view class="cam-mode">
+      <view class="cam-mode-item {{cameraMode==='scanCode'?'on':''}}" data-m="scanCode" bindtap="switchCameraMode">扫码（条码/二维码）</view>
+      <view class="cam-mode-item {{cameraMode==='normal'?'on':''}}" data-m="normal" bindtap="switchCameraMode">拍照文字</view>
+    </view>
+    <view wx:if="{{cameraError}}" class="err" style="margin-top:8rpx">{{cameraError}}</view>
+    <view wx:if="{{cameraMode==='scanCode'}}" class="cam-tip">将码放入框内，识别到的会累计在下方；一页多个码可连续扫（缓慢移动镜头），扫完点「确认导入」</view>
+    <view wx:else class="cam-tip">拍照后识别印刷体文字序列号（需开通 OCR 服务）</view>
+
+    <!-- 本次已识别、尚未导入的候选（多个码时在此勾选） -->
+    <view wx:if="{{cameraMode==='scanCode' && scanCandidates.length}}" class="pick-block">
+      <view class="pick-block-head">
+        <text class="pick-block-title">已识别 {{scanCandidates.length}} 个（未导入）</text>
+        <text class="pick-link" bindtap="clearScanCandidates">清空</text>
+      </view>
+      <view class="pick-list compact">
+        <view wx:for="{{scanCandidates}}" wx:key="value" class="pick-item {{item.checked?'on':''}}" data-i="{{index}}" bindtap="toggleScanCandidate">
+          <view class="pick-dot {{item.checked?'on':''}}"></view>
+          <view class="pick-body">
+            <text class="pick-value" user-select>{{item.value}}</text>
+            <text wx:if="{{item.typeText}}" class="pick-tag">{{item.typeText}}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <view class="btn-row" style="margin-top:20rpx">
+      <button wx:if="{{cameraMode==='normal'}}" class="btn-primary" style="flex:1" bindtap="takePhoto">拍照</button>
+      <button wx:if="{{cameraMode==='scanCode' && scanCandidates.length}}" class="btn-primary" style="flex:1" bindtap="openScanPicker">确认导入({{scanPickedCount}})</button>
+      <button class="btn-ghost" style="flex:1" bindtap="closeCamera">关闭</button>
+    </view>
+  </view>
+</view>
+
+<!-- 识别结果确认（多码可选 + 确认后才写入序列号） -->
+<view wx:if="{{showScanPicker}}" class="mask picker-mask" bindtap="closeScanPicker"></view>
+<view wx:if="{{showScanPicker}}" class="picker-sheet">
+  <view class="sheet-title">{{scanPickerTitle}}</view>
+  <view wx:if="{{scanPickerHint}}" class="cam-tip" style="text-align:left;margin-bottom:12rpx">{{scanPickerHint}}</view>
+  <view class="pick-list">
+    <view wx:for="{{scanCandidates}}" wx:key="value" class="pick-item {{item.checked?'on':''}}" data-i="{{index}}" bindtap="toggleScanCandidate">
+      <view class="pick-dot {{item.checked?'on':''}}"></view>
+      <view class="pick-body">
+        <text class="pick-value" user-select>{{item.value}}</text>
+        <text wx:if="{{item.typeText}}" class="pick-tag">{{item.typeText}}</text>
+      </view>
+    </view>
+  </view>
+  <view class="pick-ops">
+    <text bindtap="toggleScanAll">全选 / 全不选</text>
+    <text bindtap="clearScanCandidates">清空候选</text>
+  </view>
+  <view class="btn-row" style="margin-top:16rpx">
+    <button class="btn-primary" style="flex:1" bindtap="confirmScanImport">确认导入({{scanPickedCount}})</button>
+  </view>
+  <view class="btn-row" style="margin-top:16rpx">
+    <button class="btn-ghost" style="flex:1" bindtap="rescanScan">重新扫描</button>
+    <button class="btn-ghost" style="flex:1" bindtap="closeScanPicker">取消</button>
+  </view>
+</view>
+
+<!-- 供货移交弹层 -->
+<view wx:if="{{showTransfer}}" class="mask" bindtap="closeTransfer"></view>
+<view wx:if="{{showTransfer}}" class="sheet">
+  <view class="sheet-title">移交记录</view>
+  <view class="field"><label class="req">关联到货单（必选）</label>
+    <picker range="{{transferShipOptions}}" range-key="label" value="{{transferForm.shipIndex}}" bindchange="onTransferShip">
+      <view class="picker-val {{transferForm.shipment_id ? '' : 'placeholder'}}">{{transferForm.transferShipLabel || '请选择到货单'}}</view>
+    </picker>
+  </view>
+  <view wx:if="{{transferRemainText}}" style="font-size:24rpx;color:#8a8a8a;margin-top:4rpx">{{transferRemainText}}</view>
+  <view class="field"><label class="req">源仓（我方仓）</label>
+    <picker range="{{selfWhOptions}}" range-key="label" value="{{transferForm.whIndex}}" bindchange="onTransferWh">
+      <view class="picker-val {{transferForm.from_warehouse_id ? '' : 'placeholder'}}">{{transferForm.from_warehouse_id ? selfWhOptions[transferForm.whIndex].label : '请选择（必选）'}}</view>
+    </picker>
+  </view>
+  <view class="field"><label class="req">客户仓（移交目的）</label>
+    <picker range="{{customerWhOptions}}" range-key="label" value="{{transferForm.toWhIndex}}" bindchange="onTransferToWh">
+      <view class="picker-val {{transferForm.to_warehouse_id ? '' : 'placeholder'}}">{{transferForm.to_warehouse_id ? customerWhOptions[transferForm.toWhIndex].label : '请选择客户仓（必选）'}}</view>
+    </picker>
+  </view>
+  <view class="field"><label class="req">数量</label><input type="digit" value="{{transferForm.qty}}" data-f="qty" bindinput="onTransferField" placeholder="0.00" /></view>
+  <view class="field"><label class="req">日期</label><input value="{{transferForm.transfer_date}}" data-f="transfer_date" bindinput="onTransferField" placeholder="yyyy-mm-dd" /></view>
+  <view class="field"><label>经手人</label><input value="{{transferForm.handler}}" data-f="handler" bindinput="onTransferField" placeholder="选填" /></view>
+  <view wx:if="{{transferSerials.length}}" class="field">
+    <label>序列号（勾选数量须等于移交数量）</label>
+    <checkbox-group bindchange="onTransferSerialCheck" class="serial-checks">
+      <label wx:for="{{transferSerials}}" class="serial-check" wx:key="*this"><checkbox value="{{item}}" />{{item}}</label>
+    </checkbox-group>
+    <view style="font-size:24rpx;color:#8a8a8a;margin-top:4rpx">已勾选 {{transferCheckedCount}} 个</view>
+  </view>
+  <button class="btn-primary" style="margin-top:16rpx" loading="{{submitting}}" bindtap="submitTransfer">保存</button>
+  <button class="btn-ghost" style="margin-top:16rpx" bindtap="closeTransfer">取消</button>
+  <view wx:if="{{transferErr}}" class="err" style="margin-top:12rpx">{{transferErr}}</view>
+</view>

@@ -1,0 +1,631 @@
+/* 全局样式 —— 卡片化、移动端友好 */
+page {
+  background: #f2f3f5;
+  font-size: 28rpx;
+  color: #1f2329;
+  box-sizing: border-box;
+}
+
+.page {
+  padding: 24rpx;
+  box-sizing: border-box;
+}
+
+.card {
+  background: #ffffff;
+  border-radius: 16rpx;
+  padding: 24rpx;
+  margin-bottom: 24rpx;
+  box-shadow: 0 2rpx 12rpx rgba(0, 0, 0, 0.04);
+}
+
+.card-title {
+  font-size: 30rpx;
+  font-weight: 600;
+  margin-bottom: 16rpx;
+  color: #1f2329;
+}
+
+.muted {
+  color: #8a8a8a;
+  font-size: 24rpx;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12rpx 0;
+  border-bottom: 1rpx solid #f0f1f3;
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+.k {
+  color: #8a8a8a;
+  font-size: 26rpx;
+  flex-shrink: 0;
+}
+
+.v {
+  color: #1f2329;
+  font-size: 26rpx;
+  text-align: right;
+  word-break: break-all;
+}
+
+.tag {
+  display: inline-block;
+  padding: 4rpx 16rpx;
+  border-radius: 24rpx;
+  font-size: 22rpx;
+  line-height: 1.6;
+}
+
+.tag-draft { background: #eef0f3; color: #6b7280; }
+.tag-open { background: #e8f0fe; color: #1a73e8; }
+.tag-closed { background: #fdecec; color: #d93025; }
+.tag-active { background: #e6f4ea; color: #188038; }
+.tag-completed { background: #e6f4ea; color: #188038; }
+.tag-default { background: #eef0f3; color: #6b7280; }
+
+.btn-primary {
+  background: #1a73e8;
+  color: #fff;
+  border-radius: 12rpx;
+  font-size: 28rpx;
+  padding: 0 32rpx;
+  height: 80rpx;
+  line-height: 80rpx;
+  text-align: center;
+}
+
+.btn-primary[disabled] {
+  background: #a9c4f5;
+  color: #fff;
+}
+
+.btn-ghost {
+  background: #f2f3f5;
+  color: #1a73e8;
+  border-radius: 12rpx;
+  font-size: 26rpx;
+  padding: 0 24rpx;
+  height: 64rpx;
+  line-height: 64rpx;
+  text-align: center;
+}
+
+.btn-row {
+  display: flex;
+  gap: 16rpx;
+  margin-top: 16rpx;
+}
+
+.empty {
+  text-align: center;
+  color: #b0b3b8;
+  padding: 80rpx 0;
+  font-size: 26rpx;
+}
+
+.section-gap {
+  margin-top: 8rpx;
+}
+
+/* 列表项 */
+.list-item {
+  background: #fff;
+  border-radius: 16rpx;
+  padding: 24rpx;
+  margin-bottom: 16rpx;
+  box-shadow: 0 2rpx 12rpx rgba(0, 0, 0, 0.04);
+}
+
+.list-item .title {
+  font-size: 30rpx;
+  font-weight: 600;
+  margin-bottom: 8rpx;
+}
+
+.list-item .sub {
+  color: #8a8a8a;
+  font-size: 24rpx;
+}
+
+/* 弹层（新增表单） */
+.mask {
+  position: fixed;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  background: rgba(0, 0, 0, 0.4);
+  z-index: 100;
+}
+
+.sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: #fff;
+  border-radius: 24rpx 24rpx 0 0;
+  padding: 32rpx 24rpx calc(32rpx + env(safe-area-inset-bottom));
+  z-index: 101;
+  max-height: 86vh;
+  overflow-y: auto;
+}
+
+.field {
+  margin-bottom: 20rpx;
+}
+
+.field label {
+  display: block;
+  font-size: 26rpx;
+  color: #6b7280;
+  margin-bottom: 8rpx;
+}
+
+.field .req::after {
+  content: ' *';
+  color: #d93025;
+}
+
+.field input,
+.field picker,
+.field textarea {
+  width: 100%;
+  background: #f7f8fa;
+  border-radius: 12rpx;
+  padding: 18rpx 20rpx;
+  box-sizing: border-box;
+  font-size: 28rpx;
+}
+
+/* input 是原生组件：不设 height/line-height 时总高被默认行高锁死，
+   padding 会挤压文字导致占位提示上下截断。显式给定以修复。 */
+.field input {
+  height: 88rpx;
+  line-height: 52rpx;
+}
+
+/* 明细搜索框 */
+.search-bar {
+  display: flex;
+  align-items: center;
+  background: #fff;
+  border-radius: 12rpx;
+  padding: 0 20rpx;
+  margin-bottom: 16rpx;
+  box-shadow: 0 2rpx 12rpx rgba(0, 0, 0, 0.04);
+}
+
+.search-bar .search-input {
+  flex: 1;
+  height: 72rpx;
+  line-height: 72rpx;
+  font-size: 28rpx;
+  background: transparent;
+}
+
+.search-clear {
+  color: #b0b3b8;
+  font-size: 30rpx;
+  padding: 0 8rpx;
+  flex-shrink: 0;
+}
+
+.field .picker-val {
+  background: #f7f8fa;
+  border-radius: 12rpx;
+  padding: 18rpx 20rpx;
+  font-size: 28rpx;
+  color: #1f2329;
+}
+
+.field .picker-val.placeholder {
+  color: #b0b3b8;
+}
+
+.sheet-title {
+  font-size: 32rpx;
+  font-weight: 600;
+  text-align: center;
+  margin-bottom: 24rpx;
+}
+
+.stat-grid {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.stat-cell {
+  width: 50%;
+  box-sizing: border-box;
+  padding: 12rpx 8rpx;
+}
+
+.stat-cell .num {
+  font-size: 36rpx;
+  font-weight: 700;
+  color: #1a73e8;
+}
+
+.stat-cell .lbl {
+  font-size: 24rpx;
+  color: #8a8a8a;
+  margin-top: 4rpx;
+}
+
+/* 到货跟踪：序列号实时校验 chips（对齐 web 端红底高亮重复项） */
+.serial-box {
+  margin-top: 8rpx;
+}
+
+.serial-chips {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.serial-chip {
+  display: inline-block;
+  margin: 6rpx 8rpx 0 0;
+  padding: 2rpx 12rpx;
+  border-radius: 6rpx;
+  font-size: 24rpx;
+  line-height: 1.6;
+}
+
+.serial-dup {
+  background: #fee2e2;
+  color: #b91c1c;
+  border: 1rpx solid #fca5a5;
+}
+
+.serial-ok {
+  background: #f1f5f9;
+  color: #334155;
+  border: 1rpx solid #e2e8f0;
+}
+
+/* 拍照识别序列号：全屏摄像层（相机占满，操作区沉到底部独立区域，避免原生 camera 遮挡普通控件） */
+.camera-sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 200;
+  background: #000;
+  overflow: hidden;
+}
+
+/* 摄像头弹层遮罩：层级须高于到货弹层(.sheet z101)，否则会被压在下面导致"点不出来" */
+.camera-mask {
+  z-index: 199;
+}
+
+/* 相机占满屏幕（仅留底部操作区高度）；用 top/bottom 定位，原生组件不支持 %/calc 高度 */
+.camera-view {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 680rpx;
+  width: 100%;
+  background: #000;
+  display: block;
+}
+/* 底部操作区：与相机不重叠，普通 view/button 可正常点击（真机也不会被原生 camera 盖住） */
+.scan-foot {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 680rpx;
+  z-index: 201;
+  background: #fff;
+  padding: 18rpx 28rpx 24rpx;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+/* 候选区弹性：多码时列表内部滚动，模式/提示/按钮固定可见 */
+.scan-foot .pick-block {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.scan-foot .pick-list.compact {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+/* 识别序列号弹层：扫码 / 拍照文字 模式切换 */
+.cam-mode {
+  display: flex;
+  gap: 16rpx;
+  margin-bottom: 16rpx;
+}
+
+.cam-mode-item {
+  flex: 1;
+  text-align: center;
+  padding: 14rpx 0;
+  font-size: 26rpx;
+  color: #555;
+  background: #f1f5f9;
+  border-radius: 10rpx;
+  border: 1rpx solid #e2e8f0;
+}
+
+.cam-mode-item.on {
+  color: #fff;
+  background: #2563eb;
+  border-color: #2563eb;
+}
+
+.cam-tip {
+  font-size: 24rpx;
+  color: #8a8a8a;
+  text-align: center;
+  margin-top: 12rpx;
+}
+
+/* 识别结果确认层：多码时勾选需要的那一个，确认后才写入序列号
+   层级须高于相机层(.camera-sheet z200 / .camera-mask z199) */
+.picker-mask {
+  z-index: 299;
+}
+
+.picker-sheet {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 300;
+  background: #fff;
+  border-radius: 20rpx 20rpx 0 0;
+  padding: 28rpx 28rpx 40rpx;
+  max-height: 82vh;
+  box-sizing: border-box;
+}
+
+/* 相机层内的候选列表（未导入的码） */
+.pick-block {
+  margin-top: 16rpx;
+  border-top: 1rpx solid #eef2f7;
+  padding-top: 12rpx;
+}
+
+.pick-block-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.pick-block-title {
+  font-size: 24rpx;
+  color: #6b7280;
+}
+
+.pick-link {
+  font-size: 24rpx;
+  color: #1a73e8;
+}
+
+.pick-list {
+  margin-top: 12rpx;
+  max-height: 44vh;
+  overflow-y: auto;
+}
+
+.pick-list.compact {
+  margin-top: 8rpx;
+  max-height: 240rpx;
+}
+
+.pick-item {
+  display: flex;
+  align-items: flex-start;
+  padding: 16rpx 14rpx;
+  margin-bottom: 12rpx;
+  border: 1rpx solid #e5e7eb;
+  border-radius: 12rpx;
+  background: #fff;
+}
+
+.pick-item.on {
+  border-color: #2563eb;
+  background: #f5f9ff;
+}
+
+.pick-dot {
+  flex: none;
+  width: 34rpx;
+  height: 34rpx;
+  margin: 6rpx 16rpx 0 0;
+  border-radius: 50%;
+  border: 1rpx solid #cbd5e1;
+  background: #fff;
+  box-sizing: border-box;
+}
+
+.pick-dot.on {
+  background: #2563eb;
+  border-color: #2563eb;
+  box-shadow: inset 0 0 0 4px #fff;
+}
+
+.pick-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.pick-value {
+  font-size: 28rpx;
+  color: #1f2329;
+  word-break: break-all;
+  line-height: 1.5;
+}
+
+.pick-tag {
+  align-self: flex-start;
+  margin-top: 8rpx;
+  padding: 2rpx 10rpx;
+  font-size: 22rpx;
+  color: #2563eb;
+  background: #e8f0fe;
+  border-radius: 6rpx;
+}
+
+.pick-ops {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4rpx;
+  font-size: 26rpx;
+  color: #1a73e8;
+}
+
+/* 移交弹层：序列号勾选区 */
+.serial-checks {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 8rpx;
+}
+
+.serial-check {
+  display: inline-flex;
+  align-items: center;
+  margin: 8rpx 24rpx 8rpx 0;
+  font-size: 26rpx;
+  color: #1f2329;
+}
+
+/* 合同详情金额汇总（对齐 Web 端 kv-cols 口径，移动端两列网格） */
+.amt {
+  color: #1a73e8;
+  font-weight: 600;
+}
+
+.kv-grid {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 4rpx;
+}
+
+.kv-cell {
+  width: 50%;
+  box-sizing: border-box;
+  padding: 12rpx 8rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.kv-k {
+  color: #8a8a8a;
+  font-size: 24rpx;
+  margin-bottom: 6rpx;
+}
+
+.kv-v {
+  color: #1a73e8;
+  font-size: 30rpx;
+  font-weight: 600;
+}
+
+/* 扫码定位命中行（2026-10-25）：扫码跳转后靠它一眼认出目标单据 */
+.card-hl {
+  border-left: 8rpx solid #1a73e8;
+  background: #f2f8ff;
+}
+
+/* 附件区（2026-10-25）：到货/移交/签收的现场照片，供货与采购详情页共用 */
+.att-block {
+  margin-top: 16rpx;
+  padding-top: 14rpx;
+  border-top: 1rpx solid #eef0f3;
+}
+.att-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.att-head-title {
+  font-size: 26rpx;
+  color: #4a4f57;
+}
+.att-head-go {
+  font-size: 26rpx;
+  color: #1a73e8;
+}
+.att-row {
+  display: flex;
+  align-items: center;
+  padding: 12rpx 0;
+}
+.att-kind {
+  flex: none;
+  font-size: 20rpx;
+  color: #1a73e8;
+  background: #eef4ff;
+  border-radius: 6rpx;
+  padding: 2rpx 8rpx;
+  margin-right: 12rpx;
+}
+.att-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 26rpx;
+  color: #1f2329;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.att-size {
+  flex: none;
+  margin-left: 12rpx;
+  font-size: 22rpx;
+  color: #8a8a8a;
+}
+.att-add {
+  margin-top: 10rpx;
+  font-size: 26rpx;
+  color: #1a73e8;
+}
+
+/* 附件引导条（2026-10-25）：详情页默认在「物资明细」，用一行提示把用户带到有照片的 tab */
+.att-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #f7f9fc;
+  border-radius: 12rpx;
+  padding: 16rpx 20rpx;
+  margin-bottom: 16rpx;
+  font-size: 24rpx;
+  color: #6b7280;
+}
+.att-tip-go {
+  flex: none;
+  margin-left: 12rpx;
+  color: #1a73e8;
+}
+
+/* 附件空状态（2026-10-25）：入口已改为常显，展开后必须给出明确空文案 ——
+   否则用户展开看到一片空白，会以为加载失败。物资查询与四个单据详情共用。 */
+.att-empty {
+  font-size: 24rpx;
+  color: #8a8a8a;
+  padding: 12rpx 0 4rpx;
+}

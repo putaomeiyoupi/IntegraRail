@@ -1,0 +1,66 @@
+# DCO（Developer Certificate of Origin）校验 —— `R-0039`
+#
+# 本项目采用 **DCO 而非正式 CLA**（用户 2026-09-25 拍板）：贡献者只需在提交信息里带一行
+# `Signed-off-by: 姓名 <邮箱>`（`git commit -s` 会自动生成），即表示同意 DCO 1.1 的条款
+# （全文见 https://developercertificate.org/ ）。无需注册、无需签协议、无需维护贡献者名册。
+#
+# ⚠️ **只在 `pull_request` 上触发，不在 `push` 上**：维护者直推主分支**无需**签名，
+#    避免日常提交被迫加 `-s`；只有来自 fork / 分支的 PR 才校验。
+# ⚠️ 本文件**同时进公开库**（已被 `scripts/sync_public.py` 的 INCLUDE_FILES 收录）——
+#    刻意**不限定 `branches`**，因为 dev 仓主分支是 `master`、公开仓是 `main`，不限定即两边通用。
+name: DCO
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  signoff:
+    name: Check Signed-off-by
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 必须：要能看到 PR 区间内的全部提交
+
+      - name: 校验 PR 内每个提交都带 Signed-off-by
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=0
+          total=0
+          for sha in $(git rev-list "${BASE_SHA}..${HEAD_SHA}"); do
+            # 跳过合并提交 —— DCO 只要求贡献者本人创建的提交签署
+            # （git rev-list --parents -n1 输出 `<sha> <父1> [<父2>]`，词数 >2 即合并提交）
+            if [ "$(git rev-list --parents -n1 "$sha" | wc -w)" -gt 2 ]; then
+              continue
+            fi
+            total=$((total + 1))
+            if git log -1 --format=%B "$sha" | grep -qiE '^Signed-off-by: .+ <[^<>@]+@[^<>]+>$'; then
+              continue
+            fi
+            bad=$((bad + 1))
+            echo "::error title=缺少 Signed-off-by::${sha:0:7} $(git log -1 --format=%s "$sha")"
+          done
+
+          echo "PR 内非合并提交：${total} 个；未签署：${bad} 个"
+          if [ "$bad" -gt 0 ]; then
+            {
+              echo ""
+              echo "❌ 有 ${bad} 个提交缺少 \`Signed-off-by\`。本项目采用 DCO，说明见 CONTRIBUTING.md。"
+              echo ""
+              echo "修复（二选一），然后 \`git push --force-with-lease\`："
+              echo ""
+              echo '```bash'
+              echo "git rebase --signoff ${BASE_SHA:0:7}      # 为整段提交补签名"
+              echo 'git commit -s -m "<提交信息>"              # 或重新提交时用 -s'
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "✅ 全部提交均已签署（DCO）"

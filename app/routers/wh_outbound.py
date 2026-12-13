@@ -1,0 +1,402 @@
+"""仓库 · 出库单（R-0336 4B：从 warehouse.py 按域拆出）。"""
+from __future__ import annotations
+
+from typing import List, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from .. import models, schemas
+from ..constants import DOC_DRAFT, DOC_POSTED, DOC_VOID
+from ..database import get_db
+from sqlalchemy import delete as sa_delete
+from ..helpers import paginate
+from ..warehouse_movement import apply_in as _apply_in, avg_cost as _avg_cost
+from ..numbering_alloc import allocate_no
+from ..deps import get_current_user
+from ..money import _d
+from ..warehouse_movement import (
+    set_balance as _set_balance,
+    apply_out_normal as _apply_out,
+    apply_out_supplier as _apply_out_supplier,
+    lock_balances_sorted as _lock_balances_sorted,
+)
+
+from .warehouse import (
+    _LIKE_ESCAPE, _POST, _READ, _WRITE,
+    _ZERO, _apply_outbound_asset_states, _assert_doc_follows_source, _assert_location_scope,
+    _assert_materials, _assert_non_empty, _assert_outbound_customer, _assert_self_warehouse,
+    _customer_default_warehouse, _ensure_balance_rows, _get_outbound, _get_warehouse,
+    _lock_balance, _material_map, _name_map, _now,
+ _q2, _q4, _q6,
+    _recalc_totals, _sync_doc_assets, _validate_asset_picks, _write_move,
+    escape_like,
+)
+
+router = APIRouter()
+
+
+# ============================== 出库单 ==============================
+async def _outbound_read(db: AsyncSession, o: models.WhOutboundOrder, *, with_items: bool = True) -> schemas.OutboundRead:
+    item = schemas.OutboundRead.model_validate(o)
+    wh = await db.get(models.Warehouse, o.warehouse_id)
+    item.warehouse_name = wh.name if wh else None
+    if o.to_customer_id:
+        c = await db.get(models.Customer, o.to_customer_id)
+        item.to_customer_name = c.name if c else None
+    if o.project_node_id:
+        node = await db.get(models.ProjectNode, o.project_node_id)
+        item.project_node_name = node.name if node else None
+    if o.posted_by:
+        u = await db.get(models.User, o.posted_by)
+        item.posted_by_name = u.full_name if u else None
+    if with_items:
+        rows = (await db.execute(
+            select(models.WhOutboundItem).where(models.WhOutboundItem.order_id == o.id)
+            .order_by(models.WhOutboundItem.row_no, models.WhOutboundItem.id)
+        )).scalars().all()
+        mats = await _material_map(db, (r.material_id for r in rows))
+        locs = await _name_map(db, models.WarehouseLocation, (r.location_id for r in rows), attr="code")
+        # 一物一码行已绑的件（2026-12-10）：草稿再编辑要靠它回填，否则一保存就被判「只选了 0 件」。
+        # 一次 IN 查完（按 doc_item_id 归并），不为每行单发一条。
+        binds = (await db.execute(
+            select(models.WhDocAsset.doc_item_id, models.WhDocAsset.asset_id)
+            .where(models.WhDocAsset.doc_type == "outbound",
+                   models.WhDocAsset.doc_id == int(o.id))
+            .order_by(models.WhDocAsset.asset_id)
+        )).all()
+        assets_by_item: dict[int, list[int]] = {}
+        for did, aid in binds:
+            if did is not None:
+                assets_by_item.setdefault(int(did), []).append(int(aid))
+        item.items = []
+        for r in rows:
+            m = mats.get(int(r.material_id))
+            item.items.append(schemas.OutboundItemRead(
+                id=r.id, row_no=r.row_no, material_id=r.material_id,
+                material_code=m.code if m else None, material_name=m.name if m else None,
+                unit=m.unit if m else None,
+                location_id=r.location_id, location_code=locs.get(int(r.location_id)) if r.location_id else None,
+                qty=float(_d(r.qty)), unit_cost=float(_d(r.unit_cost)), amount=float(_d(r.amount)),
+                remark=r.remark, asset_ids=assets_by_item.get(int(r.id), []),
+            ))
+    return item
+
+
+@router.get("/outbound", response_model=List[schemas.OutboundRead], dependencies=[Depends(_READ)])
+async def list_outbound(
+    response: Response,
+    warehouse_id: Optional[int] = Query(None),
+    status: Optional[str] = Query(None),
+    biz_type: Optional[str] = Query(None),
+    q: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = select(models.WhOutboundOrder).order_by(models.WhOutboundOrder.id.desc())
+    if warehouse_id:
+        stmt = stmt.where(models.WhOutboundOrder.warehouse_id == warehouse_id)
+    if status:
+        stmt = stmt.where(models.WhOutboundOrder.status == status)
+    if biz_type:
+        stmt = stmt.where(models.WhOutboundOrder.biz_type == biz_type)
+    if q:
+        kw = f"%{escape_like(q.strip())}%"
+        stmt = stmt.where(or_(models.WhOutboundOrder.order_no.ilike(kw, escape=_LIKE_ESCAPE),
+                             models.WhOutboundOrder.recipient.ilike(kw, escape=_LIKE_ESCAPE)))
+    rows = await paginate(db, stmt, response=response, limit=limit, offset=offset, capacity_name="wh_outbound")
+    wh = await _name_map(db, models.Warehouse, (o.warehouse_id for o in rows))
+    usr = await _name_map(db, models.User, (o.posted_by for o in rows), attr="full_name")
+    nodes = await _name_map(db, models.ProjectNode, (o.project_node_id for o in rows))
+    # R-0263：列表也要显示「发给哪个客户」—— 原先只有详情 `_outbound_read` 填了这个字段，
+    # 列表直接 model_validate(o) ⇒ `to_customer_name` 恒为 None，前端那列永远不出现。
+    custs = await _name_map(db, models.Customer, (o.to_customer_id for o in rows))
+    out = []
+    for o in rows:
+        it = schemas.OutboundRead.model_validate(o)
+        it.warehouse_name = wh.get(int(o.warehouse_id))
+        it.posted_by_name = usr.get(int(o.posted_by)) if o.posted_by else None
+        it.project_node_name = nodes.get(int(o.project_node_id)) if o.project_node_id else None
+        it.to_customer_name = custs.get(int(o.to_customer_id)) if o.to_customer_id else None
+        out.append(it)
+    return out
+
+
+@router.post("/outbound", response_model=schemas.OutboundRead, dependencies=[Depends(_WRITE)])
+async def create_outbound(payload: schemas.OutboundCreate, db: AsyncSession = Depends(get_db),
+                          user: models.User = Depends(get_current_user)):
+    wh = await _get_warehouse(db, payload.warehouse_id, must_active=True)
+    _assert_self_warehouse(wh, "手工出库")
+    _assert_non_empty(payload.items)
+    await _assert_materials(db, (i.material_id for i in payload.items))
+    await _assert_location_scope(db, wh, [(payload.warehouse_id, i.location_id) for i in payload.items])
+    if payload.project_node_id and await db.get(models.ProjectNode, payload.project_node_id) is None:
+        raise HTTPException(404, "项目节点不存在")
+    # R-0291 P3-B：项目领用必须选项目节点 —— 节点带出合同/客户，资产才能归集；
+    #   不选就出库会得到「已出库、不知去向」的设备。
+    if payload.biz_type == "project_out" and not payload.project_node_id:
+        raise HTTPException(400, "项目领用必须选择项目节点（它带出所属合同与客户）")
+    await _assert_outbound_customer(db, wh, payload.to_customer_id)
+    # R-0263：**自有仓**销售出库必须指明客户 —— 否则货出了账，客户处既没有库存也没有交付记录。
+    # ⚠️ 非自有仓（客户仓/供应商仓）的 sale_out 不适用本规则：那里的"客户/供应商"由
+    #    `warehouses.owner_*` 唯一确定，单据上再填客户会被 `_assert_outbound_customer` 拦掉。
+    if (payload.biz_type == "sale_out" and not payload.to_customer_id
+            and wh.owner_type == models.OWNER_SELF):
+        raise HTTPException(
+            400,
+            "销售出库必须选择客户（过账时按客户仓入账、货权转移）；"
+            "内部领用请选「项目领用」，报废请选「报废出库」",
+        )
+    order = models.WhOutboundOrder(
+        order_no=await allocate_no(db, "WO"),
+        warehouse_id=payload.warehouse_id, biz_type=payload.biz_type,
+        recipient=payload.recipient, project_node_id=payload.project_node_id,
+        source_type=payload.source_type, source_id=payload.source_id, source_no=payload.source_no,
+        delivery_address=payload.delivery_address, to_customer_id=payload.to_customer_id,
+        status=DOC_DRAFT, total_qty=_ZERO, total_amount=_ZERO,
+        applicant_id=user.id, created_by=user.id, remark=payload.remark,
+    )
+    db.add(order)
+    await db.flush()
+    objs = []
+    for idx, row in enumerate(payload.items, start=1):
+        objs.append(models.WhOutboundItem(
+            order_id=order.id, row_no=idx, material_id=row.material_id, location_id=row.location_id,
+            qty=_q4(_d(row.qty)), remark=row.remark,
+        ))
+    db.add_all(objs)
+    await db.flush()   # 拿 item.id 才能挂 wh_doc_assets
+    pairs: list[tuple[int, Optional[int], int]] = []
+    for row, item in zip(payload.items, objs):
+        picked = await _validate_asset_picks(
+            db, warehouse_id=order.warehouse_id, material_id=row.material_id,
+            qty=_q4(_d(row.qty)), asset_ids=row.asset_ids, doc_label=order.order_no,
+        )
+        pairs.extend((int(item.id), int(a.id), 0) for a in picked)
+    await _sync_doc_assets(db, doc_type="outbound", doc_id=order.id, pairs=pairs)
+    _recalc_totals(order, objs)
+    await db.commit()
+    await db.refresh(order)
+    return await _outbound_read(db, order)
+
+
+@router.get("/outbound/{oid}", response_model=schemas.OutboundRead, dependencies=[Depends(_READ)])
+async def get_outbound(oid: int, db: AsyncSession = Depends(get_db)):
+    return await _outbound_read(db, await _get_outbound(db, oid))
+
+
+@router.patch("/outbound/{oid}", response_model=schemas.OutboundRead, dependencies=[Depends(_WRITE)])
+async def update_outbound(oid: int, payload: schemas.OutboundUpdate, db: AsyncSession = Depends(get_db)):
+    # M8：带 FOR UPDATE 读取并在锁后二次断言草稿态，避免并发改写已过账单据的明细
+    order = (await db.execute(
+        select(models.WhOutboundOrder).where(models.WhOutboundOrder.id == oid).with_for_update()
+    )).scalar_one_or_none()
+    if order is None:
+        raise HTTPException(404, "出库单不存在")
+    if order.status != DOC_DRAFT:
+        raise HTTPException(400, "只有草稿状态的出库单可以修改")
+    data = payload.model_dump(exclude_unset=True)
+    # 草稿可改仓（同入库单）：改到客户仓时 to_customer_id 必须为空，故先解析仓再校验客户
+    new_wh = None
+    if data.get("warehouse_id") and data["warehouse_id"] != order.warehouse_id:
+        new_wh = await _get_warehouse(db, data["warehouse_id"], must_active=True)
+    wh = new_wh or await _get_warehouse(db, order.warehouse_id)
+    _assert_self_warehouse(wh, "手工出库")
+    # H7：改仓后必须按「最终生效仓 + 最终生效客户」重跑客户字段规则。
+    # 只改仓、不带客户字段时旧代码会跳过校验 ⇒ 自有仓已选客户的草稿改成客户仓后能保存，
+    # 过账就成了同仓先扣后加。库位归属由下面 items / new_wh 两个分支的
+    # _assert_location_scope 用 wh.id 重校验，改仓路径均覆盖。
+    if new_wh is not None or "to_customer_id" in data:
+        await _assert_outbound_customer(db, wh, data.get("to_customer_id", order.to_customer_id))
+    for k in ("recipient", "project_node_id", "delivery_address", "to_customer_id", "remark"):
+        if k in data:
+            setattr(order, k, data[k])
+    items = data.get("items")
+    if items is not None:
+        rows = [schemas.OutboundItemIn(**x) for x in items]
+        _assert_non_empty(rows)
+        if order.source_id:
+            cur = (await db.execute(
+                select(models.WhOutboundItem).where(models.WhOutboundItem.order_id == oid)
+            )).scalars().all()
+            old_sig = sorted((int(i.material_id), str(_q4(i.qty))) for i in cur)
+            new_sig = sorted((int(r.material_id), str(_q4(_d(r.qty)))) for r in rows)
+            if old_sig != new_sig:
+                raise HTTPException(
+                    400,
+                    "该出库单由业务单据自动生成：物料与数量必须与来源一致，不能修改；"
+                    "可调整仓库、库位与备注，整笔变化请作废来源单据后重录",
+                )
+        await _assert_materials(db, [r.material_id for r in rows])
+        await _assert_location_scope(db, wh, [(wh.id, r.location_id) for r in rows])
+        await db.execute(sa_delete(models.WhOutboundItem).where(models.WhOutboundItem.order_id == oid))
+        objs = []
+        for idx, row in enumerate(rows, start=1):
+            objs.append(models.WhOutboundItem(
+                order_id=oid, row_no=idx, material_id=row.material_id, location_id=row.location_id,
+                qty=_q4(_d(row.qty)), remark=row.remark,
+            ))
+        db.add_all(objs)
+        _recalc_totals(order, objs)
+    elif new_wh is not None:
+        existing = (await db.execute(
+            select(models.WhOutboundItem).where(models.WhOutboundItem.order_id == oid)
+        )).scalars().all()
+        await _assert_location_scope(db, wh, [(wh.id, i.location_id) for i in existing])
+    if new_wh is not None:
+        order.warehouse_id = new_wh.id
+    await db.commit()
+    await db.refresh(order)
+    return await _outbound_read(db, order)
+
+
+@router.post("/outbound/{oid}/post", response_model=schemas.OutboundRead, dependencies=[Depends(_POST)])
+async def post_outbound(oid: int, db: AsyncSession = Depends(get_db),
+                        user: models.User = Depends(get_current_user)):
+    """过账（R-0261：闸门 = ``warehouse:post``，与制单的 ``warehouse:write`` 分离）。"""
+    order = await db.get(models.WhOutboundOrder, oid, with_for_update=True)
+    if order is None:
+        raise HTTPException(404, "出库单不存在")
+    if order.status != DOC_DRAFT:
+        raise HTTPException(400, f"当前状态（{order.status}）不能过账")
+    items = (await db.execute(
+        select(models.WhOutboundItem).where(models.WhOutboundItem.order_id == oid)
+        .order_by(models.WhOutboundItem.row_no, models.WhOutboundItem.id)
+    )).scalars().all()
+    _assert_non_empty(items, "出库明细")
+    wh = await _get_warehouse(db, order.warehouse_id, must_active=True)
+    _assert_self_warehouse(wh, "手工出库")
+    # R-0263：本规则上线前建的 sale_out 草稿可能没填客户 —— 过账前拦下，别让货权凭空消失
+    if (order.biz_type == "sale_out" and not order.to_customer_id
+            and wh.owner_type == models.OWNER_SELF):
+        raise HTTPException(
+            400,
+            "销售出库未选择客户：请先编辑草稿补上客户（过账时要把货权转入该客户的客户仓），"
+            "或把业务类型改成「项目领用 / 报废出库」",
+        )
+    await _assert_materials(db, (i.material_id for i in items))
+    await _assert_location_scope(db, wh, [(order.warehouse_id, i.location_id) for i in items])
+
+    await _ensure_balance_rows(db, order.warehouse_id, [(i.material_id, i.location_id) for i in items])
+    # M3：按 (warehouse_id, material_id, location_id) 排序预锁，防并发交叉单死锁
+    await _lock_balances_sorted(
+        db, [(order.warehouse_id, int(i.material_id), i.location_id) for i in items]
+    )
+    names = {int(k): v.name for k, v in (await _material_map(db, [i.material_id for i in items])).items()}
+    biz_map = {"project_out": "out_project", "sale_out": "out_sale",
+               "scrap_out": "out_scrap", "other_out": "out_other"}
+    for it in items:
+        bal = await _lock_balance(db, order.warehouse_id, it.material_id, it.location_id)
+        qty = _q4(it.qty)
+        # v4 §2.4：供应商仓是采购发出量台账，允许负库存；其余仓仍校验余额。
+        if wh.owner_type == "supplier":
+            unit_cost = _q6(it.unit_cost) or _q6(_avg_cost(bal))
+            out_amount, new_qty, new_amount = _apply_out_supplier(bal, qty, unit_cost)
+        else:
+            # 非自有仓没有余额时，`_apply_out` 只会说「库存不足」，使用者看不出是「仓选错了」还是「真的没货」。
+            # 这里换成能指路的文案（v4：客户仓库存 = 客户库存，没有寄售；入库一律走移动单）。
+            if wh.owner_type != models.OWNER_SELF and _d(bal.qty) < qty:
+                raise HTTPException(
+                    400,
+                    f"「{wh.name}」没有可用库存：{names.get(int(it.material_id), '物料')} "
+                    f"当前 {float(_d(bal.qty)):g}，本次需出 {float(qty):g}。"
+                    f"该仓不属于我方；客户仓库存为客户库存，若需出库请确认采购直供/供货移交是否已入库，"
+                    f"或检查目的仓是否选错",
+                )
+            out_amount, new_qty, new_amount = _apply_out(bal, qty, names.get(int(it.material_id), ""))
+        _set_balance(bal, new_qty, new_amount)
+        it.unit_cost = _q6(out_amount / qty) if qty else _ZERO
+        it.amount = out_amount
+        await _write_move(
+            db, warehouse_id=order.warehouse_id, location_id=it.location_id, material_id=it.material_id,
+            biz_type=biz_map.get(order.biz_type, "out_other"),
+            qty_delta=-qty, amount_delta=-out_amount, unit_cost=it.unit_cost,
+            balance_qty=new_qty, balance_amount=new_amount,
+            user_id=user.id, doc_type="outbound", doc_id=order.id, doc_no=order.order_no,
+            doc_item_id=it.id, remark=f"出库单 {order.order_no} 过账",
+        )
+
+    # R-0263：出库单指定了客户 ⇒ 货权转移（自有仓减少 + 客户仓增加，同一事务）。
+    # 只让「自有仓」走到这里：`_assert_outbound_customer` 已拦掉客户仓/供应商仓填客户的情况。
+    if order.to_customer_id:
+        # H7：货权转移只允许「自有仓 → 客户仓」。客户仓/供应商仓带客户时不得凭空
+        # 在两个客户仓之间搬运货权（movement_legs 只查 doc_type='movement'，现有对账查不出来）。
+        if wh.owner_type != models.OWNER_SELF:
+            raise HTTPException(
+                400,
+                f"货权转移只允许从自有仓出库：「{wh.name}」不是自有仓，"
+                f"不能把货权转入客户仓（客户仓出库请留空客户字段）",
+            )
+        cwh = await _customer_default_warehouse(db, int(order.to_customer_id))
+        await _ensure_balance_rows(db, int(cwh.id), [(it.material_id, None) for it in items])
+        # M3：货权转移同样按 key 排序预锁客户仓库存行
+        await _lock_balances_sorted(
+            db, [(int(cwh.id), int(it.material_id), None) for it in items]
+        )
+        for it in items:
+            bal = await _lock_balance(db, int(cwh.id), it.material_id, None)
+            qty, amount = _q4(it.qty), _q2(it.amount)
+            new_qty, new_amount = _apply_in(bal, qty, amount)
+            _set_balance(bal, new_qty, new_amount)
+            await _write_move(
+                db, warehouse_id=int(cwh.id), location_id=None, material_id=it.material_id,
+                biz_type="in_sale", qty_delta=qty, amount_delta=amount,
+                unit_cost=_q6(it.unit_cost),
+                balance_qty=new_qty, balance_amount=new_amount,
+                user_id=user.id, doc_type="outbound", doc_id=order.id, doc_no=order.order_no,
+                doc_item_id=it.id,
+                remark=f"出库单 {order.order_no} 直发客户，货权转入「{cwh.name}」",
+            )
+
+    # R-0291 P3-B：推进一物一码资产状态（在余额/流水之后、提交之前，同一事务）
+    await _apply_outbound_asset_states(db, order, items, user.id)
+
+    order.status = DOC_POSTED
+    order.posted_by = user.id
+    order.posted_at = _now()
+    _recalc_totals(order, items)
+    await db.commit()
+    await db.refresh(order)
+    return await _outbound_read(db, order)
+
+
+@router.post("/outbound/{oid}/void", response_model=schemas.OutboundRead, dependencies=[Depends(_WRITE)])
+async def void_outbound(oid: int, payload: Optional[dict] = None,
+                        db: AsyncSession = Depends(get_db)):
+    """作废：**仅草稿**。
+
+    已过账的出库单不可撤销：退货 / 返修走反向入库；录错了也用反向单据冲抵后重录 ——
+    盘点调整只处理账实差异，不是纠错手段。
+    """
+    order = await db.get(models.WhOutboundOrder, oid, with_for_update=True)
+    if order is None:
+        raise HTTPException(404, "出库单不存在")
+    if order.status == DOC_VOID:
+        raise HTTPException(400, "该单已作废")
+    if order.status != DOC_DRAFT:
+        raise HTTPException(
+            400,
+            "只有草稿可以作废；已过账的出库单不可撤销 —— "
+            "退货/返修请开反向入库单；录错了同样用反向单据冲抵后重新录入"
+            "（盘点只处理账实差异，不用于纠正录错）",
+        )
+    _assert_doc_follows_source(order, "出库单")
+    order.status = DOC_VOID
+    order.voided_at = _now()
+    order.void_reason = (payload or {}).get("reason")
+    await db.commit()
+    await db.refresh(order)
+    return await _outbound_read(db, order)
+
+
+@router.delete("/outbound/{oid}", dependencies=[Depends(_WRITE)])
+async def delete_outbound(oid: int, db: AsyncSession = Depends(get_db)):
+    order = await _get_outbound(db, oid)
+    if order.status != DOC_DRAFT:
+        raise HTTPException(400, "只有草稿状态的出库单可以删除；已过账请作废")
+    _assert_doc_follows_source(order, "出库单")
+    await db.delete(order)
+    await db.commit()
+    return {"ok": True}
+
+

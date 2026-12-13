@@ -1,0 +1,64 @@
+.welcome {
+  background: linear-gradient(135deg, #1a73e8, #4285f4);
+  color: #fff;
+}
+.welcome-name {
+  font-size: 38rpx;
+  font-weight: 700;
+}
+.welcome .muted {
+  color: rgba(255, 255, 255, 0.85);
+  margin-top: 8rpx;
+}
+.quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16rpx;
+  margin-top: 8rpx;
+}
+.quick-btn {
+  flex: 1 1 40%;
+  background: #fff;
+  border-radius: 16rpx;
+  text-align: center;
+  padding: 36rpx 0;
+  font-size: 28rpx;
+  color: #1a73e8;
+  box-shadow: 0 2rpx 12rpx rgba(0, 0, 0, 0.04);
+}
+
+/* 扫码定位入口（2026-10-25）：现场第一动作，压过概览放最上面 */
+.scan-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #1a73e8;
+}
+.scan-main {
+  flex: 1;
+  min-width: 0;
+}
+.scan-title {
+  color: #fff;
+  font-size: 32rpx;
+  font-weight: 600;
+  margin-bottom: 8rpx;
+}
+.scan-sub {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 24rpx;
+  line-height: 1.5;
+}
+.scan-go {
+  flex: none;
+  width: 88rpx;
+  height: 88rpx;
+  margin-left: 20rpx;
+  border-radius: 44rpx;
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  font-size: 30rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}

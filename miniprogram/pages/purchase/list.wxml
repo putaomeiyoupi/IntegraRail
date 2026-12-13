@@ -1,0 +1,22 @@
+<view class="page">
+  <view class="search">
+    <input placeholder="搜索合同号 / 供应商" value="{{keyword}}" bindinput="onSearch" />
+  </view>
+
+  <view wx:if="{{loading}}" class="muted" style="text-align:center;padding:30rpx">加载中…</view>
+
+  <view wx:elif="{{filtered.length === 0}}" class="empty">{{keyword ? '没有匹配的合同' : '暂无采购合同'}}</view>
+
+  <view wx:for="{{filtered}}" wx:key="id" class="list-item" data-id="{{item.id}}" bindtap="openDetail">
+    <view class="title">{{item.contract_no}}</view>
+    <view class="sub">{{item.supplier_name || '—'}} · 签约 {{item.signDate}}</view>
+    <view class="row" style="border:none;padding-top:12rpx">
+      <text class="tag {{item.statusClass}}">{{item.statusText}}</text>
+      <text class="v" style="font-weight:600">{{item.amountText}}</text>
+    </view>
+  </view>
+
+  <!-- P2：分页触底加载状态提示 -->
+  <view wx:if="{{loadingMore}}" class="muted" style="text-align:center;padding:20rpx">加载中…</view>
+  <view wx:elif="{{!hasMore && filtered.length > 0}}" class="muted" style="text-align:center;padding:20rpx">没有更多了</view>
+</view>

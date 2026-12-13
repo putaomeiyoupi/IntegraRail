@@ -1,0 +1,99 @@
+# 生产编排：FastAPI 应用 + PostgreSQL 18 + pgvector
+#
+# 用法：
+#   1. 复制 .env.example 为 .env 并填写（JWT_SECRET 必须 ≥32 位、CORS_ORIGINS 填真实域名）
+#   2. 启动：  docker compose up -d --build
+#   3. 初始化：应用启动会自动 init_db 建表（无需手动）；
+#              若需演示数据：docker compose exec web python -m app.seed
+#   4. 查看：  docker compose logs -f web
+#
+# 备份：bash scripts/backup_all.sh   （库 + 上传附件）
+# 升级：git pull 后 docker compose up -d --build
+#
+# ⚠️ 数据库镜像：pgvector/pgvector:pg18（非官方 postgres:18.x）—— 见 db 服务注释。
+#    pgvector 镜像中扩展**已预编译但未安装到库**，仍需在目标库执行一次
+#    ``CREATE EXTENSION vector;``（应用侧 init_db 与迁移 0050 会幂等兜底，
+#    但该角色需有权限；POSTGRES_USER 是库 owner，pgvector 官方镜像默认给
+#    POSTGRES_USER 建的是 SUPERUSER，故此处无需额外 DBA 操作）。
+
+services:
+  db:
+    # ⚠️ 必须用 pgvector 官方镜像，不能退回 ``postgres:18.4``（0050 起为硬依赖）：
+    #    附件清洗管线的 embedding 列是 pgvector 的 ``vector`` 类型，迁移 0050 与 init_db
+    #    都会 ``CREATE EXTENSION vector``；官方 ``postgres`` 镜像**不含**该扩展，
+    #    容器启动会在迁移处失败。
+    #    ``pgvector/pgvector:pg18`` = 官方 postgres 18 + pgvector 已编译安装，
+    #    镜像由 pgvector 仓库自行维护、追踪 PG 18 最新补丁版（实测 2026-08-13 推送），
+    #    与原先的 ``postgres:18.4`` 同版本线。用主版本 tag 而非 ``:pg18.4``
+    #    —— 后者在 pgvector 侧不存在，13.4 的旧 tag 也已移除。
+    #    （给旧 ``postgres:18.4`` 打 pgvector 需要自建 Dockerfile 从源码编译，
+    #      显著拉长构建时间，且要自行跟进扩展版本，不推荐。）
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ssr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-sunshinerose}
+    volumes:
+      # 数据目录可经环境变量 SSR_DATA_ROOT 覆盖（默认群晖路径），换机部署无需改本文件
+      - ${SSR_DATA_ROOT:-/volume1/docker/sunshinerose}/pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ssr} -d ${POSTGRES_DB:-sunshinerose}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    # ⭐ 日志总量上限（2026-09-20）：PG 的日志同样走 docker 收集，由 driver 兜住总量。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # 不暴露端口到宿主机，仅 app 容器内访问（更安全）
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    restart: unless-stopped
+    # ⭐ 2026-09-20 进程拆分 P3：本容器内跑 **两个进程**（web + 清洗 worker）——
+    #    停机时 entrypoint 要先让 worker 把当前附件跑完（单附件实测最长约 9.7s，
+    #    worker 自身宽限 20s）⇒ docker 默认的 **10s 不够**。
+    stop_grace_period: 30s
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # 运行环境写死为 production（不依赖 .env，防默认回落 development）：
+      # development 下 main.py 会放行弱/默认 JWT 密钥并开放 /docs，绝不能在生产编排里出现。
+      ENVIRONMENT: production
+      # 由 compose 注入，连接 db 服务（无需在 .env 里写 DATABASE_URL）
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ssr}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-sunshinerose}
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      # 容器内固定为 /app/uploads（即 bind mount 目标，对应 NAS 上的 /volume1/docker/sunshinerose/uploads）；覆盖 .env 里的本地盘路径
+      UPLOAD_ROOT: /app/uploads
+    volumes:
+      # 上传文件目录随 SSR_DATA_ROOT 覆盖（默认群晖路径）
+      - ${SSR_DATA_ROOT:-/volume1/docker/sunshinerose}/uploads:/app/uploads
+    ports:
+      # 仅监听本机回环，由 Caddy/nginx 反代对外；如需临时直连可改为 "8000:8000"
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      # 审计 P2：探 /healthz/db（SELECT 1）而非仅 HTTP —— DB 不可用时容器判不健康
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; urllib.request.urlopen('http://localhost:8000/healthz/db', timeout=5); sys.exit(0)\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    # ⭐ 日志总量上限（2026-09-20）：走 stdout 交 docker 收集，由 log driver 兜住总量。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# 已改用 bind mount（见各服务 volumes），默认数据落在 NAS 共享目录 /volume1/docker/sunshinerose/，
+# 可用环境变量 SSR_DATA_ROOT 覆盖（例：export SSR_DATA_ROOT=/data/ssr && docker compose up -d）。
+# 该路径请按你群晖的实际共享文件夹调整（在"共享文件夹"里新建 docker，再建子目录 sunshinerose）。
+# 好处：上传的图片/PDF 可在 DSM 文件管理器中直接浏览，且能用 Hyper Backup 单独备份该目录。

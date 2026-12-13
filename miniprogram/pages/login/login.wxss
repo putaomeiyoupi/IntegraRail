@@ -1,0 +1,78 @@
+.login-wrap {
+  min-height: 100vh;
+  background: linear-gradient(180deg, #1a73e8 0%, #1a73e8 38%, #f2f3f5 38%, #f2f3f5 100%);
+  padding: 0 48rpx;
+  box-sizing: border-box;
+}
+
+.logo {
+  color: #fff;
+  font-size: 48rpx;
+  font-weight: 700;
+  text-align: center;
+  padding-top: 140rpx;
+}
+
+.sub-title {
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 26rpx;
+  text-align: center;
+  margin-top: 16rpx;
+}
+
+.form {
+  background: #fff;
+  border-radius: 20rpx;
+  padding: 40rpx 32rpx;
+  margin-top: 60rpx;
+  box-shadow: 0 8rpx 30rpx rgba(0, 0, 0, 0.12);
+}
+
+.login-btn {
+  margin-top: 24rpx;
+  width: 100%;
+}
+
+.err {
+  color: #d93025;
+  font-size: 24rpx;
+  margin: 8rpx 0 4rpx;
+}
+
+.addr-tip {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 10rpx;
+  font-size: 22rpx;
+  color: #9aa0a6;
+}
+
+.reset-link {
+  color: #1a73e8;
+  padding: 4rpx 8rpx;
+}
+
+.demo-box {
+  margin-top: 48rpx;
+  background: #fff;
+  border-radius: 20rpx;
+  padding: 28rpx 32rpx;
+}
+
+.demo-title {
+  font-size: 26rpx;
+  color: #6b7280;
+  margin-bottom: 16rpx;
+}
+
+.demo-item {
+  font-size: 26rpx;
+  color: #1a73e8;
+  padding: 14rpx 0;
+  border-bottom: 1rpx solid #f0f1f3;
+}
+
+.demo-item:last-child {
+  border-bottom: none;
+}

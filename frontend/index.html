@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>项目助手</title>
+<!-- 站点图标（2026-11-28）：此前没有任何 icon，浏览器每次加载都会请求 /favicon.ico
+     并报 404（DevTools console 里唯一的 error）。用内联 SVG 而不是新增静态文件：
+     后端没有 /favicon.ico 路由，加文件还要动静态路由；data URI 零请求、零路由。 -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%231f5fbf'/%3E%3Cpath d='M32 50c-9.4 0-17-6.6-17-15 0-9.6 8.5-17.2 17-23 8.5 5.8 17 13.4 17 23 0 8.4-7.6 15-17 15z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/ui/index.css">
+<!-- 这两个模块挂在 <head>（CSS 之后、body 之前），顺序不能换：
+     ① inline_events.js —— 委托层，必须全站第一个模块（守卫 test_inline_events_loaded_before_any_module）；
+        它在 head 里加载时 document 仍是 loading ⇒ 监听器挂到 DOMContentLoaded，行为与原来放 body 末尾一致。
+     ② theme.js —— 只做「读 localStorage → 写 <html data-theme>」，晚一帧就会闪浅色（FOUC）。
+        ⚠️ 它不渲染、不碰事件，所以排在委托层之后是安全的。 -->
+<script src="/ui/js/inline_events.js"></script>
+<script src="/ui/js/theme.js"></script>
+<!-- ③ browser_guard.js —— 浏览器基线守卫（2026-11-21）。必须早于 body 末尾的任何模块，
+     且**刻意写成 ES5**：它是唯一要能在「跑不动其它模块」的浏览器上执行的文件
+     （360/QQ 兼容模式 = IE 内核），箭头函数/const 会让整个文件变成语法错误、守卫失效。
+     基线真源 = docs/BROWSER_BASELINE.md。 -->
+<script src="/ui/js/browser_guard.js"></script>
+</head>
+<body>
+
+<header>
+  <div>
+    <h1>开往交付｜让项目顺利抵达</h1>
+    <div class="sub">版本 <span id="appVersion">—</span></div>
+  </div>
+  <!-- 向量化进度（step 4/5）：由 ingest_progress.js 轮询 /ingest/progress 填充；
+       header 是 flex + space-between，u-mla(margin-left:auto) 让它靠右紧贴用户区。
+       ⚠️ 任务跑在服务端，关浏览器不影响；此处仅展示。 -->
+  <div id="ingestProgress" class="hidden u-mla"></div>
+  <div id="userbox" class="hidden">
+    <span id="uname"></span> · <span id="urole" class="pill"></span>
+    <button class="ghost sm u-ml10" id="btn-gohome" data-act="App.showPortal">返回门户</button>
+    <button class="ghost sm u-ml6" data-act="Users.openMyAccount">我的账号</button>
+    <button class="ghost sm u-ml6" data-act="doLogout">退出</button>
+    <!-- 配色切换（方案 A：接在现有按钮排末尾，不改造头像菜单）。
+         菜单项点击 → inline_events 分发到 Theme.set → 写 localStorage + 切 <html data-theme>。 -->
+    <span class="theme-menu" id="themeMenu">
+      <button class="ghost sm u-ml6" id="btn-theme" data-act="Theme.toggleMenu"
+              aria-haspopup="true" aria-expanded="false">配色 ▾</button>
+      <div class="theme-pop" id="themePop" role="menu" aria-label="配色方案">
+        <div class="theme-pop-t">配色方案</div>
+        <button class="theme-opt" role="menuitemradio" aria-checked="false"
+                data-theme-opt="light" data-act="Theme.set" data-args="[&quot;light&quot;]">浅色<span class="theme-ck">✓</span></button>
+        <button class="theme-opt" role="menuitemradio" aria-checked="false"
+                data-theme-opt="dark" data-act="Theme.set" data-args="[&quot;dark&quot;]">深色<span class="theme-ck">✓</span></button>
+      </div>
+    </span>
+  </div>
+</header>
+
+<!-- 门户页：登录后默认进入；按模块级权限显示功能入口按钮 -->
+<div id="portalView" class="wrap hidden">
+  <div class="grid cols-2 portal-grid" id="portalGrid"></div>
+</div>
+
+<!-- 登录 -->
+<div id="loginView" class="wrap login">
+  <div class="card">
+    <h2>登录</h2>
+    <label for="apiUrl">API 地址</label>
+    <!-- autocomplete（2026-11-20）：登录框此前只给 id、不给语义，DevTools Issues 报
+         「An element doesn't have an autocomplete attribute」。⚠️ 密码框刻意用
+         `new-password` 而不是 `current-password`：本页预填的是演示口令，用 current-password
+         会让 Chrome 弹「保存密码 / 下次自动填入」，把共享演示机上的旧口令带到别的账号登录里。
+         `apiUrl` 不是登录字段，显式 off 免得被密码管理器当成用户名。 -->
+    <input id="apiUrl" value="" autocomplete="off" placeholder="默认连接当前站点（可改为其他后端地址）" />
+    <label for="username">用户名</label>
+    <input id="username" value="admin" autocomplete="username" />
+    <label for="password">密码</label>
+    <input id="password" type="password" value="admin123" autocomplete="new-password" />
+    <button class="w100 u-mt14" data-act="doLogin">登录</button>
+    <div id="loginErr" class="err"></div>
+    <div class="muted u-mt12 u-fs12">
+      演示账号：admin/admin123（管理员）· demo1/demo1123 · demo2/demo2123 ·
+      demo3/demo3123 · demo4/demo4123（账号名不代表岗位，权限见 README 账号表）
+    </div>
+  </div>
+</div>
+
+<!-- 主界面 -->
+<div id="mainView" class="wrap hidden">
+  <div class="grid cols-4" id="dashboard"></div>
+
+  <nav class="tabs">
+    <!-- 2026-11-21 批次 4：主模块页签由 `<div>` 改为 `<button type="button">`。
+         原来是不可聚焦的 div ⇒ 纯键盘用户**根本切不了模块**（只能靠鼠标）。
+         `<button>` 自带焦点、Enter/Space 激活，且 `data-act` 委托层对二者一视同仁。
+         ⚠️ 其余页签（资料库 / 用户管理 / 调试 / 仓库）本来就是 button，无需改动。 -->
+    <button type="button" class="tab active" aria-current="true" data-tab="supply" data-act="App.switchTab" data-args="[&quot;supply&quot;]">供货合同</button>
+    <button type="button" class="tab" data-tab="purchase" data-act="App.switchTab" data-args="[&quot;purchase&quot;]">采购合同</button>
+    <button type="button" class="tab" data-tab="paymatch" data-act="App.switchTab" data-args="[&quot;paymatch&quot;]">资金匹配</button>
+    <button type="button" class="tab" data-tab="party" data-act="App.switchTab" data-args="[&quot;party&quot;]">往来单位</button>
+    <button type="button" class="tab" data-tab="trace" data-act="App.switchTab" data-args="[&quot;trace&quot;]">物资追溯</button>
+    <button type="button" class="tab" data-tab="printmanage" data-act="App.switchTab" data-args="[&quot;printmanage&quot;]">打印管理</button>
+    <button type="button" class="tab hidden" id="tab-numbering" data-tab="numbering" data-act="App.switchTab" data-args="[&quot;numbering&quot;]">编号规则</button>
+  </nav>
+
+  <div id="panel"></div>
+</div>
+
+<!-- 物资主数据独立页面（门户→物资主数据进入；2026-12-02 从合同页签拆出，R-0291 P1-B）
+     ⚠️ 容器 id 固定为 materialPanel：materials.js 的渲染目标从合同主面板 #panel 改到这里，
+        两个视图不能共用 #panel（id 不可重复）。 -->
+<div id="materialView" class="wrap hidden">
+  <div id="materialPanel"></div>
+</div>
+
+<!-- 资料库独立页面（门户→资料库进入；非合同管理界面的 tab） -->
+<div id="libraryView" class="wrap hidden">
+  <div class="sec-title u-mv16-12">资料库</div>
+  <div class="d-flex u-g10 u-mb12 u-fww">
+    <button class="tab active" aria-current="true" id="lib_tab_files" data-act="Library.setTab" data-args="[&quot;files&quot;]">文件浏览</button>
+    <button class="tab hidden" id="lib_tab_arch" data-act="Library.setTab" data-args="[&quot;arch&quot;]">归档管理</button>
+    <button class="tab" id="lib_tab_up" data-act="Library.setTab" data-args="[&quot;up&quot;]">文件上传</button>
+    <button class="tab" id="lib_tab_tags" data-act="Library.setTab" data-args="[&quot;tags&quot;]">标签管理</button>
+    <button class="tab hidden" id="lib_tab_clean" data-act="Library.setTab" data-args="[&quot;clean&quot;]">清洗状态</button>
+    <button class="tab hidden" id="lib_tab_rag" data-act="Library.setTab" data-args="[&quot;rag&quot;]">清洗设置</button>
+  </div>
+  <div id="lib_main" class="card u-mb0"></div>
+</div>
+
+<!-- 调试管理独立页面（门户→调试管理进入；v2.1 双树 + 设备调试表 + 模板 + 统计 + 节点级 ACL） -->
+<div id="commissioningView" class="wrap hidden">
+  <div class="d-flex u-g10 u-aic u-mv16-12 u-fww">
+    <div class="sec-title u-m0">调试管理</div>
+    <span class="fx1"></span>
+    <div class="d-flex u-g10" id="cs_tabs"></div>
+  </div>
+  <div id="cs_main" class="card u-mb0"></div>
+</div>
+
+<!-- 实物码独立页面（门户→实物码进入；2026-12-13 从「仓库管理」页签拆出，R-0375）
+     ⚠️ 为什么独立：实物码是「一台设备」的**终身身份**，其生命周期横跨采购（到货即建码）→
+        仓库（入库/出库/调拨/盘点）→ 交付 → 将来的调试。挂在仓库下面会让「调试人员查这台机器的码」
+        必须借仓库权限，而仓库页的职责是单据与库存 —— 两种视角混在一页，入口也会被越加越多的
+        仓库页签埋掉。
+     ⚠️ 容器 id 固定为 asset_main：asset.js 的渲染目标写死在这里，不能复用 #wh_main
+        （两个视图的 id 不能重复，否则 querySelector 命中另一个视图）。 -->
+<div id="assetView" class="wrap hidden">
+  <div class="d-flex u-g10 u-aic u-mv16-12 u-fww">
+    <div class="sec-title u-m0">实物码</div>
+    <span class="fx1"></span>
+    <span class="muted u-fs12">一物一码 · 终身唯一 · 以码为线索查一台设备的全生命周期</span>
+  </div>
+  <div id="asset_main" class="card u-mb0"></div>
+</div>
+
+<!-- 仓库管理独立页面（门户→仓库管理进入；2026-11-05）
+     子页签：库存总览 / 库存流水 / 入库 / 出库 / 调拨 / 客户退回 / 盘点 / 组装拆解 / 仓库设置。
+     ⚠️ 实物码台账不再是本页页签（2026-12-13 拆为独立模块，见上方 #assetView）；本页只在需要
+        「按某件物资看它的码」时**跳转**过去（`Warehouse.openAssetCodes` → `App.showAsset`）。
+     ⚠️ 库位为**可选**维度：仅当仓库开启 location_enabled 时，出入库明细才显示库位选择。 -->
+<div id="warehouseView" class="wrap hidden">
+  <div class="d-flex u-g10 u-aic u-mv16-12 u-fww">
+    <div class="sec-title u-m0">仓库管理</div>
+    <span class="fx1"></span>
+    <div class="d-flex u-g10" id="wh_tabs"></div>
+  </div>
+  <div id="wh_main" class="card u-mb0"></div>
+</div>
+
+<!-- 用户管理页面（门户→用户管理进入；仅 admin 即 user:manage 可见入口）。
+     五个子页签：① 账号管理（账号资料 / 启停 / 改密 / 删除）/ ② 权限（逐用户两层权限 + 按模板填充）/
+     ③ 资源授权（三段资源级 ACL，见 users_acl.js）/ ④ 审计查询（audit.js，2026-09-26 从**合同管理**页签迁来，
+     放在「权限模板」左侧）/ ⑤ 权限模板（模板本体，与 ② 共用同一套两层编辑器）。
+     ⚠️ 四处旧入口已**全部撤除**：合同管理「用户与权限」（R-0132，2026-09-26）、合同管理「合同权限」、
+     资料库「权限管理」、调试管理「权限管理」（三者同日第三批，R-0142 ① / R-0134 ① / R-0135 ①）；
+     ⚠️ 2026-09-26 第五处：合同管理「审计查询」页签**迁入本页**（使用者要求：审计属用户/权限域）。
+     ⇒ 权限配置与审计的入口**只有本页**；后端端点与权限码一字未动。 -->
+<div id="userManageView" class="wrap hidden">
+  <div class="d-flex u-row-center u-fww u-gap10 u-mv16-12">
+    <div class="sec-title u-m0">用户管理</div>
+    <span class="fx1"></span>
+    <button class="tab active" aria-current="true" id="um_tab_accounts" data-act="Users.setSubTab" data-args="[&quot;accounts&quot;]">账号管理</button>
+    <button class="tab" id="um_tab_perm" data-act="Users.setSubTab" data-args="[&quot;perm&quot;]">权限</button>
+    <button class="tab" id="um_tab_acl" data-act="Users.setSubTab" data-args="[&quot;acl&quot;]">资源授权</button>
+    <button class="tab" id="um_tab_audit" data-act="Users.setSubTab" data-args="[&quot;audit&quot;]">审计查询</button>
+    <button class="tab" id="um_tab_tpl" data-act="Users.setSubTab" data-args="[&quot;tpl&quot;]">权限模板</button>
+  </div>
+  <div id="um_main" class="card u-mb0"></div>
+  <div id="um_perm" class="hidden"></div>
+  <div id="um_acl" class="hidden"></div>
+  <div id="um_audit" class="hidden"></div>
+  <div id="um_tpl" class="hidden"></div>
+</div>
+
+<!-- ② 权限 / ④ 权限模板 两个子页签共用同一套「两层权限编辑器」（Users.edL1Html / edL2Html）：
+     上半 = 模块准入表（3 行，带「实际闸门」列 + 一致性提醒），下半 = 模块内权限表（按 group 分组，
+     固定可视高 + 表内滚动）。⚠️ 两个实例的 DOM **同时存在于文档中**（各在自己 section 里）——
+     所以实例内部的查询一律 `edRoot(pfx)` 限定作用域，且 DOM id 带 up_ / tp_ 前缀（守卫查 id 唯一）。
+     ⚠️ 原来这里还有独立的「模块权限」子页签（#modperm_main + module_perm.js 的「用户×模块」表）——
+     它已并入 ② 的上半（准入层），module_perm.js 已删除，避免同一份 module:* 出现两处编辑入口。 -->
+
+<!-- 弹窗（2026-11-21 批次 2：`div.modal` → 原生 `<dialog>`）
+     `showModal()` 由浏览器提供三件此前要手写的事：焦点陷阱、Esc 关闭、关闭后焦点归还。
+     ⚠️ 遮罩外观仍走 `.modal{background:var(--mask)}` + `::backdrop{background:transparent}`：
+        `::backdrop` 在 Chrome 122 之前**不继承**自定义属性（`var(--mask)` 会失效），
+        故遮罩留在 dialog 自身、由它铺满视口，backdrop 反而必须透明。
+     ⚠️ 关闭控件改成 `<button type="button">`：原 `<span>` 不可聚焦，纯键盘用户除了 Esc 没有别的路径，
+        语音控制软件也无法识别「这里是能点的关闭」。 -->
+<dialog class="modal" id="modal"><div class="box" tabindex="-1">
+  <button type="button" class="close" data-act="closeModal" aria-label="关闭">×</button>
+  <div id="modalBody"></div>
+</div></dialog>
+
+<!-- 供货下单打印单弹窗（点击遮罩不关闭，仅 × / 关闭 / 打印 / ESC 可关闭）
+     🔴 2026-11-21 批次 2 刻意**不**改成 `<dialog>`：它的 `@media print` 依赖
+        `#printModal{position:static;display:block}` 把弹窗拉回普通流才能"只印一次"
+        （见 index.css「打印隔离」注释）。`showModal()` 会把它放进 top layer，
+        那里 `position:static` 的语义与普通流不同 —— 叠印套打要求 1:1，不值得为一致性冒这个险。
+        键盘可达性由显式 Esc 监听 + 真实的「关闭」按钮保证。 -->
+<div class="modal" id="printModal"><div class="box box-print">
+  <button type="button" class="close" data-act="closePrintModal" aria-label="关闭">×</button>
+  <div id="printArea"></div>
+  <div class="u-mt14 d-flex u-jcfe u-g8">
+    <button class="ghost sm" data-act="closePrintModal">关闭</button>
+    <button class="sm primary" data-act="window.print">打印</button>
+  </div>
+</div></div>
+
+<!-- 全局提示。`popover="manual"` 是**必需**的（2026-12-10）：主弹窗 `#modal` 是
+     `<dialog>` + `showModal()`，处于 top layer，**任何 z-index 都压不住它** ——
+     此前 toast 排在 `z-index:99`，弹窗内触发的报错全部被遮住（表现为"点了没反应"）。
+     用 popover 让提示也进 top layer，才能盖在 dialog 之上。 -->
+<div class="toast" id="toast" popover="manual" role="status" aria-live="polite"></div>
+
+<div class="pop" id="colFilterPop"></div>
+<div class="pop" id="colFilterPopPur"></div>
+<div class="pop" id="matColFilterPop"></div>
+<!-- 🔴 2026-10-20：此处原有 `#cs_ti_stage_pop`（模板项「所属阶段」▾ 多选浮层）已随
+     阶段归属改成「矩阵勾选表」整体删除（行=调试项 / 列=阶段 / 格=勾选）。
+     阶段勾选不再有任何跨弹窗的悬浮态 ⇒ 无需额外收口。 -->
+
+<!-- R-0317：后端真源常量注入（分类层级等），必须在 common.js 之前 -->
+<script src="/ui-config.js"></script>
+<script src="/ui/js/common.js"></script>
+<script src="/ui/js/pager.js"></script>
+<script src="/ui/js/tree.js"></script>
+<script src="/ui/js/tag_rules.js"></script>
+<script src="/ui/js/col_filter.js"></script>
+<script src="/ui/js/pricing_apply.js"></script>
+<script src="/ui/js/http.js"></script>
+<script src="/ui/js/auth.js"></script>
+<script src="/ui/js/permissions.js"></script>
+<script src="/ui/js/contracts_supply.js"></script>
+<script src="/ui/js/contracts_purchase.js"></script>
+<script src="/ui/js/materials.js"></script>
+<script src="/ui/js/parties.js"></script>
+<script src="/ui/js/matching.js"></script>
+<script src="/ui/js/trace.js"></script>
+<script src="/ui/js/kanban.js"></script>
+<script src="/ui/js/attachments.js"></script>
+<script src="/ui/js/library.js"></script>
+<script src="/ui/js/library_upload.js"></script>
+<script src="/ui/js/library_browse.js"></script>
+<script src="/ui/js/library_arch.js"></script>
+<script src="/ui/js/ingest_status.js"></script>
+<script src="/ui/js/users.js"></script>
+<script src="/ui/js/users_acl.js"></script>
+<script src="/ui/js/audit.js"></script>
+<script src="/ui/js/numbering.js"></script>
+<script src="/ui/js/settings.js"></script>
+<script src="/ui/js/ingest_progress.js"></script>
+<!-- nav_history.js（2026-12-02）：浏览器历史集成。必须在 app.js **之前**加载 ——
+     app.js 的 `_showView` / `switchTab` 会调用 `Nav.*`，虽然运行时才取，
+     但顺序写对可避免将来有人把调用改成加载期执行。它不依赖任何模块（只在运行时用 App/Common）。 -->
+<script src="/ui/js/nav_history.js"></script>
+<!-- v2.6 S10：commissioning.js（121KB）+ print.js（57KB）首屏不需要，
+     进入对应 tab 时由 app.js 通过 lazyLoad（common.js）动态加载。
+     asset.js（2026-12-13 实物码独立页）同理：首屏不下载，进页时懒加载。
+     列表同步加载现为 24 个 script（A 方案 2026-09-10 新增 tree.js，通用树纯函数层，约 5KB；
+     D24b 2026-09-21 新增 tag_rules.js，标签树建索引 / 打标规则 / 树渲染小工具的单一真源）。
+     ⚠️ tag_rules.js 必须排在 library_upload / library_browse / library_arch 之前 ——
+        这四个文件在**运行时**才读 window.TagRules，但顺序写对可避免将来有人改成加载期调用。 -->
+<script src="/ui/js/app.js"></script>
+</body>
+</html>

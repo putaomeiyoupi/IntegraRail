@@ -1,0 +1,66 @@
+<view class="page">
+  <view class="scan-bar" bindtap="scanCode">
+    <text class="scan-bar-text">有纸质单据？扫码直接定位到该笔记录</text>
+    <text class="scan-bar-go">扫一扫</text>
+  </view>
+
+  <view class="card">
+    <view class="seg">
+      <view class="seg-item {{type==='supply'?'on':''}}" data-t="supply" bindtap="onType">供货合同</view>
+      <view class="seg-item {{type==='purchase'?'on':''}}" data-t="purchase" bindtap="onType">采购合同</view>
+    </view>
+
+    <block wx:if="{{type}}">
+      <view class="field"><label>合同编号</label>
+        <picker range="{{contracts}}" range-key="label" value="{{contractIndex}}" bindchange="onContract">
+          <view class="picker-val {{contracts.length ? '' : 'placeholder'}}">{{contracts.length ? contracts[contractIndex].label : '请选择合同'}}</view>
+        </picker>
+      </view>
+      <view class="field"><label>物资明细</label>
+        <picker range="{{items}}" range-key="label" value="{{itemIndex}}" bindchange="onItem">
+          <view class="picker-val {{items.length ? '' : 'placeholder'}}">{{items.length ? items[itemIndex].label : '请先选择合同'}}</view>
+        </picker>
+      </view>
+      <button class="btn-primary" loading="{{tracing}}" bindtap="doTrace">物资追溯</button>
+    </block>
+    <view wx:else class="muted" style="text-align:center;padding:20rpx">请选择合同类型</view>
+  </view>
+
+  <!-- 追溯结果 -->
+  <block wx:if="{{result}}">
+    <view class="card">
+      <view class="card-title">中心物资</view>
+      <view class="row"><text class="k">名称</text><text class="v">{{result.centralView.name}}</text></view>
+      <view class="row"><text class="k">编码</text><text class="v">{{result.centralView.code || '—'}}</text></view>
+      <view class="row"><text class="k">计划数量</text><text class="v">{{result.centralView.qty}}</text></view>
+      <view class="row"><text class="k">单价</text><text class="v">{{result.centralView.price}}</text></view>
+    </view>
+
+    <view class="card" wx:if="{{result.matches.length}}">
+      <view class="card-title">{{result.isSupply ? '匹配采购' : '匹配供货'}}</view>
+      <view wx:for="{{result.matches}}" wx:key="counterContract" class="match">
+        <view class="match-h">{{item.counterContract}} · {{item.party || '—'}}</view>
+        <view class="muted">对应物资：{{item.counterName}} ｜ 匹配量 {{item.matchQty}}</view>
+        <view wx:if="{{item.note}}" class="muted">备注：{{item.note}}</view>
+        <view wx:for="{{item.subs}}" wx:for-item="s" wx:key="no" class="sub-row">
+          <text class="tag tag-open">{{s.kind}}</text>
+          <text class="sub-no">{{s.no}}</text>
+          <text class="sub-q">{{s.qty}}</text>
+          <text class="sub-d">{{s.date}}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="card" wx:if="{{result.flows.length}}">
+      <view class="card-title">本侧流转</view>
+      <view wx:for="{{result.flows}}" wx:key="no" class="sub-row">
+        <text class="tag tag-default">{{item.kind}}</text>
+        <text class="sub-no">{{item.no}}</text>
+        <text class="sub-q">{{item.qty}}</text>
+        <text class="sub-d">{{item.date}}</text>
+      </view>
+    </view>
+  </block>
+
+  <view wx:if="{{loading}}" class="muted" style="text-align:center;padding:20rpx">加载中…</view>
+</view>

@@ -1,0 +1,42 @@
+<view class="page">
+  <view class="lib-search">
+    <input class="lib-input" placeholder="搜索名称 / 规格 / 品牌" value="{{q}}" bindinput="onSearchInput" confirm-type="search" bindconfirm="onSearchConfirm" />
+    <view wx:if="{{q}}" class="lib-clear" bindtap="clearSearch">✕</view>
+  </view>
+
+  <view wx:if="{{noPerm}}" class="empty">当前账号没有物资查看权限（party:read），请联系管理员开通。</view>
+  <view wx:elif="{{loading}}" class="muted" style="text-align:center;padding:30rpx">加载中…</view>
+  <block wx:else>
+    <view wx:if="{{list.length===0}}" class="empty">{{q ? '没有匹配的物资' : '物资库为空'}}</view>
+
+    <view wx:for="{{list}}" wx:for-item="mat" wx:for-index="mi" wx:key="id" class="mat-item">
+      <view data-i="{{mi}}" bindtap="toggleRow">
+        <view class="mat-title">
+          <text>{{mat.name}}</text>
+          <text class="mat-code">{{mat.code}}</text>
+        </view>
+        <view class="mat-meta">{{mat.metaText || '—'}}</view>
+        <view class="mat-foot">
+          <text wx:if="{{mat.category}}" class="mat-cat">{{mat.category}}</text>
+          <!-- 入口常显：库里多数物资没有附件，若「有附件才显示」，
+               用户会以为这个能力根本没做（2026-10-25 实际反馈） -->
+          <text wx:if="{{mat.attCount}}" class="mat-att">附件 {{mat.attCount}} {{mat.attOpen ? '▾' : '›'}}</text>
+          <text wx:else class="mat-att">附件 {{mat.attOpen ? '▾' : '›'}}</text>
+        </view>
+      </view>
+
+      <view wx:if="{{mat.attOpen}}" class="att-block">
+        <view wx:if="{{!mat.attCount}}" class="att-empty">暂无附件（可在 Web 端物资库上传照片 / 图纸）</view>
+        <view wx:for="{{mat.attachments}}" wx:for-item="att" wx:for-index="ai" wx:key="id"
+              class="att-row" data-i="{{mi}}" data-ai="{{ai}}" bindtap="openAtt">
+          <text class="att-kind">{{att.kindText}}</text>
+          <text class="att-name">{{att.name}}</text>
+          <text class="att-size">{{att.sizeText}}</text>
+        </view>
+      </view>
+    </view>
+
+    <view wx:if="{{loadingMore}}" class="muted" style="text-align:center;padding:20rpx">加载更多…</view>
+    <view wx:elif="{{!hasMore && list.length}}" class="muted" style="text-align:center;padding:20rpx">没有更多了</view>
+  </block>
+</view>

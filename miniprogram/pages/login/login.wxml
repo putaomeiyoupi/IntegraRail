@@ -1,0 +1,34 @@
+<view class="login-wrap">
+  <view class="logo">项目助手</view>
+  <view class="sub-title">项目助手 · 移动端</view>
+
+  <view class="form">
+    <view class="field">
+      <label>用户名</label>
+      <input placeholder="请输入用户名" value="{{username}}" bindinput="onInputUser" />
+    </view>
+    <view class="field">
+      <label>密码</label>
+      <input placeholder="请输入密码" password value="{{password}}" bindinput="onInputPwd" />
+    </view>
+    <view class="field">
+      <label>服务器地址</label>
+      <input placeholder="{{defaultBaseUrl}}" value="{{baseUrl}}" bindinput="onInputBaseUrl" />
+      <view class="addr-tip">
+        <text>留空使用默认地址</text>
+        <text class="reset-link" bindtap="resetBaseUrl">恢复默认</text>
+      </view>
+    </view>
+
+    <view wx:if="{{error}}" class="err">{{error}}</view>
+
+    <button class="btn-primary login-btn" loading="{{loading}}" bindtap="onLogin">登录</button>
+  </view>
+
+  <view class="demo-box">
+    <view class="demo-title">演示账号（点击填充）</view>
+    <view>
+      <view class="demo-item" wx:for="{{demo}}" wx:key="user" data-d="{{item}}" bindtap="fillDemo">{{item.label}}</view>
+    </view>
+  </view>
+</view>

@@ -1,0 +1,38 @@
+{
+  "pages": [
+    "pages/login/login",
+    "pages/dashboard/dashboard",
+    "pages/supply/list",
+    "pages/supply/detail",
+    "pages/purchase/list",
+    "pages/purchase/detail",
+    "pages/trace/trace",
+    "pages/material/material",
+    "pages/parties/parties",
+    "pages/library/library",
+    "pages/profile/profile"
+  ],
+  "window": {
+    "navigationBarBackgroundColor": "#1a73e8",
+    "navigationBarTitleText": "项目助手",
+    "navigationBarTextStyle": "white",
+    "backgroundColor": "#f2f3f5",
+    "enablePullDownRefresh": false
+  },
+  "tabBar": {
+    "color": "#8a8a8a",
+    "selectedColor": "#1a73e8",
+    "backgroundColor": "#ffffff",
+    "borderStyle": "black",
+    "list": [
+      { "pagePath": "pages/dashboard/dashboard", "text": "看板" },
+      { "pagePath": "pages/supply/list", "text": "供货合同" },
+      { "pagePath": "pages/purchase/list", "text": "采购合同" },
+      { "pagePath": "pages/trace/trace", "text": "物资追溯" },
+      { "pagePath": "pages/profile/profile", "text": "我的" }
+    ]
+  },
+  "style": "v2",
+  "lazyCodeLoading": "requiredComponents",
+  "sitemapLocation": "sitemap.json"
+}

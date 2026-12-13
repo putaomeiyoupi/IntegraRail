@@ -1,0 +1,42 @@
+<view class="page">
+  <view class="card">
+    <view class="avatar">{{user ? user.username[0] : '?'}}</view>
+    <view class="uname">{{user ? user.username : '未登录'}}</view>
+    <view class="muted">{{isSuper ? '超级管理员' : '普通用户'}} · {{user && user.is_active ? '已启用' : '已禁用'}}</view>
+  </view>
+
+  <!-- 功能入口紧跟账号卡片：此前放在权限码之后，admin 有 22 个权限码 ⇒ 被挤出首屏、实际找不到 -->
+  <view class="card menu-card">
+    <view class="menu-item" bindtap="goMaterial">
+      <text class="menu-label">物资查询</text>
+      <text class="menu-sub">按名称 / 规格 / 品牌搜索</text>
+      <text class="menu-arrow">›</text>
+    </view>
+    <view class="menu-item" bindtap="goParties">
+      <text class="menu-label">往来单位</text>
+      <text class="menu-sub">客户 / 供应商</text>
+      <text class="menu-arrow">›</text>
+    </view>
+    <view class="menu-item" bindtap="goLibrary">
+      <text class="menu-label">资料库</text>
+      <text class="menu-sub">文件浏览 / 业务归档</text>
+      <text class="menu-arrow">›</text>
+    </view>
+  </view>
+
+  <!-- 权限码默认折叠：它对日常操作只是排查信息，不应占据首屏 -->
+  <view class="card">
+    <view class="card-title perm-head" bindtap="togglePerm">
+      <text>权限码（{{user.permissions.length}}）</text>
+      <text class="perm-toggle">{{permOpen ? '收起' : '展开'}}</text>
+    </view>
+    <block wx:if="{{permOpen}}">
+      <view wx:if="{{user.permissions.length === 0}}" class="muted">无</view>
+      <view class="perm-wrap">
+        <text wx:for="{{user.permissions}}" wx:key="*this" class="perm">{{item}}</text>
+      </view>
+    </block>
+  </view>
+
+  <button class="btn-primary logout" bindtap="logout">退出登录</button>
+</view>

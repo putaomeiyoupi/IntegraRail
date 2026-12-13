@@ -1,0 +1,55 @@
+# 行尾与文本判定策略（2026-09-11 新增）
+#
+# 背景：本机 git 全局 core.autocrlf=true，Windows 检出为 CRLF。仓库内 entrypoint.sh /
+# scripts/*.sh / Caddyfile 会在 Linux 容器（Docker）里直接执行，一旦以 CRLF 入库或检出，
+# 容器内会报 "exec format error" 或 shebang 解析失败。此前仅靠 autocrlf 隐式兜住，
+# 换机器 / 改配置 / 用编辑器另存都可能失守，故显式声明。
+#
+# 约定：仓库内一律以 LF 存储；Windows 侧检出行尾由 core.autocrlf 决定。
+
+* text=auto
+
+# 容器/Unix 下直接 exec 的脚本与配置：强制 LF
+*.sh           text eol=lf
+entrypoint.sh  text eol=lf
+Caddyfile      text eol=lf
+Dockerfile     text eol=lf
+Dockerfile.*   text eol=lf
+
+# git 钩子（`.githooks/pre-commit` / `pre-push`）**没有 .sh 后缀**，不受上面的 `*.sh` 覆盖，
+# 会被 `* text=auto` 按 autocrlf 检出成 CRLF ⇒ `#!/bin/sh\r` 解释失败 ⇒ **整条 pre-push 门禁
+# 静默失效**（重新 clone / 换机器才暴露）。2026-12-02 发版推送门禁落地时一并补上。
+.githooks/*    text eol=lf
+
+# Windows 批处理：CRLF 更稳（cmd.exe 对 LF 批处理支持不完整）
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 🔴 零修改区与第三方 vendor：必须**禁止任何行尾转换**（-text）。
+#
+# 背景（2026-10-05）：方案3 把 mrdoob/three.js 的 editor/ 作为「零修改区」放进
+# demo_scene3d/third_party/，同步升级的前提是**能与 upstream 逐字节比对**。
+# 但本机 core.autocrlf=true ⇒ 检出时 LF→CRLF ⇒ SHA-1 全变 ⇒
+# verify_third_party_pristine.py 会在换机器/重新 clone 后误报「零修改区已被改动」，
+# 守住升级路的那个守门判据反而变成假红。
+#
+# 代价：这些文件在 Windows 侧也保持 LF。对纯 JS/Python 无影响（JS 引擎与
+# Python 都能处理 LF）；对 .sh 已由上面的 eol=lf 规则覆盖。
+demo_scene3d/third_party/**    -text
+demo_scene3d/vendor/**          -text
+
+# 第三方库与二进制：显式声明，避免被 text=auto 误判后做行尾转换而损坏
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.ico   binary
+*.svg   text
+*.pdf   binary
+*.docx  binary
+*.xlsx  binary
+*.pptx  binary
+*.zip   binary
+*.gz    binary
+*.whl   binary

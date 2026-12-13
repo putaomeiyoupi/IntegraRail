@@ -1,0 +1,47 @@
+# 构建上下文排除项（不进入镜像、不传给 docker daemon）
+.git
+.gitignore
+.venv
+venv
+env
+__pycache__
+*.pyc
+*.pyo
+*.egg-info
+.mypy_cache
+.pytest_cache
+.e2e_level
+
+# 运行时数据与密钥（由卷/宿主机提供，勿打包进镜像）
+uploads/
+*.db
+*.db-*
+*.log
+.env
+.env.*
+*.pem
+*.key
+
+# 非运行时目录（减小镜像与构建上下文）
+tests/
+deliverables/
+docs/
+scripts/
+miniprogram/
+node_modules
+dist
+build
+.workbuddy
+.github
+# ⚠️ `fixtures/` **刻意不在此清单**（2026-10-24 反转）：`fixtures/demo_snapshot/` 是
+#    `seed --demo`（dev 库现状快照）的**运行期依赖** —— NAS/群晖 demo 实例必须在
+#    容器内直接跑 `docker exec <容器> python -m app.seed --demo`。
+#    2026-10-22 曾排除该目录，实际后果是容器内 `--demo` 报「demo 快照缺失」、
+#    文档只能让人改用旧的轻量 `--demo-light` ⇒ 与「demo 数据 = dev 库现在这样」相悖。
+#    ⚠️ 公开仓不含 `fixtures/`（`scripts/sync_public.py` 白名单不收 dev 业务数据）
+#    ⇒ 公开侧构建走 `scripts/public/overrides/Dockerfile`（无 COPY fixtures），见 OVERRIDES。
+
+# 容器编排与构建文件（构建器直接从宿主机读取，无需进入上下文）
+docker-compose*.yml
+Dockerfile*
+*.md

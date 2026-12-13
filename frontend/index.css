@@ -1,0 +1,2245 @@
+/* ================================================================================
+   层叠层（Cascade Layers）—— 2026-11-22，R-0287
+   --------------------------------------------------------------------------------
+   顺序：tokens → base → components → utilities（**后者压过前者**，与特异度无关）。
+
+     · tokens      ：仅自定义属性（:root / [data-theme] / html）—— 不与任何规则争优先级。
+     · base        ：元素 / 属性 / 伪类选择器（body、table、th,td、* …）。**总是输给类规则**。
+     · components  ：一切类规则（含 u-* 里的布局助手与 @media）。层内保持原有书写顺序。
+     · utilities   ：**单属性**工具类（u-* / d-*）。无条件压过 components。
+
+   🔴 为什么 utilities 层**只收单属性类**：
+     声明了 margin / padding / border / background / font / flex 等**简写**的工具类留在 components。
+     简写会波及同族的长写（如 .u-para 的 margin 会盖掉 .err 的 margin-top），一旦提到后层就变成
+     「无条件压过」，属于**静默的行为变更**。分桶前后已用级联冲突守卫（test_frontend_cascade_conflicts）
+     核对：命中数必须仍是 0（历史豁免 3 条）。
+
+   🔴 新写样式的纪律（违反会静默改行为，且从源码上看不出来）：
+     1. 组件样式写进 components；元素级重置写进 base；
+     2. 需要**无条件**压过组件时，用单属性工具类或更靠后的层，**不要**再堆 .a .b .c 那种特异度；
+     3. **绝不要把规则写到任何 @layer 块之外** —— 未分层规则优先级高于全部层。
+
+   ⚠️ 预期内的行为变更只有一类：「元素选择器靠特异度压过类规则」的写法现在反过来（类规则胜）。
+     已用 10 屏截图基线逐屏比对确认；若改动导致视觉差异，先跑
+     SSR_VISUAL=1 pytest tests/e2e/test_visual_baseline.py 看差异图。
+   ================================================================================ */
+@layer tokens, base, components, utilities;
+
+@layer tokens {
+  :root{
+    /* 基础（原始） */
+    --bg:#f4f6fa; --panel:#fff; --ink:#1f2937; --muted:#6b7280;
+    --brand:#2563eb; --brand-d:#1d4ed8; --line:#e5e7eb; --ok:#059669;
+    --warn:#d97706; --bad:#dc2626; --chip:#eef2ff;
+    /* 墨色/文字层级（2026-09-07 由 inline 硬编码收编，值照搬，零视觉变化） */
+    --ink-strong:#0f172a; --ink-2:#334155; --ink-3:#475569;
+    --muted-2:#94a3b8; --muted-3:#8a93a2; --muted-4:#64748b;
+    /* 表面/填充（三级由浅到深 + 灰填充 + 模块专用底） */
+    --surface-1:#f8fafc; --surface-2:#f1f5f9; --surface-3:#fafbfc; --fill:#f3f4f6;
+    --surface-tree:#fbfcfe; --surface-drawer:#f6f8fa;
+    /* 边框：中性两级 + 语义色边框 + 提示分隔 */
+    --line-2:#cbd5e1; --line-3:#eee; --line-4:#ccc; --line-hint:#f0f2f5;
+    --line-info:#c7d7fe; --line-danger:#fca5a5;
+    /* 语义：成功强调（绿已并入 --ok；底色/文字分级） */
+    --bad-2:#b91c1c; --bad-bg:#fee2e2;
+    --warn-bg:#fef3c7; --warn-ink:#92400e; --warn-2:#c2410c;
+    /* 语义/色板补充（2026-09-23 `R-0082` FE1：把前端「无对应变量」的硬编码色值收编为变量；
+       ⚠️ **值一律照搬 ⇒ 零视觉变化**，新变量与旧字面量逐字同值。命名按语义族递增编号。） */
+    --chip-ink:#4338ca; --chip-line:#c7d2fe;                        /* 分类树「设备数」旗标 / pill */
+    --warn-bg-2:#fff7ed; --warn-ink-2:#9a3412;
+    --warn-line:#fed7aa; --warn-line-2:#fdba74;                     /* 橙色提示块 /「模板数」旗标 / 锁定提示 */
+    --info-bg:#dbeafe; --info-ink:#1e40af;                          /* tag-info */
+    --ok-bg:#dcfce7; --ok-bg-2:#f0fdf4; --ok-d:#15803d; --ok-line:#bbf7d0;   /* 成功态：底 / 浅底 / 深字 / 边框 */
+    --bad-bg-2:#fef2f2; --bad-line:#fecaca; --bad-ink:#991b1b;      /* 失败态：浅底 / 边框 / 深字 */
+    --hl-bg:#fde68a; --hl-ink:#78350f;                              /* 搜索命中高亮 */
+    --violet:#7c3aed; --violet-bg:#f5f3ff;                          /* 压缩包图标 + .u-cp2 / .u-bgpf */
+    --ft-img-bg:#eef6ff;                                            /* 图片类文件图标底 */
+    --toast-bg:#111827; --print-ink:#111; --bbox-line:#e24b4a;      /* toast / 打印区文字 / 块级 bbox 高亮框 */
+    --sel-bg:#eef4ff;                                               /* 选中底（分类树 .sel / 上传卡） */
+    /* 悬停底两级（2026-09-23 由 6 处硬编码合并，值取自原值、见 CHANGELOG）：
+       一级 `--hover`   = 普通悬停（`.libtag-row` / `tr:hover td` / `.perm-check` / `.csel-item`）；
+       二级 `--hover-2` = **宿主已有底色**时再深一档（`tr.u-sel:hover td` 宿主是 `--chip` 选中底；
+                          `.libtag-tri:hover` 嵌在 `.libtag-row:hover` 之内）。
+       ⚠️ 二级**不可并入一级** —— `.libtag-tri:hover` 与 `.libtag-row:hover` 同色则按钮分界消失（退化）。 */
+    --hover:#f2f5fa; --hover-2:#e5eaff;
+    --tip-line:#d7dde6;                                             /* 悬浮提示边框 */
+    --line-5:#e2e8f0; --line-6:#e3e8ef; --line-7:#d3dae3;           /* 细边框补充 */
+    --muted-5:#9aa4b2; --dot-muted:#b6c2d0;                        /* 空态文字 / 分类树小圆点 */
+    --surface-4:#f9fafb;                                            /* 浅底补充 */
+    /* 业务专用：打印模板区 */
+    --print-zone:#d85a30;
+    /* 尺寸 token（2026-09-07 收编）：圆角、字号 */
+    --r-sm:6px; --r-md:8px; --r-lg:10px; --r-xl:12px; --r-pill:999px;
+    --fs-xs:11px; --fs-sm:12px; --fs-base:13px; --fs-md:14px;
+    /* 用户管理·权限子页签：下半那张权限表的**可视高度**（单一真源，改这一个数即可）。
+       整表自然高 ≈ 18 行 × 34 + 9 个组标题 × 28 ≈ 864px ⇒ 取 392px：明显可滚、又不把页面拉长。 */
+    --um-th:392px;
+
+    /* ==================== 配色主题（2026-10-22） ====================
+       本轮把三个「一变量两用途」拆开 —— 都是**等值拆分**（浅色下取值不变、零视觉回归），
+       但深色主题不拆就必然出可见故障：
+         ① `--on-accent`：原 `color:var(--panel)` 的 14 处反白文字（标题栏/实心按钮/激活页签/
+            toast/权限三态按钮…）。`--panel` 同时是"卡片底色"，深色下底色变深 ⇒ 这些文字会变黑。
+         ② `--paper`：原 `--panel` 兼作**纸面**（`.ov-page` / `.pt-stage`）。深色下必须恒白，
+            否则打印预览与模板设计器整页变黑、WYSIWYG 直接失效。
+         ③ `--header-bg`：原 `header` 写死蓝色渐变；深色走纯深灰 + 下边线（使用者 2026-10-22 定稿）。
+       阴影/遮罩同理：深色下 `rgba(15,23,42,…)` 完全看不见，值必须换一档（见下方 dark 块）。 */
+    --on-accent:#fff;
+    --paper:#fff;
+    /* 品牌色的**文字档**：浅色沿用 `--brand-d`（同值，零视觉变化）；深色必须换成更亮的一档。
+       动机（2026-10-22 实测）：`.nt-banner` = `--brand-d`(#1f6feb) on `--chip`(#1f2d3d)，
+       深色下对比度仅 ≈2.4:1 —— 截图里几乎读不出来。`--brand-d` 本身不能直接改亮：
+       打印设计器 `.cp-tnode.on` 落在**恒白纸面**上，必须保持深蓝。 */
+    --brand-ink:#1d4ed8;
+    --header-bg:linear-gradient(90deg,var(--brand),var(--brand-d));
+    --shadow-1:0 1px 3px rgba(0,0,0,.04);                 /* .card */
+    --shadow-2:0 12px 32px rgba(15,23,42,.18);            /* .pop / .theme-pop */
+    --shadow-3:0 8px 24px rgba(15,23,42,.14);             /* .combo-list */
+    --shadow-drawer:-4px 0 18px rgba(15,23,42,.12);       /* .lb-drawer */
+    --shadow-cf:0 12px 32px rgba(0,0,0,.24);              /* .cf-box（自建确认浮层） */
+    --mask:rgba(15,23,42,.45);                            /* .modal 遮罩 */
+    --mask-soft:rgba(15,23,42,.28);                       /* .lb-prev-mask 遮罩 */
+    --ring-brand:rgba(37,99,235,.18);                     /* 分类树叶子的光环 */
+  }
+
+  /* ==================== 深色主题（`<html data-theme="dark">`） ====================
+     取值来源：`tools/theme_preview.html`（2026-10-22 视觉稿，18 卡 + 12 屏实测走查）。
+     ⚠️ **只影响屏幕外壳，不影响打印**：`.cp-*` 打印纸区域的 145 处硬编码色值、`print.js` 的
+        canvas 色板、`--print-ink`/`--bbox-line`/`--print-zone` 一律不动 ⇒ 深色下打印仍是白纸黑字。
+     ⚠️ 语义底色（`--ok-bg` / `--warn-bg` / `--bad-bg` / `--chip`）**比浅色亮一档**是刻意的：
+        深底 #161b22 上若用浅色的 `#dcfce7`，pill 会变成刺眼白块；用深绿则"色块感"消失。
+     ⚠️ `color-scheme:dark` 是**功能项不是装饰**：input/select/textarea 与滚动条没有自定底色，
+        全靠它让浏览器画深色底；漏了这一行就会出现刺眼白框。 */
+  [data-theme="dark"]{
+    color-scheme:dark;
+
+    /* 基础 */
+    --bg:#0d1117; --panel:#161b22; --ink:#e6edf3; --muted:#8b949e;
+    --brand:#2f81f7; --brand-d:#1f6feb; --line:#30363d; --ok:#3fb950;
+    --warn:#d29922; --bad:#f85149; --chip:#1f2d3d;
+    /* 文字层级 */
+    --ink-strong:#f0f6fc; --ink-2:#c9d1d9; --ink-3:#b1bac4;
+    --muted-2:#8b949e; --muted-3:#6e7681; --muted-4:#768390;
+    /* 表面 */
+    --surface-1:#11161d; --surface-2:#1b222c; --surface-3:#12181f; --fill:#21262d;
+    --surface-tree:#0f141a; --surface-drawer:#12181f; --surface-4:#11161d;
+    /* 边框 */
+    --line-2:#3d444d; --line-3:#21262d; --line-4:#484f58; --line-hint:#21262d;
+    --line-info:#1f3d5c; --line-danger:#6b2b2b;
+    --line-5:#262c36; --line-6:#262c36; --line-7:#3d444d; --tip-line:#30363d;
+    /* 语义 */
+    --bad-2:#ff7b72; --bad-bg:#43181c; --bad-bg-2:#2d1214; --bad-line:#6b2b2b; --bad-ink:#ffa198;
+    --warn-bg:#432f13; --warn-ink:#e3b341; --warn-2:#ffa657;
+    --warn-bg-2:#2b1d10; --warn-ink-2:#ffa657; --warn-line:#5c3b1a; --warn-line-2:#7a4a1d;
+    --info-bg:#12283f; --info-ink:#79c0ff;
+    --ok-bg:#123a24; --ok-bg-2:#0b2417; --ok-d:#56d364; --ok-line:#1c4429;
+    --chip-ink:#a5b4fc; --chip-line:#2a3c52;
+    --hl-bg:#4a3a10; --hl-ink:#f0d98c;
+    --violet:#a371f7; --violet-bg:#1e1730;
+    --ft-img-bg:#12233a;
+    --toast-bg:#30363d;
+    --sel-bg:#16263d;
+    --hover:#1b222c; --hover-2:#232c37;
+    --muted-5:#6e7681; --dot-muted:#484f58;
+    --print-zone:#d85a30;                                  /* 打印标线：不随主题 */
+
+    /* 语义拆分项（取值不变，但必须跟着深色重声明，否则仍是浅色值） */
+    --on-accent:#fff; --paper:#fff;
+    --header-bg:#161b22;
+    --brand-ink:#58a6ff;
+
+    /* 阴影/遮罩：深色下黑色投影比蓝黑投影更"贴"；透明度整体调高 */
+    --shadow-1:0 1px 2px rgba(0,0,0,.45);
+    --shadow-2:0 12px 32px rgba(0,0,0,.55);
+    --shadow-3:0 8px 24px rgba(0,0,0,.50);
+    --shadow-drawer:-4px 0 18px rgba(0,0,0,.55);
+    --shadow-cf:0 12px 32px rgba(0,0,0,.60);
+    --mask:rgba(1,4,9,.72);
+    --mask-soft:rgba(1,4,9,.60);
+    --ring-brand:rgba(47,129,247,.28);
+  }
+  /* 深色下标题栏不再是蓝底 ⇒ 补一条与正文区同色的分界线 */
+  [data-theme="dark"] header{border-bottom:1px solid var(--line)}
+  /* 蓝底时代用 `--warn-bg`（浅琥珀）当"深底上的亮字"；深灰底上它变成暗褐色 ⇒ 改用 `--warn` */
+  [data-theme="dark"] #ingestProgress .ip-warn{color:var(--warn)}
+  /* `.lb-bbox-row` 的悬停/选中原本是 `--panel`（= 抽屉底），深色下同色 ⇒ 无反馈，改次面 */
+  [data-theme="dark"] .lb-bbox-row:hover,
+  [data-theme="dark"] .lb-bbox-row.on{background:var(--surface-2)}
+  html{scrollbar-width:none;-ms-overflow-style:none}
+  html::-webkit-scrollbar{width:0;height:0}
+}
+
+@layer base {
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    background:var(--bg);color:var(--ink);font-size:var(--fs-md)}
+  /* 2026-11-21 批次 4：键盘焦点统一可见。
+     此前全站 **0 条 :focus-visible** —— 焦点环完全交给各浏览器默认值（Chrome 蓝、Firefox 虚线、
+     Safari 淡蓝光晕三者不一致），而个别控件（如 `.libtag-q`）为自绘边框还写了 `outline:none`。
+     ⇒ 用品牌色统一，且**只对 :focus-visible 生效**：鼠标点击不出现焦点环，避免视觉噪音。
+     ⚠️ 这是"补默认值"而非"重设计"：不改变任何控件尺寸（outline 不占布局），失败形态也最温和。 */
+  :focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+  /* 2026-09-11（用户要求「所有页面整体下拉时，蓝底标题栏要一直在最上面」）：
+     `sticky` 而非 `fixed` —— sticky **保留元素在文档流中的占位**，页面不滚动时视觉与原来完全一致，
+     也不会把 `.wrap` 的内容顶上移（fixed 会脱离文档流，需再补 padding-top 补偿，得不偿失）。
+     前提已满足：`header` 是 `body` 直接子元素，且 `body` / `html` 都没设 `overflow` → 粘性容器就是文档滚动区。
+     ⚠️ `z-index:20` 是**必要**的（不能省）：`sticky` 只是 `position:auto` 级别的定位元素，
+     而页面里存在多个「有显式 z-index 的定位元素」（如 `.tbl-scroll{position:relative}`、
+     `.combo-list`、`.csel-menu`、`.pop`），DOM 顺序在其后的会盖住标题栏 → 必须给出正 z-index 压住它们。
+     ⚠️ 该值必须**小于**所有真正要覆盖标题栏的浮层：`.toast`(99)、`.pop`(120)、`.lb-prev-mask`(900)、
+     `.ov-bar`(9999) 都已高于它，无需改动；**唯一需要同步提级的是 `.modal`（原为 auto）→ 见该规则注释**。 */
+  header{background:var(--header-bg);color:var(--on-accent);padding:12px 20px;
+    display:flex;align-items:center;justify-content:space-between;gap:14px;
+    position:sticky;top:0;z-index:20}
+  header h1{font-size:17px;margin:0;font-weight:600}
+  /* 标题栏「向量化进度」（ingest_progress.js 渲染）—— 2026-09-18 视觉收口。
+     ⚠️ 两条都是实测踩出来的，勿按"看着还行"改回去：
+     ① 整块必须**统一字号**（继承 header 的 14px）。副信息**不得**复用 `.sub` ——
+        那是给标题副行定义的 12px；句内换字号会让行盒与基线错位
+        （实测：进度内字号集合 = [14px, 12px]，副段 y=24/h=16 vs 主文本 y=22/h=19）。
+     ② header 原无 gap（flex + space-between + u-mla 让进度紧贴用户区，实测间距 = **0**）⇒
+        补 gap:14px。`display:none` 的条目不参与 gap，故进度隐藏时布局不受影响。
+     ③ 蓝底上禁用 `.muted`（灰 #6b7280，对比度约 1.6:1）与 `u-cbad`（红 #dc2626，约 1.9:1）
+        —— 两者都糊成一团；警示改用浅琥珀（--warn-bg），副信息改用继承白 + 降不透明度。 */
+  #ingestProgress{white-space:nowrap}
+  table{width:100%;border-collapse:collapse;font-size:var(--fs-base)}
+  th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+  th{color:var(--muted);font-weight:600;background:var(--surface-3);white-space:nowrap}
+  tr:hover td{background:var(--hover)}
+  /* R-0366：停用行整行压暗 + 左侧标记条（与 `tr.um-off` 同源思路，但这里必须**自带左侧标记**：
+     物资表列多、行高密，仅靠底色在长列表里仍不够跳）。
+     ⚠️ 压暗**不能**用 opacity：整行 opacity 会让行内按钮/参考价一起变灰，用户会误以为不可点。
+     ⚠️ 左侧标记用 `td:first-child` 的 box-shadow 而不是 border-left：border 会改变列宽 ⇒
+        表格整体左移（见 DEV_CODING_GUIDE 关于列宽 Δ 的实测记录）。box-shadow 不占布局。 */
+  tr.mat-off td{background:var(--surface-1);color:var(--muted-2)}
+  tr.mat-off td:first-child{box-shadow:inset 3px 0 0 var(--muted-3)}
+  tr.mat-off:hover td{background:var(--hover)}
+  input,select,textarea{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-md);font-size:var(--fs-base);margin:4px 0}
+  /* 禁用态：适用于"当前履约方式不适用"的字段（如采购供货的我方源仓、库存销售的采购联动）。
+     视觉上必须与"可填但空着"明确区分，否则用户会以为漏填。 */
+  input:disabled,select:disabled,textarea:disabled{background:var(--surface-2);color:var(--muted-2);cursor:not-allowed;opacity:.85}
+  /* `.field-label` = 不绑定单个控件的字段/分组标题（如「对应采购明细（可多选）」）：
+     视觉与 label 完全一致，但语义上不冒充 label（否则 DevTools 报 label 无 for/嵌套）。 */
+  label,.field-label{font-size:var(--fs-sm);color:var(--muted);display:block;margin-top:8px}
+  #modal #modalBody{max-height:calc(100vh - 120px);max-height:calc(100dvh - 120px);
+                   overflow-y:auto;overscroll-behavior:contain}
+  /* 🔴 2026-11-07（使用者反馈：新建调拨单「保存草稿」与 × 紧贴）：
+     `.close` 是 float:right，占 `.box` 内容区右侧约 20px；而 `#modalBody` 的内容右边缘
+     也在同一位置 ⇒ 第一行用 `fx1` 推到最右的按钮会与 × **完全重叠**（实测间距 ≈ 0）。
+     给首行右侧留出 20px（× 宽度）+ 8px 间距。
+     ⚠️ 只给首行加：× 只在首行高度内；给整块加会让表格整体右缩、与下方内容错位。
+     ⚠️ 不用 absolute 定位改 ×：float 会让首行文字自然绕排，absolute 会直接盖住内容。 */
+  #modal #modalBody > :first-child{padding-right:28px}
+}
+
+@layer components {
+  /* 尊重系统的"减少动态效果"设置。当前全站仅 7 处 transition、0 处 animation，
+     但前庭功能障碍用户对任何位移/淡入都敏感 ⇒ 统一压到 0.01ms。
+     用 0.01ms 而不是 `none`：`transitionend` 仍会触发，不会让依赖它的收尾逻辑（如浮层自动收起）失效。 */
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{transition-duration:.01ms !important;animation-duration:.01ms !important;animation-iteration-count:1 !important}
+  }
+  .sub{opacity:.85;font-size:var(--fs-sm)}
+  #ingestProgress .ip-dim{opacity:.85}
+  #ingestProgress .ip-warn{color:var(--warn-bg)}
+  .wrap{max-width:1600px;margin:24px auto;padding:0 28px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-xl);padding:20px;margin-bottom:18px;
+    box-shadow:var(--shadow-1)}
+  .grid{display:grid;gap:14px}
+  /* ⚠️ 必须写 `minmax(0,1fr)`，不能写 `1fr`（2026-09-11 修复同源缺陷）：`1fr` 的**隐含下限是 `auto`**
+     = 该项的 min-content（不是 0），故 `repeat(N,1fr)` 实为 `repeat(N,minmax(auto,1fr))`。
+     任一栏内容的 min-content 超过等分份额时，该轨道会被**顶宽**、其余被**压窄**
+     —— 实测 `#dashboard` 在视口 900px 时轨道变成 [215,215,186,186,215,215,186,186]（第 3/4 栏被压到 186）。
+     `minmax(0,1fr)` 把下限拉到 0 → 各栏恒等宽。
+     同一根因的另一次实例：`commissioning.js::renderStatsPanel` 统计报表四栏（滚动条不贴方框右边）。 */
+  .cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+  .cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}
+  /* 2026-09-11：`#dashboard` 在 4 列下放不下 10 位金额（`.stat .n` 24px、文本不换行，实测视口 <960px 时
+     每栏需 ~215px 才够），故 ≤1000px 降为两列。1001px 时四栏各 225.75px、内容区 195.75px > 金额 185px，
+     故断点 1000 两侧连续、无溢出区间。
+     ⚠️ 顺序有讲究：本规则必须写在下面 640px 断点**之前** —— 同为 `max-width` 且特异性相同时**后者覆盖前者**，
+     这样 ≤640 才会落到「单列」而不是停在「两列」。 */
+  @media (max-width:1000px){.cols-4{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media (max-width:640px){.cols-4,.cols-3,.cols-2{grid-template-columns:minmax(0,1fr)}}
+  .stat{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-xl);padding:14px}
+  .stat .n{font-size:24px;font-weight:700}
+  .stat .l{color:var(--muted);font-size:var(--fs-sm);margin-top:4px}
+  .stat .a{color:var(--brand);font-weight:600}
+  .stat.money .n{color:var(--ok)}
+  /* 2026-10-23（使用者：页签上下间隙要一样，整排往下挪）：原先只有 `margin-bottom:14px`，上方为 **0**
+     —— `#dashboard` 的 `.grid` 没有下外边距、`.stat` 也没有，实测 gapAbove=0 / gapBelow=14，
+     页签紧贴统计卡底边。现补 `margin-top:14px`，上下同为 14px（与 `.grid` 的 `gap:14px` 同一节奏）。
+     ⚠️ 别改成 `margin:14px auto` 或加 `padding` —— nav 高度就是胶囊按钮高度，任何内边距都会让
+        上下间隙在视觉上不等（底部还叠着 `#panel` 里 `.card` 的 20px 内边距）。 */
+  nav.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:14px 0}
+  /* ⚠️ `font:inherit` 是必需的：`.tab` 现在（2026-11-21 批次 4）可能是 `<button>`，
+     而 button 默认用 UA 的 `font: 400 13.333px Arial` —— 不继承就会比旁边的 div 页签小一号。 */
+  .tab{padding:8px 14px;border:1px solid var(--line);background:var(--panel);border-radius:var(--r-pill);cursor:pointer;color:var(--muted);font:inherit}
+  .tab.active{background:var(--brand);color:var(--on-accent);border-color:var(--brand)}
+  /* 标签树（library.js 树形引导线） */
+  .libtag-row{display:flex;align-items:center;gap:6px;height:30px;padding:0 6px;border-radius:var(--r-sm)}
+  .libtag-row:hover{background:var(--hover)}
+  .libtag-row.sel{outline:2px solid var(--brand);background:var(--sel-bg);border-radius:var(--r-sm)}
+  /* R-0367：系统树行改用**整行灰底**区分，替代原来每行重复一次的「系统树」文字标记
+     （21 行系统标签 = 右侧一列同字样重复 21 次，视觉噪音大、且不承载额外信息）。
+     ⚠️ 不压 opacity：行内三角/圆点仍需可点，置灰会被误读为不可交互。 */
+  .libtag-row.libtag-sys{background:var(--surface-1)}
+  .libtag-row.libtag-sys:hover{background:var(--hover)}
+  /* R-0368：chip 上去掉筛选的 ✕ —— 与标签名拉开间距并压淡，避免和「删除」类入口混淆。 */
+  .lb-chip-x{opacity:.6;margin-left:2px}
+  .chip:hover .lb-chip-x{opacity:1}
+  .libtag-tri{width:22px;height:22px;flex:0 0 22px;display:flex;align-items:center;justify-content:center;
+    border:none;background:none;cursor:pointer;color:var(--muted);font-size:10px;padding:0;border-radius:4px}
+  .libtag-tri:hover{background:var(--hover-2);color:var(--ink)}
+  .libtag-blank{width:22px;height:22px;flex:0 0 22px}
+  .libtag-dot{width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--dot-muted);margin:0 2px}
+  .libtag-row.sel .libtag-dot{background:var(--brand)}
+  .libtag-dot.leaf{background:var(--brand);box-shadow:0 0 0 2px var(--ring-brand)}   /* 叶子=可挂文件（项目） */
+  .libtag-flag{font-size:var(--fs-xs);padding:1px 8px;border-radius:var(--r-pill);background:var(--surface-2);
+    color:var(--muted);border:1px solid var(--line);white-space:nowrap}
+  .libtag-flag.excl{background:var(--chip);color:var(--brand);border-color:var(--chip)}   /* 互斥单选树 */
+  .libtag-flag.dev{background:var(--chip);color:var(--chip-ink);border-color:var(--chip-line)}   /* 分类树：直接设备数 */
+  .libtag-flag.tpl{background:var(--warn-bg-2);color:var(--warn-ink-2);border-color:var(--warn-line)}   /* 分类树：直接模板数 */
+  button.ghost:disabled{opacity:.45;cursor:not-allowed;background:var(--surface-2);color:var(--muted);border-color:var(--line)}
+  .libtag-lockhint{font-size:var(--fs-sm);color:var(--warn);margin-top:6px;line-height:1.5}
+  /* 大树支持（标签管理/权限管理共用）：树搜索框 + 命中高亮 */
+  .libtag-q{width:200px;padding:5px 10px;font-size:var(--fs-sm);border:1px solid var(--line);border-radius:var(--r-md);
+    background:var(--panel);color:var(--ink);outline:none;transition:border-color .15s}
+  .libtag-q:focus{border-color:var(--brand)}
+  .libtag-q::-webkit-search-cancel-button{cursor:pointer}
+  .libtag-hl{background:var(--hl-bg);color:var(--hl-ink);border-radius:2px;padding:0 1px}
+  /* 文件上传页标签树勾选框 */
+  .libtag-ck{width:auto;flex:0 0 auto;margin:0 4px 0 0;accent-color:var(--brand);cursor:pointer}
+  .libtag-ck:disabled{opacity:.4;cursor:not-allowed}
+  /* 供货下单「对应采购明细」多选列表：长合同号/名称必须换行，禁横向溢出
+     （否则底部滚动指示条 .ov-bar 会盖住保存按钮，真实点击被遮挡） */
+  .pitem-list{max-height:220px;overflow-y:auto;overflow-x:hidden}
+  .pitem-list label{align-items:flex-start}
+  .pitem-list label span{white-space:normal;overflow-wrap:anywhere;line-height:1.45}
+  /* 点选树（文件浏览/文件上传/归档改标签弹窗）：label 包裹 checkbox+名称，点文字=点复选框 */
+  .libtag-pick{flex:1;min-width:0;display:flex;align-items:center;gap:6px;cursor:pointer;
+    -webkit-user-select:none;user-select:none}
+  .libtag-pick .libtag-ck{margin:0}
+  .libtag-pick:hover .libtag-name-txt{color:var(--brand)}
+  /* 行名：容器只做弹性占位 + 省略号，不承载点击；仅 .libtag-name-txt（文字本身）可点选 → 空白区不误触发筛选跳转 */
+  .libtag-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1;display:flex;align-items:center}
+  .libtag-name-txt{cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .libtag-name .muted{white-space:nowrap}
+  /* 宽表：保持可读列宽，超出容器时横向滚动而非挤压列 */
+  .tbl-scroll{overflow-x:auto;width:100%;max-width:100%;border:1px solid var(--line);border-radius:var(--r-lg)}
+  /* 表格宽度严格由内容决定（max-content），至少撑满容器/最低1280px；内容超出即可靠触发横向滚动条 */
+  table.wide{width:max-content;min-width:max(100%,1280px)}
+  /* 窄屏分级降低强制下限：内容不宽的表格（如计价申请记录）不再被 1280px 硬撑出横向滚动条；
+     内容真实超宽的宽表（物资明细 2110px 等）仍保持横向滚动，由 .ov-bar 浮动指示 */
+  @media (max-width:1400px){table.wide{min-width:max(100%,1040px)}}
+  @media (max-width:1200px){table.wide{min-width:max(100%,900px)}}
+  @media (max-width:1000px){table.wide{min-width:max(100%,760px)}}
+  @media (max-width:840px){table.wide{min-width:100%}}
+  /* ===== overlay 浮动滚动条：隐藏原生滚动条（不占布局宽度），自绘细条指示器；
+        滚动 / 悬停容器或滚动条位置时浮现，停止滚动约 1.3s 后自动淡出 ===== */
+  .tbl-scroll{position:relative;scrollbar-width:none;-ms-overflow-style:none}
+  .tbl-scroll::-webkit-scrollbar{width:0;height:0}
+  /* 不可见时不得参与命中测试：opacity:0 的 6px 透明条曾常驻每个滚动容器底部，
+     吃掉弹窗保存按钮等底部控件的真实点击（2026-11-11 实测 elementFromPoint 命中 .ov-bar.h）。
+     仅 .show（用户可见/正在滚动）时才恢复交互。 */
+  .ov-bar{position:absolute;border-radius:var(--r-pill);background:rgba(100,116,139,.42);
+    opacity:0;transition:opacity .25s;z-index:9999;pointer-events:none;cursor:pointer}
+  .ov-bar.show{opacity:1;pointer-events:auto}
+  .ov-bar.v{width:6px;right:2px;min-height:36px}
+  .ov-bar.h{height:6px;bottom:2px;min-width:36px}
+  .ov-bar:hover{background:rgba(71,85,105,.8)}
+  /* 页面级垂直条：fixed + `right` 由 CSS 定，**`top` 由 JS 每帧写入**（`common.js::ovScroll.update`）。
+     2026-09-11：轨道由「整视口」改为「标题栏底 → 视口底」，故 JS 写入值 = 标题栏高 + 可用区偏移；
+     **此处不要写死 `top`**（写死会被 `bar.style.top` 覆盖，但也容易让人误读成轨道是整视口）。
+     该条现在恒在标题栏下方，`z-index:9999` 已不存在压住标题栏的问题，保留该值即可（≤ 弹窗类浮层之上）。 */
+  .ov-bar.page-v{position:fixed;right:3px}
+  /* 页面级横向条：`bottom:3px` 是视口底，与标题栏无关（页面级横向滚动实际未启用，
+     调用点只有 `ovScroll(page,'v')`；保留本规则以备将来 body 超宽） */
+  .ov-bar.page-h{position:fixed;bottom:3px}
+  @media print{.ov-bar{display:none}}
+  /* ===== 资产标签（R-0324）：A4 网格，默认 3 列；一行约 8 个，break-inside 防跨页劈开 ===== */
+  .u-w40{width:40px}
+  .u-nowrap{white-space:nowrap}
+  .al-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm;padding:8mm}
+  .al-cell{border:1px dashed var(--line);border-radius:4px;padding:3mm;text-align:center;break-inside:avoid}
+  .al-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;letter-spacing:.5px;word-break:break-all}
+  .al-bars{display:flex;align-items:flex-end;height:14mm;margin:1.5mm 0;overflow:hidden}
+  .al-el{display:block;height:100%;flex:0 0 auto}
+  .al-n{width:0.32mm}
+  .al-w{width:0.96mm}
+  .al-el.al-sp{background:transparent}
+  .al-bars .al-el{background:var(--ink)}
+  .al-bars .al-sp{background:transparent}
+  .al-name{font-size:9px;color:var(--muted);line-height:1.3}
+
+  table.wide th,table.wide td{white-space:nowrap}
+  button,.btn{background:var(--brand);color:var(--on-accent);border:0;border-radius:var(--r-md);padding:8px 14px;cursor:pointer;font-size:var(--fs-base)}
+  button.ghost{background:var(--panel);color:var(--brand);border:1px solid var(--brand)}
+  button.sm{padding:4px 10px;font-size:var(--fs-sm)}
+  button.danger{background:var(--bad)}
+  /* ⚠️ 2026-10-10：textarea **只允许纵向拉伸**（用户反馈"总结"框拖动会超出弹窗范围）。
+     ⚠️ 为什么不是 `resize:none`：纵向拉高是长文本的真实需求，禁掉反而更难用。
+     ⚠️ 为什么必须限定：`textarea` 的 `width:100%` 让它**默认占满容器**，但 `resize` 的
+     拉伸是**按内容盒的绝对尺寸**算的 ⇒ 拖右下手柄能把宽度拖到 `width:100%` 之上
+     （实测超出 `.modal .box` 边界 ⇒ 弹窗被撑出横向滚动条）。
+     ⚠️ 作用域限 `.modal textarea`：页面内（弹窗外）的 textarea 不受影响。 */
+  .modal textarea{resize:vertical;max-width:100%}
+  .combo{position:relative}
+  .combo .combo-input{margin:4px 0}
+  .combo-list{position:absolute;left:0;right:0;top:calc(100% + 2px);z-index:60;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);box-shadow:var(--shadow-3);max-height:190px;overflow:auto;display:none}
+  .combo-item{padding:8px 10px;cursor:pointer;font-size:var(--fs-base);color:var(--ink-strong);line-height:1.35}
+  .combo-item:hover{background:var(--surface-2)}
+  /* P1 / B3b（供需匹配）：物资下拉的「BOM n项」徽标、选中回显行、BOM 摘要悬浮卡。
+     ⚠️ 徽标是 `.combo-item` 的**子元素**：点它要展开摘要而不是选中该行（JS 里按 data-bom 判定）。
+     ⚠️ 悬浮卡单例挂 body，位置由 JS 写 `left/top`（属性赋值，不写 style="" / cssText —— CSP 红线），
+        故这里只管外观；`white-space:pre-line` 必需 —— 摘要内容用 `\n` 分行，否则会挤成一行。 */
+  .combo-badge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:var(--r-pill);
+    background:var(--surface-2);color:var(--muted);font-size:var(--fs-xs);line-height:16px;
+    vertical-align:middle;white-space:nowrap;cursor:help}
+  .combo-hint{margin-top:2px;font-size:var(--fs-xs);color:var(--muted);line-height:1.5}
+  .hover-card{position:fixed;z-index:99999;pointer-events:none;background:var(--panel);color:var(--ink);
+    border:1px solid var(--tip-line);border-radius:var(--r-md);padding:6px 10px;
+    font-size:var(--fs-xs);line-height:1.55;max-width:360px;box-shadow:var(--shadow-3);
+    white-space:pre-line;overflow:hidden;text-overflow:ellipsis}
+  /* P1 / B3c：套装组成（BOM）页的三级锁横幅。
+     L0 不渲染；L1 = 需填原因（橙）；L2 = 已锁定（红）。文字与禁用逻辑在 materials.js，
+     这里只管外观；颜色全部走现有变量（深色主题自动跟随）。 */
+  .bom-lock{margin-bottom:10px;padding:8px 12px;border-radius:var(--r-md);
+    font-size:var(--fs-sm);line-height:1.5;border:1px solid}
+  .bom-lock-warn{background:var(--warn-bg);border-color:var(--warn-line);color:var(--warn-ink)}
+  .bom-lock-bad{background:var(--bad-bg);border-color:var(--bad-line);color:var(--bad-ink)}
+  .row{display:flex;gap:12px;flex-wrap:wrap}
+  .row>div{flex:1;min-width:160px}
+  /* ⚠️ `z-index:30` 必须保留（2026-09-11）：标题栏改 `sticky` 后带上了 `z-index:20`，
+     而本规则原来是 `z-index:auto` —— 未定位/auto 的元素会被正 z-index 的标题栏**盖住**，
+     弹窗遮罩就盖不住蓝底条了。取 30 是为了「高于标题栏(20)、低于 `.toast`(99)」：
+     弹窗打开时若触发 toast 提示，提示仍应在遮罩之上可见。 */
+  /* z-index 必须 > 页级滚动指示条 `.ov-bar`(9999)：后者是透明穹顶但 pointer-events:auto，
+     弹窗内容变高时底边按钮会落进它的命中区，真实用户点不到（2026-11-11 多选列表实测）。
+     ⚠️ 真正的根修是 `.ov-bar` 默认 `pointer-events:none`（仅 .show 时 auto）；
+        这里提到 10000 是**二道防线**，防将来再引入高 z-index 的透明命中层。 */
+  .modal{position:fixed;inset:0;z-index:10000;background:var(--mask);display:none;align-items:flex-start;justify-content:center;padding:40px 12px;overflow:auto}
+  /* ⚠️ 作用域限定 `div`：`#modal` 已改成 `<dialog>`，它的显隐**只**由 `[open]` 决定。
+     若这条仍写成 `.modal.show`，dialog 会在"已 close、但 `.show` 还没被 close 监听摘掉"的
+     瞬间被强行 `display:flex` —— 表现为关闭时闪一下、以及 `[open]` 与 `.show` 两个真源打架。 */
+  div.modal.show{display:flex}
+  /* 主弹窗 `#modal` = 原生 `<dialog>`（2026-11-21 批次 2）：`showModal()` 自带焦点陷阱、Esc 关闭、
+     关闭后焦点归还。三条与 UA 默认值的对抗都必须写，否则会出可见故障：
+       ① `color` —— UA 给 dialog 定的是 `color:CanvasText`（黑）。它是**元素级**规则，会压过从 body
+          的继承 ⇒ 深色主题下 `.box` 背景 `--panel`(#161b22) 上出现黑字，几乎读不出来。
+       ② `margin`/`width`/`height`/`max-*` —— UA 是 `margin:auto;width:fit-content` 的居中面板模型；
+          本项目要的是**铺满视口的遮罩**（`.box` 才是面板），故全部覆盖。
+       ③ `::backdrop` **必须透明**：遮罩色留在 dialog 自身（`background:var(--mask)`）。
+          原因：`::backdrop` 在 Chrome 122 之前**不继承**自定义属性，`background:var(--mask)`
+          在那里会解析失败 ⇒ 遮罩整块消失；而 `dialog` 自身继承正常，且它已铺满视口。 */
+  dialog.modal{border:0;margin:0;width:100%;height:100%;max-width:none;max-height:none;color:var(--ink)}
+  dialog.modal[open]{display:flex}
+  dialog.modal::backdrop{background:transparent}
+  /* 二级确认浮层（`common.js::confirmOverlay`）= 独立的 `<dialog class="cf-modal">`。
+     为什么必须是 dialog 而不是 `z-index:10001` 的 div：主弹窗进了 **top layer** 之后，
+     任何普通层的 z-index 都压不过它（top layer 恒在最上）⇒ 下单弹窗里的二次确认会被整个盖住。 */
+  .cf-modal{position:fixed;inset:0;margin:0;padding:24px 12px;border:0;width:100%;height:100%;max-width:none;max-height:none;color:var(--ink);background:var(--mask);display:none;align-items:center;justify-content:center;overflow:auto}
+  .cf-modal[open]{display:flex}
+  .cf-modal::backdrop{background:transparent}
+  /* 浏览器基线守卫横幅（`frontend/js/browser_guard.js`）：只在缺能力时由脚本插入，
+     无关闭按钮 —— 它出现即代表功能已不完整，允许无视反而更容易误判成"偶发 bug"。 */
+  .browser-guard{position:fixed;top:0;left:0;right:0;z-index:10002;padding:10px 16px;background:var(--warn-bg);color:var(--warn-ink);border-bottom:1px solid var(--warn-line);font-size:var(--fs-sm);line-height:1.5;text-align:center}
+  /* 打印隔离：**只有 #printArea 参与排版且可见**（`#printModal` 是唯一的打印出口 ——
+     `printSupplyOrder` / `printTransfer` / `doPrintCurrent` / `ptPreview` 四处都只往 `#printArea` 写）。
+     🔴 2026-09-28 修（使用者实测「点打印后连续打印 2 页一样的内容」）——原来有两个叠加的坑：
+       ① 隐藏用的是 `visibility`，而 `visibility:hidden` 的元素**仍然占版面** ⇒ 预览那块 A4 等比高的
+          盒子把文档流撑过一页（2026-09-28 的布局改动又加高了它 ⇒ 这次刚过界）；
+       ② `#printModal` 是 `.modal{position:fixed}`，而 `#printArea{position:absolute}` 的**最近定位祖先
+          正是那个固定定位的弹窗** ⇒ **固定定位在打印时每页重复** ⇒ 每一页都把同一张单重印一遍。
+       两者相乘 = 「页数 × 同一张单」= 两页一模一样。
+     ⇒ 现在：除打印弹窗外**一律 `display:none`**（隐藏即不占版，页数才准），并**把弹窗改回普通流**。 */
+  @media print{
+    /* 🔴 **叠印套打要求纸张 1:1**（使用者 2026-09-28 明确：底图是**整张 A4**，不是缩放到某个区域）
+       ⇒ 显式锁死纸张与页容器尺寸，并去掉浏览器**默认页边距** —— 默认边距会让整页缩放，
+       预印格子与框之间会出现毫米级错位（套打最致命的偏差）。
+       ⚠️ 打印对话框里若勾了「适应页面 / 缩放」仍会破坏 1:1，那属打印设置；CSS 只能保证几何本身是 1:1。 */
+    @page{size:A4;margin:0}
+    body > *{display:none !important}
+    /* 弹窗恢复成普通流（去掉 fixed）：原地排版 ⇒ 只印一次 */
+    #printModal{display:block !important;position:static;inset:auto;padding:0;background:none;overflow:visible}
+    /* 弹窗里与打印无关的两块：关闭 × 与底部按钮行 */
+    #printModal .close,#printModal .box-print > .u-mt14{display:none !important}
+    #printModal .box.box-print{max-width:none;margin:0;padding:0;border:0;border-radius:0;box-shadow:none;background:none}
+    #printArea{position:static;width:auto}
+    #printArea,#printArea *{visibility:visible}
+    /* 每页容器 = **实体 A4**（210×297mm）：框位置存的是百分比 ⇒ 自动落到毫米坐标，与 1:1 底图对齐。
+       自动分页套打（R-0172）：每页后**强制分页**，最后一页不强制（否则多送一张空白页）。 */
+    #printArea .ov-page{width:210mm;height:297mm;aspect-ratio:auto;max-width:none;margin:0;border:none;box-shadow:none;
+                        break-after:page;page-break-after:always;break-inside:avoid}
+    #printArea .ov-page.landscape{width:297mm;height:210mm}
+    #printArea .ov-page:last-child{break-after:auto;page-break-after:auto}
+  }
+  /* 打印管理-打印子页：A4 预览（套打叠印 / 系统默认表单） */
+  /* 筛选行（审计查询各页共用）。
+     ⚠️ 下面三条都不是风格偏好，是 2026-09-26 按使用者截图 + 真机几何**实测**出来的：
+     ① `label{margin:0}` —— 覆盖全局 `label{display:block;margin-top:8px}`（本文件更上方）。
+        flex 行 `align-items:center` 居中的是**外边距盒** ⇒ 那 8px 会把纯文字 label 的**边框盒**
+        整体压下 4px（实测：其余项 cy=472.5、两个 label cy=476.5，cySpread=4px）。
+     ② `label{flex:0 0 auto}` —— flex 子项默认可收缩，而 label 是 `white-space:nowrap`
+        ⇒ 视口一窄，label 盒子被压到**比它的文字还窄**，文字便**溢出叠到邻居身上**
+        （实测截图里 `仅看提权账号` 与 `被操作账号` 两个字串印在同一处）。
+     ③ `flex-wrap:wrap` —— 空间不够时**换行**，而不是继续压；压的结果就是 ② 那种重叠。
+        （`select{flex:1}` 保留：审计①「权限变更」页靠它让两个下拉各占一半。）
+     ④ `select` 与 `input` **显式等高 34px** —— 两者**原生渲染高度本来就不同**
+        （实测 `select` 35px、`input` 33px；窄 1067 与宽 1440 两个视口读数完全一致）
+        ⇒ 同行并排就是"高低不齐"。使用者原话「从『仅看提权』…开始，整个右边的元素都比左边矮」，
+        其中**可量化**的正是这 2px（其余差异是设计使然：`sm` 按钮 26px、12px 说明文字 16px）。
+        全局 `*{box-sizing:border-box}` ⇒ 直接给 `height` 即可，无须再调 padding。
+        ⚠️ **必须排除 `checkbox`**：它是行内复选框（`.libtag-ck`），撑到 34px 会把「仅看提权」整行顶歪。
+        附注：`.pf-row` 自身高 43px = select 的 35px + 全局 `input,select{margin:4px 0}` 的 8px。 */
+  .pf-row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+  .pf-row label{font-size:var(--fs-sm);color:var(--muted);white-space:nowrap;margin:0;flex:0 0 auto}
+  .pf-row select,.pf-row input:not([type="checkbox"]){height:34px}
+  .pf-row select{flex:1;min-width:0}
+  /* 打印页「单号」选择区（R-0163 多记录套打）：与预览**左右两栏**（预览在左、单号在右）。
+     右列**固定宽 + 固定高**：单号再多也只在自己那一栏里滚动，不会把预览挤下去。
+     窄屏用 flex-wrap 让右列整块换到下方，两个 `flex-basis` 保证换行后各自仍可用。 */
+  .pf-main{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-start;margin-bottom:12px}
+  .pf-main-prev{flex:1 1 320px;min-width:0}
+  .pf-pick{flex:0 0 300px;min-width:280px}
+  .pf-pick-q{margin:0 0 6px}
+  .pf-pick-body{height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;padding:2px 6px}
+  /* 预览翻页条（R-0172 自动分页）：**恒占位**的稳定行（K=1 时按钮 disabled，行本身不塌陷）——
+     按使用者要求用「左右翻页」而不是横/竖向滚动条。 */
+  .pf-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:8px}
+  .pf-pager:disabled{opacity:.5}
+  .pf-ri{display:flex;align-items:flex-start;gap:8px;padding:4px;border-bottom:1px solid var(--line-hint);cursor:pointer;margin:0}
+  .pf-ri:last-child{border-bottom:none}
+  .pf-ri.on{background:var(--chip)}
+  .pf-ri input[type="checkbox"]{width:auto;margin:3px 0 0;flex:0 0 auto}
+  .pf-ri-main{flex:1;min-width:0}
+  .pf-ri-l1{display:block;font-size:var(--fs-sm);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .pf-ri-l1 .dt{margin-left:8px;color:var(--muted-2)}
+  .pf-ri-l2{display:block;font-size:11px;color:var(--muted-4);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* 两个**恒占位**文本槽：
+     ① `.pf-recmeta` = 「已选 N 条 · 模板 M 组（超 X 条）」，独占一行 ⇒ 长度变化不影响别人，
+        但仍 nowrap + 省略 + 完整文案进 title（防止换行把列表顶下去）；
+     ② `.pf-pick-note` = 列表下方那两三句说明，`min-height` 恒占位（没有内容也不塌陷、有内容也不顶动上方）。
+     ③ `.pf-rectag` = 贴在每行后面的「第k组 / 超出，不会打印」角标（勾选时只改文本，列表不重建）。 */
+  .pf-recmeta{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:var(--fs-sm);color:var(--muted);margin-bottom:6px}
+  .pf-pick-note{min-height:34px;margin-top:6px;font-size:11px;line-height:1.5;color:var(--bad)}
+  .pf-rectag{flex:0 0 auto;font-size:11px;color:var(--muted-2);white-space:nowrap}
+  .ov-page{position:relative;background:var(--paper);border:1px solid var(--line);width:100%;max-width:620px;aspect-ratio:210/297;margin:0 auto;overflow:hidden}
+  .ov-page.landscape{aspect-ratio:297/210;max-width:880px}
+  .ov-bg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  .ov-z{position:absolute;color:var(--print-ink);overflow:hidden;white-space:pre-wrap}
+  .ov-title{text-align:center;font-size:18px;font-weight:500;padding:14px 0 4px}
+  .ov-sub{text-align:center;color:var(--muted);font-size:var(--fs-sm);padding-bottom:8px}
+  .ov-tbl{width:100%;border-collapse:collapse;margin-top:8px}
+  .ov-tbl th,.ov-tbl td{border:1px solid var(--line);padding:6px 10px;text-align:left;font-size:var(--fs-base);vertical-align:top}
+  .ov-tbl th{background:var(--surface-2);font-weight:400;white-space:nowrap;width:120px}
+  /* 模板编辑（设计器移植） */
+  .pt-toolbar{display:flex;gap:8px;flex-wrap:nowrap;align-items:center;margin-bottom:10px}
+  .pt-toolbar select{flex:1;min-width:0}
+  .pt-toolbar label,.pt-toolbar button{flex:none}
+  .pt-edit{display:grid;grid-template-columns:230px minmax(0,1fr) 260px;gap:12px}
+  /* 画布容器可滚动：放大后要看细节，允许在卡片内滚动（不是横/竖向整页滚动条） */
+  .pt-stage-wrap{overflow:auto}
+  .pt-stage{position:relative;background:var(--paper);border:2px solid var(--muted-2);margin:0 auto;overflow:hidden}
+  .pt-stage.portrait{width:100%;max-width:520px;aspect-ratio:210/297}
+  .pt-stage.landscape{width:100%;max-width:760px;aspect-ratio:297/210}
+  /* 设计器**缩放**（R-0173）：只改**显示尺寸** —— 区域存的仍是百分比坐标 ⇒ 放大**不会**改变套打位置。
+     用属性选择器（`data-zoom`）而不是内联 style：CSP 友好、且门禁 C4 不认内联样式（§4.5）。
+     ⚠️ 放大档位必须用**固定宽度 + max-width:none**，不能只改 max-width ——
+        基础规则是 `width:100%`，只放宽 max-width 的话在**窄容器**里画布仍被压成容器宽
+        ⇒ 放大**看不出来**、也不出滚动条（2026-09-28 e2e 几何判据实测 `max: 0` 抓出）。 */
+  .pt-stage.portrait[data-zoom="1.5"]{width:780px;max-width:none}
+  .pt-stage.portrait[data-zoom="2"]{width:1040px;max-width:none}
+  .pt-stage.landscape[data-zoom="1.5"]{width:1140px;max-width:none}
+  .pt-stage.landscape[data-zoom="2"]{width:1520px;max-width:none}
+  .pt-bg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  .pt-zone{position:absolute;border:1px dashed var(--print-zone);background:rgba(216,90,48,.06);cursor:move;min-width:10px;min-height:10px}
+  .pt-zone.sel{border-color:var(--brand);background:rgba(24,95,165,.08)}
+  .pt-zone .zn{position:absolute;top:-15px;left:-1px;font-size:10px;color:var(--on-accent);background:var(--print-zone);border-radius:3px;padding:0 4px;line-height:14px;white-space:nowrap}
+  .pt-zone.sel .zn{background:var(--brand)}
+  .pt-zone .zt{position:absolute;inset:2px;overflow:hidden;white-space:nowrap;color:var(--print-ink);line-height:1.2}
+  .pt-zone .zr{position:absolute;right:-5px;bottom:-5px;width:10px;height:10px;background:var(--print-zone);border:1px solid var(--panel);border-radius:2px;cursor:nwse-resize}
+  .pt-zitem{display:flex;align-items:center;gap:6px;padding:4px 6px;border:1px solid var(--line);border-radius:var(--r-sm);margin-bottom:5px;font-size:var(--fs-sm);cursor:pointer}
+  .pt-zitem.on{border-color:var(--brand);background:var(--chip)}
+  /* 区域序号（R-0163）：与画布上 `..pt-zone .zn` 的序号**同号** ⇒ 多个区域字段同名时也能一一对上。
+     固定最小宽 + 等宽数字 ⇒ 序号位数变化不使行内文字左右抖动。 */
+  .pt-zitem .ix{flex:0 0 auto;min-width:16px;text-align:right;color:var(--muted-2);font-variant-numeric:tabular-nums}
+  /* 区域列表的**分组分段标题**（R-0163 分组）：未分组在最前、其后每组一段
+     —— 让「这几个是一组」一眼可见（分组是勾选 + 归组的产物，与字段绑定无关）。 */
+  .pt-grp-h{margin:8px 0 5px;padding-top:6px;border-top:1px solid var(--line-3);font-size:var(--fs-sm);color:var(--muted-4)}
+  .pt-zitem .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pt-zitem .chk{width:13px;height:13px;accent-color:var(--brand);cursor:pointer;flex:none}
+  .pt-zitem .del{color:var(--bad);cursor:pointer;padding:0 4px}
+  .pt-seg{display:flex;gap:5px;flex-wrap:wrap}
+  .pt-seg span{border:1px solid var(--line);border-radius:var(--r-sm);padding:3px 10px;font-size:var(--fs-sm);cursor:pointer;color:var(--muted)}
+  .pt-seg span.on{background:var(--brand);border-color:var(--brand);color:var(--on-accent)}
+  /* 打印管理子页签（打印/模板编辑） */
+  .pm-tabs{display:flex;gap:8px;margin-left:auto}
+  .pm-tab{border:1px solid var(--line);border-radius:var(--r-md);padding:9px 30px;font-size:var(--fs-md);font-weight:500;cursor:pointer;color:var(--muted);background:var(--panel)}
+  .pm-tab.on{background:var(--brand);border-color:var(--brand);color:var(--on-accent)}
+  /* 页签右侧的**动作**按钮（如打印管理的「生成打印件」）：
+     复用 `.pm-tab` 的**尺寸**（使用者要求与「模板编辑」同规格 —— 同一套 padding/字号/圆角 ⇒ 高度天然一致），
+     但用**语义色实底** + **额外左边距**与页签分组 ⇒ 不会被误当成第三个页签。
+     背景：2026-09-28 使用者反馈「顶部页签与右下角按钮同名（都叫打印）易误操作」。 */
+  .pm-tab.ok{background:var(--ok);border-color:var(--ok);color:var(--on-accent);margin-left:12px}
+  /* 动作按钮在「非本页」时置灰但**仍占原位**（不是隐藏）⇒ 切换页签零位移（使用者 2026-09-28：
+     「不喜欢界面的跳变」）。⚠️ 只动 opacity/cursor —— 任何 padding/字号变化都会破坏"尺寸恒定"。 */
+  .pm-tab:disabled{opacity:.45;cursor:default}
+  .modal .box{background:var(--panel);border-radius:14px;padding:20px;width:100%;max-width:620px}
+  /* 🔴 2026-10-20（R-0209）：弹窗高度自适应「一屏减上下留白」，内容超出时在窗内滚动，
+     不再把遮罩撑出无限加长的整页滚动。.modal 自身 padding:40px 12px ⇒ box 最高
+     = 100dvh-80px；盒内 padding 20px×2 ⇒ #modalBody 最高 = 100dvh-120px。
+     ⚠️ 不用 flex 改 .box：.close 是 float:right，flex 容器里 float 失效会跑位 ⇒
+        保持块级布局、只约束 #modalBody（openModal 的 html 全在 #modalBody 里）。
+     ⚠️ dvh 带 vh 回退：不支持 dvh 的老浏览器忽略第二条声明，行为退化为旧值。
+     ⚠️ 只作用 #modal：#printModal（A4 打印预览）保持原有整页滚动行为，不动。 */
+  #modal .box{max-height:calc(100vh - 80px);max-height:calc(100dvh - 80px)}
+  /* 🔴 2026-11-29（使用者反馈：修改密码弹窗里输入框/按钮的焦点环**左边不完整**）：
+     `#modalBody` 是滚动容器（`overflow-y:auto` ⇒ 另一轴也变 auto），会在自己的 padding box
+     处裁切；而焦点环是 `outline 2px + offset 2px`，画在控件盒子**之外** ⇒ 贴左/右边缘的
+     控件只剩半圈（实测左侧整条竖线消失）。
+     修法：把「横向内边距」从 `.box` 挪 6px 给 `#modalBody` ——
+       · 内容坐标完全不变（`.box` 左右 20→14，`#modalBody` 补 0→6，合计仍 20）；
+       · 裁切边界外移 6px，环需要 4px（2+2），有富余；
+       · `.close` 是 float：`.box` 内边距变小会让它右移 6px ⇒ 用 `transform` 平移回来
+         （transform 不参与布局，不会改变 `#modalBody` 为避开 float 而收缩的宽度）。
+     ⚠️ **别改成给 `#modalBody` 加 `margin:0 -6px`**：它是 BFC（overflow:auto）且要避开
+        `.close` 的 float，Chrome 下负 margin 对它的横向位置/宽度**不生效**
+        （实测 computed margin = -6px，但 `getBoundingClientRect()` 一动不动）。
+     ⚠️ 实测零位移：标题/输入框/按钮/× 的 rect 前后逐项相同（只有 `#modalBody` 的裁切盒
+        左移 6px、宽 +12px）。 */
+  /* 🔴 2026-11-29 第二次修（同一次追问）：**纵向**也有同样问题 —— `#modalBody` 原本
+     `padding:0`，内容底端就是裁切边界 ⇒ 末行按钮（如「修改密码」的保存、添加物资、资金匹配）
+     的下缘被切 4px（实测 gap=0）。把纵向内边距也匀 6px 给 `#modalBody`（.box 20→14），
+     上下合计仍 20px ⇒ 内容坐标不变，裁切盒上下各外移 6px。
+     ⚠️ `.close` 是 float，`.box` padding-top 变小会让它**上移** 6px ⇒ translateY(+6px) 补回
+        （横向仍是 padding-right 变小 → 右移 6px ⇒ translateX(-6px)）。 */
+  #modal .box{padding:14px}
+  #modal #modalBody{padding:6px}
+  #modal .close{transform:translate(-6px,6px)}
+  /* 明细「调整」弹窗的两行网格（2026-10-17）：数量行 + 税率行**共享同一套列宽**。
+     ⚠️ 踩坑背景：两行各自 flex 流式排列时，「80.00」与「13.00%」宽度不同会把后续
+        「调整后数量/税率」「调整量」顶到不同的 x 位置 ⇒ 上下两行文字对不齐
+        （使用者截图反馈）。改成同一 grid 后列宽取两行最大值，天然对齐。
+     列 = 当前值标签 | 当前值 | 调整后标签 | 输入框(定宽120px) | 调整量标签 | 调整量；
+     `align-items:baseline` 让同行文字共用一条基线（输入框比文字高，向上下伸出）。 */
+  .adj-grid{display:grid;grid-template-columns:max-content max-content max-content 120px max-content max-content;
+    gap:12px 10px;align-items:baseline;font-size:var(--fs-base)}
+  .adj-grid label{margin:0}
+  /* 2026-11-21 批次 2：关闭控件由 `<span>` 改为 `<button type="button">`（原控件不可聚焦，
+     纯键盘用户除 Esc 外没有第二条关闭路径，语音控制也点不到）。改成 button 必须清掉 UA 的
+     背景/边框/内边距，否则会在 × 外面多出一个灰底方块。 */
+  .close{float:right;cursor:pointer;color:var(--muted);font-size:20px;line-height:1;background:none;border:0;padding:0;font-family:inherit}
+  .pill{display:inline-block;padding:2px 9px;border-radius:var(--r-pill);font-size:var(--fs-sm);background:var(--chip);color:var(--brand)}
+  .pill.ok{background:var(--ok-bg);color:var(--ok)}
+  .pill.warn{background:var(--warn-bg);color:var(--warn)}
+  .pill.bad{background:var(--bad-bg);color:var(--bad)}
+  /* 调试台账「状态」列：状态/冻结/停用等多标签纵向堆叠，留足行距避免过紧 */
+  .cs-status{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+  /* 调试台账「阶段进度」列的点串（v3.0 多阶段 / `R-0161`，2026-09-30）。
+     ⚠️ 宽度由**点数 × 固定步长**决定，不随阶段名长短变化（§12.12 B8 / R-0159 同族判据）；
+     列出列宽由表格 `<colgroup>.cs-cg-stage` 再钉一次 ⇒ 横向不因内容重排。 */
+  .cs-dots{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+  .cs-dot{width:10px;height:10px;border-radius:50%;flex:none;box-sizing:border-box;
+          border:1px solid var(--line-2);background:var(--panel)}
+  /* 六态配色（与详情页 `.cs-stage-blk` 的 pill 同族）：绿=通过、黄=进行中/待前置、
+     灰=可调试、空心=不调此项、斜纹=已停用。 */
+  .cs-dot.ok{background:var(--ok);border-color:var(--ok)}
+  .cs-dot.warn{background:var(--warn);border-color:var(--warn)}
+  .cs-dot.off{background:repeating-linear-gradient(45deg,var(--line-2) 0 3px,var(--panel) 3px 6px);
+              border-color:var(--line-2)}
+  .cs-dot-na{opacity:.35}
+  .cs-dot-more{font-size:var(--fs-xs);color:var(--muted);cursor:default}
+  .cs-cg-code{width:120px} .cs-cg-name{width:180px}
+  .cs-cg-stage{width:110px} .cs-cg-act{width:210px}
+  .muted{color:var(--muted)}
+  /* `pre-line`：错误文案常带多行（如「可配套不足」第二行的卡点路径、到货回退匹配说明），
+     没有它 `\n` 不换行，几段话会挤成一行。保留换行、合并多余空格。 */
+  .err{color:var(--bad);font-size:var(--fs-sm);margin-top:6px;white-space:pre-line}
+  /* R-0352（2026-12-11）：`formErr` 标出的**首个出错字段**。
+     ⚠️ 用 `outline` 而不是改 `border-color`：本项目的 `.combo-input` 与普通 input 共用
+        `border:1px solid var(--line)`，改边框色会与「禁用态」「只读态」的既有配色互相干扰；
+        `outline` 不占布局、不会让字段跳动 1px。
+     ⚠️ 不加 `animation`：全站已按「减少动态效果」把过渡压到 0.01ms（见 components 层），
+        靠闪烁提示的做法在这里没有意义，且对前庭敏感用户不友好。 */
+  .err-field-mark{outline:2px solid var(--bad);outline-offset:2px;border-radius:var(--r-md)}
+  /* R-0352：`formErr` 写入文案时给提示框加的**吸底**态。
+     🔴 为什么需要它：出错字段常在表单顶部，而 `.err` 元素常排在保存按钮之后（弹窗最末），
+     两者在 `#modalBody` 这个滚动容器里隔着整屏 —— 只滚动必然「看见一个、丢掉另一个」。
+     sticky 吸底后提示恒在容器底边可见，字段再单独滚进视口，两者可同时看到。
+     ⚠️ 必须给**不透明底色**（`--panel` = 弹窗面板底色）：否则提示会与滚到它下方的
+        表单内容叠在一起，文字互相穿透反而更难读。
+     ⚠️ `margin-top` 归零并改用内边距：原 `.err{margin-top:6px}` 在 sticky 下会与吸底
+        位置叠加出一段空白，改为 padding 后上下留白可控。 */
+  .err.err-pinned{position:sticky;bottom:0;z-index:2;margin-top:0;padding:8px 10px;
+                  background:var(--panel);border-top:1px solid var(--bad-line)}
+  .ok{color:var(--ok)}
+  .login{max-width:380px;margin:80px auto}
+.login h2{margin-top:0}
+.hidden{display:none}
+/* 合同详情只读态：body.ro-contract 由 contracts_supply/purchase 在 `can_write=false` 时挂上
+   （can_write 由后端按「全局码 ∪ 本合同 GRANT − 本合同 DENY」算），统一隐藏所有写入口。
+   用类 + 属性而非逐按钮条件渲染的原因：明细行会随筛选/排序反复重建，
+   逐处条件一旦漏一处就是「只读用户仍能看到写按钮」。⚠️ 新增写按钮须标 `data-write`。 */
+body.ro-contract [data-write]{display:none!important}
+  .kv{display:grid;grid-template-columns:120px 1fr;gap:4px 10px;font-size:var(--fs-base)}
+  .kv b{color:var(--muted);font-weight:600}
+  /* 合同详情信息：多列铺满卡片宽度，避免右侧大片空白（窄屏自动回退至少列） */
+  .kv-cols{display:grid;grid-template-columns:repeat(3,max-content 1fr);gap:8px 26px;font-size:var(--fs-base);align-items:baseline}
+  .kv-cols b{color:var(--muted);font-weight:600;white-space:nowrap}
+  @media (max-width:1100px){.kv-cols{grid-template-columns:repeat(2,max-content 1fr)}}
+  @media (max-width:640px){.kv-cols{grid-template-columns:max-content 1fr}}
+  .sec-title{font-weight:600;margin:14px 0 6px;border-left:3px solid var(--brand);padding-left:8px}
+  /* ⚠️ 定位必须用 `inset` 四值 + `margin:0`（2026-12-10）：`#toast` 带 `popover` 属性后，
+     UA 会给它 `inset:0; margin:auto` —— 只写 bottom/left 时 top/right 仍取 UA 的 0，
+     提示会被拉到整屏中央。同时去掉 UA 的边框，保留原视觉。 */
+  .toast{position:fixed;inset:auto auto 24px 50%;margin:0;border:0;
+    transform:translateX(-50%);background:var(--toast-bg);color:var(--on-accent);
+    padding:10px 16px;border-radius:var(--r-lg);font-size:var(--fs-base);opacity:0;transition:.3s;z-index:99}
+  .toast.show{opacity:1}
+  /* popover 进 top layer 后仍不该上纸：打印时一律隐藏。 */
+  @media print{.toast{display:none!important}}
+  .link{color:var(--brand);cursor:pointer;text-decoration:underline}
+  .subtabs{display:flex;gap:6px;margin:10px 0}
+  .subtab{padding:6px 12px;border:1px solid var(--line);border-radius:var(--r-md);cursor:pointer;font-size:var(--fs-sm);color:var(--muted)}
+  .subtab.active{background:var(--chip);color:var(--brand);border-color:var(--brand)}
+  .pop{position:fixed;z-index:120;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);box-shadow:var(--shadow-2);display:none}
+  .fbtn{background:var(--panel);color:var(--muted);border:1px solid var(--line);border-radius:var(--r-sm);padding:0 6px;font-size:var(--fs-xs);line-height:18px;cursor:pointer;margin-left:4px}
+  .fbtn:hover{color:var(--brand);border-color:var(--brand)}
+  .fbtn.on{color:var(--brand);border-color:var(--brand);background:var(--chip)}
+  .chip{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:var(--r-pill);font-size:var(--fs-sm);background:var(--chip);color:var(--brand);margin:2px 4px 2px 0;vertical-align:middle}
+  .chip .x{border:0;background:transparent;color:var(--brand);cursor:pointer;font-size:var(--fs-md);line-height:1;padding:0}
+  /* 用户与权限：权限矩阵 / 只读权限卡片 */
+  .perm-block{border-top:1px dashed var(--line);padding-top:14px;margin-top:14px}
+  .perm-block:first-child{border-top:0;padding-top:4px;margin-top:4px}
+  .perm-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+  .perm-group{margin-top:10px;padding-left:10px;border-left:3px solid var(--chip)}
+  .perm-group-title{font-size:var(--fs-sm);color:var(--muted);font-weight:600;margin-bottom:6px}
+  .perm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px}
+  .perm-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);padding:8px 10px;line-height:1.5}
+  .perm-card .t{font-size:var(--fs-base);font-weight:600;color:var(--ink)}
+  .perm-card .c{font-size:var(--fs-xs);color:var(--muted);margin-top:2px;word-break:break-all;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  /* 权限勾选项（复选框卡片，复用 .perm-grid 布局） */
+  .perm-check{display:flex;align-items:flex-start;gap:8px;background:var(--panel);border:1px solid var(--line);
+    border-radius:var(--r-lg);padding:8px 10px;line-height:1.45;cursor:pointer;margin:0}
+  .perm-check:hover{border-color:var(--brand);background:var(--hover)}
+  .perm-check input{width:auto;margin:2px 0 0;flex:0 0 auto;cursor:pointer}
+  .perm-check>span{min-width:0}
+  .perm-check .t{display:block;font-size:var(--fs-base);font-weight:600;color:var(--ink)}
+  .perm-check .c{display:block;font-size:var(--fs-xs);color:var(--muted);word-break:break-all;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  /* ⚠️ 原 `.up-layout`（合同管理「用户与权限」页的左表 + 右面板两栏）已随 R-0132 收口删除 ——
+     该页撤除后它没有任何使用点，留着就是"没人敢删的死样式"。用户管理页的两栏骨架是 `.um-wrap`。 */
+  tr.u-sel td{background:var(--chip)}
+  tr.u-sel:hover td{background:var(--hover-2)}
+  .sw{display:inline-flex;align-items:center;gap:6px;font-size:var(--fs-base);color:var(--ink);margin:6px 0 0;cursor:pointer}
+  .sw input{width:auto;margin:0;cursor:pointer}
+  /* ⚠️ 2026-09-26（R-0142 ① 第三批）：原 `.acl-fields / .acl-field / .acl-field-label / .acl-actions`
+     一族是「合同管理 → 合同权限」**独立页**那条筛选栏（选合同类型 / 选合同 ID / 加载矩阵）的样式，
+     该页已撤除 ⇒ 这些规则一个使用点都没有了，一并删除（留着的下场是"没人敢删的死样式"）。
+      `.acl3*`（三态格）与 `.acl-conflict`（冲突提示卡）**仍在用**，未动。 */
+.perm-check.locked{opacity:.85}
+  /* 供需匹配来源标签 */
+  .tag{display:inline-block;padding:1px 7px;border-radius:9px;font-size:var(--fs-xs);line-height:1.6;white-space:nowrap}
+  .tag-auto{background:var(--warn-bg);color:var(--warn-ink)}
+  .tag-info{background:var(--info-bg);color:var(--info-ink)}
+  .tag-muted{background:var(--fill);color:var(--muted)}
+  .tag-locked{background:var(--bad-bg);color:var(--bad-ink)}
+  /* 新建匹配 3 列布局（母项：1 供货 + N 采购） */
+  .match-row{display:grid;grid-template-columns:1fr 2fr 1fr;gap:8px;align-items:center;margin-bottom:6px}
+.w100 {width:100%}
+.wsnp {white-space:nowrap}
+.fx1 {flex:1}
+.tac {text-align:center}
+.c-bad {color:var(--bad)}
+.c-ok {color:var(--ok)}
+.c-muted {color:var(--muted)}
+.p78 {padding:7px 8px}
+.mv6h {margin:6px 0}
+.fw600 {font-weight:600}
+
+
+/* ===== 
+
+/* ===== 
+
+/* ===== 样式收口（2026-09-06）：library_* 模块静态内联 style 抽取，值原样迁移，勿改 ===== */
+.lb-meta-edit{margin-bottom:8px}
+.lb-col-tree{flex:0 0 272px;border:1px solid var(--line);border-radius:var(--r-lg);padding:10px;background:var(--surface-tree)}
+.lb-drawer{background:var(--panel);width:min(820px,96vw);height:100%;display:flex;flex-direction:column;box-shadow:var(--shadow-drawer)}
+.lb-drawer-bd{flex:1;min-height:0;overflow:auto;padding:14px 18px;background:var(--surface-drawer)}
+.lb-drawer-hd{display:flex;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line)}
+.lb-drawer-tt{font-weight:600;font-size:var(--fs-md);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lb-empty{padding:24px;text-align:center;color:var(--muted-3)}
+.lb-file-row,.lx-file-row{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:var(--r-md);margin-bottom:6px}
+.lb-file-row{cursor:pointer}
+.lb-prev-frame{width:100%;height:66vh;border:0}
+.lb-prev-img{max-width:100%;max-height:64vh;border-radius:var(--r-sm);background:var(--panel)}
+/* 内容块定位框（F5b，2026-09-22）：预览图上按**归一化坐标**叠加
+   ⚠️ 只有图片预览用得上（PDF 走浏览器原生阅读器，无法在其上定位） */
+.lb-bbox-wrap{position:relative;display:inline-block;max-width:100%;line-height:0}
+.lb-bbox-box{position:absolute;box-sizing:border-box;border:2px solid var(--bbox-line);
+  background:rgba(226,75,74,.16);border-radius:2px;pointer-events:none}
+.lb-bbox-row{cursor:pointer;padding:2px 6px;border-radius:var(--r-sm);line-height:1.5}
+.lb-bbox-row:hover{background:var(--panel)}
+.lb-bbox-row.on{background:var(--panel);font-weight:500}
+.lb-prev-mask{position:fixed;inset:0;z-index:900;background:var(--mask-soft);display:flex;justify-content:flex-end}
+.lb-prev-txt{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.7;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);padding:12px}
+.lb-thumb{background:var(--panel);border-radius:var(--r-md);overflow:hidden}
+.lu-col-done{flex:1 1 380px;min-width:0;border:1px solid var(--line);border-radius:var(--r-lg);padding:10px;background:var(--panel)}
+.lu-col-mid{flex:1 1 300px;min-width:0;border:1px solid var(--line);border-radius:var(--r-lg);padding:10px;background:var(--panel)}
+.lu-col-tree{flex:0 0 268px;border:1px solid var(--line);border-radius:var(--r-lg);padding:10px;background:var(--surface-tree)}
+.lu-drop-empty{padding:10px;border:1px dashed var(--line-7);border-radius:var(--r-md);text-align:center;color:var(--muted-5)}
+.lu-tags-left{display:flex;gap:4px;flex-wrap:wrap;align-items:center;max-width:45%}
+.lu-tags-right{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;max-width:46%}
+.u-b3{border:1px solid var(--line-6)}
+.u-bci{border-color:var(--chip)}
+.u-be{border:1px solid var(--line-3)}
+.u-bgbb{background:var(--ft-img-bg)}
+.u-bgf6{background:var(--surface-drawer)}
+.u-bgii{background:var(--chip)}
+.u-bgpf{background:var(--violet-bg)}
+.u-bgsl{background:var(--line-2)}
+.u-bn{border:1px solid var(--line)}
+.u-ellip{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.u-ellip13b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-base)}
+.u-grel{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.u-grel13{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--fs-base)}
+/* 说明框（块状提示）：`.u-hint` 是**行尾小字**，本类用于**成段的说明块**。
+   提取动因：numbering.js / settings.js 等多处复制同一串行内样式
+   （font-size:12px + muted + surface-1 底 + line 边框 + 8px 圆角 + 10px 14px 内边距）。
+   新代码请优先用它；旧代码的行内样式可后续按需迁移（不必一次改完）。 */
+.u-note{font-size:var(--fs-xs);line-height:1.9;color:var(--muted);background:var(--surface-1);border:1px solid var(--line);border-radius:8px;padding:10px 14px;margin:10px 0}
+/* 卡片说明里的「推荐组合」小表（设置页专用；用语义变量，勿写死颜色） */
+.u-note-tbl{border-collapse:collapse;margin:8px 0;font-size:var(--fs-xs);line-height:1.6}
+.u-note-tbl th,.u-note-tbl td{border:1px solid var(--line);padding:4px 9px;text-align:left;vertical-align:top}
+.u-note-tbl th{color:var(--ink);font-weight:600;background:var(--surface-2)}
+.u-note-tbl code{font-size:var(--fs-xs)}
+.u-oa{overflow:auto}
+.u-p10{padding:10px}
+.u-p12{padding:12px}
+.u-p16{padding:16px}
+.u-p1x6{padding:1px 6px}
+.u-p1x8{padding:1px 8px}
+.u-p20{padding:20px}
+.u-p24{padding:24px}
+.u-p2x8{padding:2px 8px}
+.u-p36x16{padding:36px 16px}
+.u-p40x16{padding:40px 16px}
+.u-p46x20{padding:46px 20px}
+.u-p6{padding:6px}
+.u-p8{padding:8px}
+.u-p8x12{padding:8px 12px}
+.u-r8{border-radius:var(--r-md)}
+.st-001{align-items:center;gap:10px;padding:8px;border:1px solid var(--line);border-radius:var(--r-md);margin:6px 0}
+.st-003{font-size:var(--fs-xs);line-height:1.7;margin-top:10px;border-top:1px solid var(--line-hint);padding-top:8px}
+.st-004{font-size:var(--fs-sm);color:var(--bad);background:var(--bad-bg-2);border:1px solid var(--bad-line);border-radius:var(--r-sm);padding:3px 8px;margin:2px 0 6px 34px;word-break:break-all}
+.st-005{font-size:var(--fs-sm);line-height:1.7;margin:10px auto;max-width:460px}
+.st-006{font-size:var(--fs-sm);margin:2px 0 8px;line-height:1.7}
+.st-007{font-size:var(--fs-sm);margin:6px 0 4px;text-align:right}
+.st-008{font-size:var(--fs-sm);margin:8px 0 0;line-height:1.6}
+.st-010{margin:4px 0}
+.st-013{padding:2px 0 10px}
+.u-info-card   { padding:12px; background:var(--surface-3); border:1px solid var(--line); border-radius:8px; font-size:13px; line-height:1.95 }
+.u-scroll      { max-height:var(--max-h,300px); overflow:auto }
+.u-btn-bad     { background:var(--bad); color:var(--on-accent); border-color:var(--bad) }
+.u-fill-muted  { background:var(--fill); color:var(--muted) }
+.u-para        { line-height:var(--lh,1.6); margin:var(--m,2px 0 18px) }
+  /* ⚠️ 它带的是 `margin` **简写** ⇒ 与它同元素的**窄工具类**会被静默盖掉：
+     `.u-para u-mt10`（只有 `margin-top`）里的 10px **从未生效**（`.u-para` 定义在 `.u-mt10` 之后，
+     同特异性后者胜）—— 2026-09-24 实测全仓有 6 处这种「写了但一直是 2px」的写法，已删除（`R-0102`）。
+     ⇒ **要调这一块的间距，只能用旋钮 `--m`**（族：`.u-m6hvar` / `.u-m8-18var` / `.u-m10-0-6var` /
+     `.u-m6-0-4var` / `.u-m2-0-6var` / `.u-m6-0-2var`），**不要**再挂 `.u-mtN` / `.u-myN`。
+     守卫：`tests/api/test_frontend_cascade_conflicts.py::test_shorthand_does_not_override_earlier_longhand`（ratchet，新增即红）。 */
+.st-014{padding:8px 0}
+
+/* 2026-09-09：commissioning.js inline style 集中抽取（评审 §3.5 D1 — 该模块独占 145 处）
+   只动静态值，动态值（SVG 坐标 / 计算颜色）仍保留 style="..."。新代码禁止再新增。 */
+.u-m0    { margin:0 }
+.u-flex1 { flex:1 }
+.u-flex1min { flex:1; min-width:0 }
+.u-col1  { flex:1 1 0; min-width:0; display:flex; flex-direction:column }
+.u-treepane { max-height:34vh; flex:1; min-height:160px; padding:0 3px }
+.u-catpane220 { max-height:220px; border:1px solid var(--line); padding:4px; margin-top:4px }
+.u-catpane280 { max-height:280px; border:1px solid var(--line); padding:4px; margin-top:4px }
+.u-numcell { min-width:22px; text-align:right; flex:0 0 auto }
+.u-mv6-10 { margin:6px 0 10px }
+.u-mv2-8 { margin:2px 0 8px }
+.u-p18 { padding:18px }
+.u-py6 { padding:6px 0 }
+.u-p22 { padding:22px }
+.u-p10-8 { padding:10px 8px }
+.u-py12 { padding:12px 0 }
+.u-fx0a { flex:0 0 auto }
+.u-mv6-4 { margin:6px 0 4px }
+.u-bgfa   { background:var(--surface-3) }
+.u-my10   { margin:10px 0 }
+.u-p8x10  { padding:8px 10px }
+
+/* 2026-09-24：条件/静态内联样式 → class（`R-0043` 第五步第二批）----------------------
+   这些位置原本是 `style="…${cond ? A : B}"`：
+   · 静态部分 → 组件类（`.qa-td` / `.qa-th`）或既有工具类；
+   · 条件部分 → **状态修饰类**，统一 `.is-*` 命名（⚠️ 不写成裸 `.ok` —— 本仓已有
+     `.ok{color:var(--ok)}`，裸名会顺带染色）。
+   为什么不再在 JS 里拼样式串：拼错不会报错、只表现为「样子不对」；而类名/状态名错更容易被发现。 */
+.qa-td        { border:1px solid var(--line); padding:5px 8px; font-size:12px }
+.qa-th        { border:1px solid var(--line); padding:5px 8px; font-size:12px; text-align:left }
+.sup-chip     { margin:2px; padding:1px 6px; border-radius:3px; font-size:12px }
+.sup-chip.is-bad { background:var(--bad-bg); color:var(--bad-2); border:1px solid var(--line-danger) }
+.sup-chip.is-ok  { background:var(--surface-2); color:var(--ink-2) }
+.up-sel       { outline:2px solid var(--brand); background:var(--sel-bg) }
+
+/* 2026-09-24：`print.js` 专项（`R-0043` 第五步第三批）--------------------------------
+   该模块有两处**样式串变量**（`const cell = 'style="…"'` / `const head = …`），
+   经 `${cell}` 拼进 `<td>`/`<th>` —— 机械脚本（`TAG_RE`）**永远扫不到**，只能手工换成类。
+   `.pri-*` = 打印信息表（供货下单单 / 供货移交单）的单元格。 */
+.pri-td       { border:1px solid var(--line-2); padding:6px 10px; text-align:left; vertical-align:top }
+.pri-th       { border:1px solid var(--line-2); padding:6px 10px; text-align:left; vertical-align:top;
+                width:110px; background:var(--surface-2); white-space:nowrap }
+/* 仓库单据打印（R-0264）：明细表头/单元格 + 签字栏。
+   ⚠️ 不复用 .pri-th：那个类写死 width:110px（信息表两列用），套到多列明细表会把列挤变形。 */
+.wpri-h       { border:1px solid var(--line-2); padding:4px 8px; text-align:left;
+                background:var(--surface-2); font-weight:600; font-size:12px; white-space:nowrap }
+.wpri-c       { border:1px solid var(--line-2); padding:4px 8px; text-align:left;
+                font-size:12px; vertical-align:top }
+.wpri-c.u-tar { text-align:right }
+.wpri-doc     { text-align:center; font-size:18px; font-weight:700; margin:2px 0 10px }
+.wpri-sign    { border-top:1px solid var(--line-2); padding-top:8px; font-size:12px }
+.u-b2         { border:1px solid var(--line-2) }
+.u-bgs2       { background:var(--surface-2) }        /* 复现原内联 `margin-top:8px` 叠加 `.u-para` 的 0 / 18px */
+.u-mv10-14 { margin:10px 0 14px }
+.u-mv10-6 { margin:10px 0 6px }
+.u-mb0-12 { margin:0 0 12px }
+.u-my8 { margin:8px 0 }
+.u-my2 { margin:2px 0 }
+.u-mv12-6 { margin:12px 0 6px }
+.u-mv16-6 { margin:16px 0 6px }
+.u-mv6-18 { margin:6px 0 0 18px }
+.u-m1 { margin:1px }
+.u-bgf9 { background:var(--surface-4) }
+
+
+/* 2026-09-12：此处原为「S12 inline style 单声明静态模式抽取」块（评审 §5 P1 S12 — 5 个模块 179 处）。
+   经全量对账确认该块规则**全部是文件上方已有规则的逐字重复**，故随同日「工具类去重」一并删除。
+   本批共去重 56 个类、净减 61 行（含 `.u-fs11`/`.u-fs12` 折叠为变量形态、5 个零引用死类）。
+   语义零变化：等价性判据 = 每个类「解析后的胜出声明」前后完全一致（详见 CHANGELOG）。 */
+
+
+/* ---- 清洗状态页 · 文件列表（2026-09-21 重做）-----------------------------------
+   ⚠️ 为什么**另起一套**而不复用 `.libtag-row`（原先就是这么复用的）：
+     · `.libtag-row`（flex + 30px 高）归**资料库标签树**共用 —— 改它会连带改树；
+     · 本页每行是「6 列数据」，而树行是「缩进 + 名称」，列结构根本不同：
+       强行复用 ⇒ `.libtag-pick`(flex:1) 把文件名顶到最左、其余列贴最右，
+       **中间必然空一大片**；且当时无表头、明细列不设宽（长文本把行撑成狗牙）。
+   ⚠️ 色值一律走 `:root` 变量（门禁 C5 禁新增硬编码色值）；不写 inline style（C4）。 */
+.ing-wrap{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
+.ing-head,.ing-row{display:flex;align-items:center;gap:10px;padding:0 12px;min-width:0}
+.ing-head{height:34px;background:var(--surface-2);border-bottom:1px solid var(--line);
+  font-size:var(--fs-xs);font-weight:600;color:var(--muted)}
+.ing-row{height:38px;font-size:var(--fs-sm);border-bottom:1px solid var(--line-3)}
+.ing-row:last-child{border-bottom:0}
+.ing-row:nth-child(odd){background:var(--surface-3)}
+.ing-row:hover{background:var(--chip)}
+.ing-c-ck{flex:0 0 20px;display:flex;align-items:center}
+.ing-c-name{flex:1 1 220px;min-width:140px;max-width:420px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;color:var(--ink);font-weight:500;cursor:pointer}
+.ing-c-name:hover{color:var(--brand)}
+.ing-c-owner{flex:0 0 72px;color:var(--muted);font-size:var(--fs-xs)}
+.ing-c-status{flex:0 0 78px;display:flex;align-items:center}
+.ing-c-chunks{flex:0 0 86px;color:var(--muted);font-size:var(--fs-xs)}
+.ing-c-detail{flex:1 1 320px;min-width:0;max-width:520px;white-space:nowrap;overflow:hidden;
+  text-overflow:ellipsis;color:var(--muted);font-size:var(--fs-xs)}
+.ing-c-detail.bad{color:var(--bad)}
+.ing-c-detail.warn{color:var(--warn)}
+.ing-empty{color:var(--muted);padding:28px 12px;text-align:center;font-size:var(--fs-sm)}
+.ing-head .ing-c-name{cursor:default;color:var(--muted);font-weight:600}
+.ing-head .ing-c-name:hover{color:var(--muted)}
+
+/* ---- 上传页 · 批量勾选列（D24，2026-09-21）--------------------------------------
+   ⚠️ 只为「文件行行首复选框」提供一个**固定宽度**的列容器：
+     勾选行与已上传行都渲染它 ⇒ 名字列左缘对齐；不给宽度的话两种行会错开几像素。
+   ⚠️ 不含任何色值（门禁 C5）；也避免 inline style（C4）。 */
+.lu-pick{flex:0 0 18px;display:flex;align-items:center;justify-content:center}
+.lu-pick .libtag-ck{margin:0}
+
+/* ---- 清洗降级提示块（D3，2026-09-21）------------------------------------------
+   用途：附件详情面板里说明「清洗成功但内容降级」。
+   ⚠️ 与「清洗**失败**」严格区分（那是红系，`.u-cbad`/`--bad-*`）——
+      降级的语义是"结果可用但质量偏低"，用警示琥珀（`--warn-*`）才准确；
+      若两件事同色，用户会把"能搜到但差"读成"完全没搜到"。
+   ⚠️ 色值一律走变量（门禁 C5 禁新增硬编码色值）；不写 inline style（C4）。
+   ⚠️ 类名刻意不带 `lb-` 前缀：它由 `common.js::degradedNotice` 产出，各页（含将来
+      的业务附件列表）都可能用，不是资料库浏览页专属。 */
+.degrade-note{background:var(--warn-bg);color:var(--warn-ink);border:1px solid var(--warn-2);
+  border-radius:var(--r-md);padding:8px 11px;font-size:var(--fs-sm);line-height:1.6}
+.degrade-note b{color:inherit}        /* 族：u-cmuted / u-cmuted4 */
+.libtag-row.tall{ height:auto; min-height:30px } /* 行可撑高：名称/徽标/按钮超宽时不被 30px 固定高裁切 */
+.libtag-row.wrap{ flex-wrap:wrap; row-gap:4px }  /* 行可换行（调试管理台账/模板分类树：操作按钮多） */
+.sup-childrow   { padding:2px 0 6px }            /* 合同供货分类树：行内「添加子级」输入行（原内联 padding 简写） */
+
+/* ---- 通用工具类补充（`R-0043` 内联样式迁移第五步，2026-09-24）------------------------
+   只补「现有 family 里缺的那一格」，尽量不发明新语义：
+   · 边距族：`.u-m1x2`（补 u-m1/u-my2 之间的两值形态）、`.u-py2`（补 u-py6/u-py12 之间）、
+     `.u-mt2`（补 u-mt4 以上那一格）、`.u-mv8-2`（补 u-mv6-4/u-mv10-6 之间的两值形态）
+   · 最小宽度族：`.u-minw22` / `.u-minw190` / `.u-minw210`（对齐 `.u-minw0`）
+   · `.u-catpane150`（对齐 `.u-catpane220/280` 的「限高 + 细边 + 内边距」形态） */
+.u-m1x2         { margin:1px 2px }
+.u-py2          { padding:2px 0 }
+.u-mv8-2        { margin:8px 0 2px }
+.u-mv16-12      { margin:16px 0 12px }
+.u-catpane150   { max-height:150px; border:1px solid var(--line); padding:6px }
+
+/* ---- 调试管理（commissioning）语义类（`R-0043` 第五步，2026-09-24）------------------
+   ⚠️ 这一组都定义在文件末尾：靠「后定义者胜」压过更早的组件类（`.pill` / `.u-para` / `.grid`），
+      与它们原先作为**内联样式**时的效果一致（内联优先级最高）。挪到前面会静默失效。 */
+.pill.clearable { cursor:pointer; color:var(--chip-ink); border-color:var(--chip-line) }
+  /* ↑ 可点击清除的筛选 chip（分类筛选）。`background:var(--chip)` 与 `.pill` 同值，不再重复声明；
+      `border-color` 与 `.pill` 一样**没有 border 宽度** ⇒ 视觉上是惰性声明（与迁移前逐字等价，别"顺手"补 border）。 */
+.grid.aside     { grid-template-columns:minmax(var(--aside-min,360px), var(--aside-max,440px)) 1fr }
+.cs-fcol        { flex:1; min-width:260px }        /* 弹窗表单列（可换行：窄屏各占一行） */
+.cs-checkrow    { margin:6px 0; border:1px solid var(--line); border-radius:6px; padding:6px 8px }
+  /* ↑ 提交调试弹窗的「前置条件确认」行（带边框，勾选态更醒目） */
+.cs-itemrow     { display:grid; grid-template-columns:auto 260px 1fr;
+                   align-items:center; justify-content:start;
+                   column-gap:10px; row-gap:4px; margin:6px 0; max-width:100% }
+  /* ↑ 逐项结果行（2026-10-10）：**去外框 + 两端对齐 + 跨行列对齐**。
+     ⚠️ **不能复用 `.cs-checkrow`** —— 那个带边框，是「调试前置条件确认」行的外观；
+     两者混用会导致"去框"把前置条件的框也一起去掉。
+     🔴 **3 个子元素 ⇒ 3 条轨道** `auto` / `260px` / `1fr`：
+        · `auto`（「☐ 本轮调试」宽固定）⇒ **复选框贴行左缘**，各行同一位置；
+        · `260px`（项名，定宽）⇒ **上下行文字起于同一 x 且左对齐**，与复选框的间距
+          由 `column-gap` **固定**（不随项名长短浮动）；
+        · `1fr`（**右组容器** `.cs-itemacts`）吃掉剩余宽度，由容器内
+          `justify-content:flex-end` 把「通过/未过/备注」整体贴到**行右缘**
+          = modalBody 右缘 = 上方「配合调试单位/人员」输入框右缘（用户手绘标线要求）。
+     🔴 **右组必须打包成一个容器，不能是三个平级子元素**（实测踩过两次）：
+        · 平级 + 末位 `1fr` ⇒ grid 按序填轨，多出的子元素落到**隐式第 6 轨**
+          （轨道算成 `68 260 57 44 170 170`）⇒ 右侧组右边凭空多 170px 空白、贴不到边；
+        · 只声明轨道**没有**占位子元素 ⇒ 弹性宽度不被填（备注框 r=937 ≠ 1130）。
+        ⇒ 打包成 `.cs-itemacts` 后既是**一个** grid 子元素，容器自身又能右对齐。
+     ⚠️ **不要改成 `justify-content:center`**：那会让复选框跟着项名长度左右漂移
+        （既不贴左、也对不齐）。项名列**必须定宽**（不可 `minmax` / 内容自适应）。 */
+.cs-itemname    { min-width:0; overflow-wrap:anywhere; text-align:left;
+                   font-size:var(--fs-base); line-height:var(--lh,1.6) }  /* 长项名换行 + 左对齐 */
+.cs-fname       { flex:1 1 auto; min-width:0 }
+  /* ↑ 自由录入行（手工建档，2026-10-23 `R-0213`）的项名输入框 —— 装在 `.cs-itemname`
+     （260px 定宽轨）内的 flex 行里（输入框 + 删按钮）⇒ 必须可压缩，长项名不能撑破轨道；
+     删按钮用 `u-fx0a` 不参与压缩。 */
+  /* 🔴 2026-10-20（使用者「每个调试项描述的字太小，看着怪」）：`--fs-sm`(12px) → `--fs-base`(13px)。
+     ⚠️ 历史包袱：本条 2026-10-10 曾从「继承的 14px」**降到 12px**，理由是「与同行 label 统一」
+        （当时全局 `label{font-size:var(--fs-sm)}` = 12px，项名是 `<span>`、其余是 `<label>`，
+        14/12 混排肉眼可见不齐）。但那等于「让主要内容迁就次要标注」——
+        使用者随后报的「字太小 / 看着怪」正是这个迁就的代价。
+     ⚠️ **仍必须显式写死**（不能靠继承）：这三段的宿主元素不同（span vs label），
+        继承到的字号也不同；`.cs-itemrow label` 那条已同步成同值（e2e
+        `test_commissioning_inline_style_zero.py` 的「同行字号应统一」判据在守这条）。
+     ⚠️ 定宽 260px + 字号变大 ⇒ 长项名换行更多、行高变高，这是**可接受的**
+        （本行是 grid `align-items:center`，各行仍按行居中对齐）。 */
+.cs-itemacts    { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);
+                   align-items:center; gap:10px; min-width:0 }
+  /* ↑ 右组容器（实测数据 / 通过·未过 / 需说明事项）。
+     🔴 2026-10-10 修「右边全挤在一起」（使用者截图）：此前是 **flex + 两个 `u-w210`**
+        ⇒ 210+210=420px 固定宽 + gap，把中间的「通过 / 未过」压到只剩 ~90px，
+        「通过」「未过」被**压成竖排单字**（截图里上下堆叠）。
+     🔴 **改为 grid 三轨**：两侧输入框 `minmax(0,1fr)` **对称分掉剩余宽度**，
+        中间判定区 `auto`（按内容取宽）⇒ **两侧等宽、判定区永不被挤**。
+     ⚠️ `minmax(0,1fr)` 而非 `1fr`：默认下限是 `auto`，长 placeholder 会撑破轨道
+        （同 `.cs-stat-cols` 的理由）。
+     ⚠️ **不再用 `justify-content:flex-end`**：整组就是 `1fr` 轨道的全部宽度，
+        网格已铺满 —— 右缘天然与「配合调试单位/人员」输入框对齐。 */
+.cs-itemck     { display:flex; align-items:center; justify-content:center; width:18px }
+  /* ↑ 行首「本轮调试」**方框**的容器（2026-10-20 删掉那 4 个字后，这一格只剩方框）。
+     ⚠️ **必须定宽 18px**：`.cs-itemrow` 首轨是 `auto` —— 不定宽则方框随内容浮动，
+        且**各行方框的 x 会因内部基线度量差几个像素而不齐**（这正是当年「复选框贴行左缘、
+        各行同一位置」那条契约要保的）。给定宽 + `justify-content:center` ⇒ 恒定居中。
+     ⚠️ `display:flex + align-items:center` 是**第二层**纵向居中（第一层是 `.cs-itemrow`
+        的 grid `align-items:center` 摆盒子）；这里保证盒子内部方框也居中，
+        不依赖 label 的行内基线 —— 原先方框随基线对齐，与项名差 4px（使用者报障之一）。
+     ⚠️ 下方必须清掉 `.libtag-ck` 的右外边距，否则 `justify-content:center` 会把方框推左 2px。 */
+.cs-itemck .libtag-ck { margin:0 }
+.cs-verdicts   { display:flex; align-items:center; gap:12px; white-space:nowrap }
+  /* ↑ 判定区（☐通过 ☐未过）—— **单独包一个 span 才能独立定宽**（flex 下做不到：
+     它夹在两个定宽输入框之间，只会被挤压）。
+     ⚠️ `white-space:nowrap` 是本条存在的**核心**：不加则「通过」/「未过」可能被折行，
+        变成截图里的竖排单字。⚠️ `gap:12px` 是两枚 radio 之间的距离。 */
+.cs-verdicts label { display:flex; align-items:center; gap:4px; line-height:1.35;
+                     font-size:var(--fs-base) }
+  /* 🔴 2026-10-20（使用者「『通过』/『未通过』字也小，而且单选框的圆心没和后面的字中心对齐，字偏矮」）：
+        ① 字号：全局 `label{font-size:var(--fs-sm)}` = 12px ⇒ 判定文字比输入框文字小一号。
+        ② 圆心错位：原先 radio 与文字都是**行内盒、按基线对齐**（baseline）⇒ 中文没有
+           descender，基线≈字底 ⇒ **radio 圆心落在字中心以下**，肉眼就是「圆心和字没对齐」。
+        ③ 「字偏矮」与 ② 同源：行盒被 12px 撑得很矮。
+     ⇒ 修法：label 改 **flex + `align-items:center`**（不再走基线对齐，圆心与字形中心对齐）
+        + `line-height:1.35`（行盒 = 1.35×字号，中文字形在行盒内居中 ⇒ 两边中心真正重合；
+        不写 `line-height:1` 是为了不给中文挤成贴边）。字号与 `.cs-itemname` 同值（同行字号统一）。
+     ⚠️ `gap:4px` 必须同时把 `.libtag-ck` 自带的 `margin-right:4px` 清零，否则间距变 8px。 */
+.cs-verdicts .libtag-ck { margin:0 }
+  /* ↑ 清掉 `.libtag-ck{margin:0 4px 0 0}` 的右外边距 —— 改用 flex `gap` 统一控制间距。
+     （同 `.libtag-pick .libtag-ck{margin:0}` 的做法。） */
+.cs-td, .cs-note { width:100%; min-width:0 }
+  /* ↑ 两个输入框各占所在轨道全部宽度（覆盖全局 `input{width:100%}` 的默认行为）。
+     ⚠️ **只用于 grid 轨道内**（`.cs-itemacts`）。单行 flex 里用 `width:100%` 会撑破整行 ⇒
+     那处用 `.cs-td-fixed`（定宽）。
+     🔴 **这也是本条与 flex 方案的关键差别**：flex 下两个输入框 `width:210px` 是**基准**，
+     总宽超出容器时 flex 会把**它们**压扁（`flex-shrink` 默认 1）⇒ 挤压的其实是输入框，
+        而不是中间的判定区；grid 下轨道先分定宽、`1fr` 再分剩余 ⇒ **判定区永不被压**。 */
+.cs-td-fixed    { width:200px; flex:0 0 auto }
+  /* ↑ 「更正」弹窗那行（`.d-flex u-aic`）的实测数据输入框 —— **定宽**而非 `width:100%`
+     （本行是 flex，`width:100%` 会把整行撑破；实测单行 flex 与 grid 轨道要分开给类）。 */
+  /* ⚠️ 2026-10-10 修复（垂直居中）：全局 `label{font-size:var(--fs-sm);display:block;
+     margin-top:8px}`（index.css:185）—— 行内这三个 label（☐本轮调试 / 通过 / 未过）
+     都被这 8px 上边距**整体下压**，与行中心的项名差 4px（实测 nameMid=326 vs ckMid=330）。
+     这里把行内 label 的上边距清零，由 grid 的 `align-items:center` 负责垂直居中。
+     🔴 2026-10-20：顺带把**字号**也提到 `--fs-base`（13px）—— 行首 label 即使删掉
+        「本轮调试」四字、只剩方框，仍是 `<label>`（继承全局 12px）⇒ 不显式提上来就会与
+        `.cs-itemname` 的 13px **混排**（e2e「同行字号应统一」判据会红）。 */
+.cs-itemrow label, .cs-itemacts label { margin-top:0; font-size:var(--fs-base) }
+.cs-stages      { display:flex; flex-wrap:wrap; gap:8px }
+  /* ↑ 阶段进度条（v3.0 多调试阶段）。⚠️ **每块固定宽**（`.cs-stage-blk`）⇒
+     渲染两态（有/无「重开」按钮）都不会让相邻块跳动（B8 / R-0159「列宽不因内容长短变化」同族判据）。
+     ⚠️ 必须是 `width` 而**不是** `min-width`：早前写 `min-width:150px` ⇒ 出现「重开」按钮时
+     该块从 150 涨到 182，把后面所有块一起推右（e2e `test_stage_progress_row_reflow` 实测抓到）。 */
+.cs-stage-blk   { display:inline-flex; align-items:center; gap:5px; width:190px; box-sizing:border-box;
+                  border:1px solid var(--line); border-radius:8px; padding:4px 8px; background:var(--panel) }
+  /* ↑ 固定宽 190px：足够容纳「pill + 阶段名 + 重开按钮」三者，且**不因内容长短变化**。
+     阶段名过长时由 `.cs-stage-nm` 省略号截断（不让它撑宽块）。 */
+.cs-stage-nm    { font-size:12px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.cs-warnbox     { margin:2px 0 8px; padding:8px 10px; background:var(--warn-bg-2);
+                  border:1px solid var(--warn-line-2); border-radius:8px; font-size:12px; color:var(--warn-ink-2) }
+  /* ↑ 滞留模板警示块（加子层 / 分类非叶子两种场景）。与 `.u-para` 同用时靠「后定义者胜」拿到 margin */
+.cs-pickpane    { max-height:280px; border:1px solid var(--line); padding:4px; margin:4px 0 8px }
+  /* ↑ 弹窗里的树形单选容器（迁移模板）。⚠️ 不复用 `.u-catpane280`：那个的 margin 是 `4px auto 0`（仅上边距），
+     本条是 `4px 0 8px`，下边距差 8px。 */
+.cs-stat-cols   { display:grid; grid-template-columns:repeat(5, minmax(0,1fr)); gap:12px; align-items:stretch }
+  /* ↑ 统计报表五栏（项目/分类/状态/阶段/模板；`R-0161` 刀 4 由四栏扩到五栏）。⚠️ 不能复用 `.grid`（那个 gap 是 14px）；
+     `minmax(0,1fr)` 的理由见 commissioning.js 内长注释。
+     🔴 2026-10-21（`R-0215`）：`align-items:start` → **`stretch`**（= 本仓 `.grid`/`.cols-N` 的默认口径）。
+     使用者两连反馈：「项目节点的外框和系统分类的外框一样高」+「两棵树的框都固定在当前系统树这个框那么高」
+     —— `start` 下每卡只按自身内容高度排，而各栏内容天然不一（树容器固定高、状态栏无树容器）
+     ⇒ 卡片高矮不齐；`stretch` 后同行五卡恒等高（行高 = 最高卡，与 `.cs-treebox` 固定高配合）。
+     ⚠️ 不是「复原某个历史缺陷」：`start` 自建栏起（R-0043 时代）就在，从未有修复记录，就是初始值选型。 */
+.cs-stat-cols .card { display:flex; flex-direction:column }
+  /* ↑ 2026-10-21（`R-0215`）：卡内改纵向 flex —— 按钮行 `u-mta`（margin-top:auto）才能贴卡片底缘。
+     ⚠️ **不给** `.cs-treebox` 加 `flex:1`：树是**固定高**（见下），flex 生长会让「被拉高的卡」
+     里的树超过固定值 ⇒ 两棵树不再一样高（正是本次要修的场景）。 */
+.cs-treebox     { height:32vh; margin-top:6px; padding:0 3px }
+  /* ↑ 统计报表的树容器（项目/分类/阶段/模板四处）。⚠️ 不复用 `.u-treepane`：那个是 34vh + flex:1，且无上边距。
+     🔴 2026-10-21（`R-0215`）：`max-height:32vh; min-height:160px` → **固定高 `height:32vh`**
+     （使用者：「两棵树固定在这么高」—— 即截图里系统分类树当前的高度：内容溢出时内部滚动，
+     内容少时不缩水）。原浮动语义下，项目树只 2 行 ⇒ 只有 min 160px，比顶到 32vh 的系统分类树矮一截，
+     卡片外框随之矮一截。固定后两棵树恒等高等框；`overflow` 仍由随类的 `u-oa` 提供。 */
+.cs-stage-sub   { background:var(--warn-bg-2) }
+button.cs-stats-dirty { background:var(--panel); color:var(--brand-ink); border:1px solid var(--brand) }
+  /* ↑ 2026-10-21（`R-0216`）：「查询」按钮的**未应用筛选**态 —— 刷新统一固定在查询按钮上后
+     （使用者拍板），改过筛选未查询时按钮从「brand 填充态」转为「描边态」+ 文案「查询 ●」，
+     否则使用者改完筛选看到表格没动会以为功能坏了。⚠️ 选择器必须带 `button.`（同
+     `button.ghost.u-btn-info-ghost` 的理由）：基态 `button`(0,0,1) 定了 background/color，
+     且要压过它至少要 (0,1,1) 的特异性。 */
+.cs-void-sep    { margin:10px 0 8px; border-top:1px solid var(--line) }
+  /* ↑ 统计面板「状态」栏内：**调试进度组**与**在册状态组**之间的分隔线（2026-10-10）。
+     ⚠️ 两个组在**同一张卡**里（使用者指定），靠这条线防止视觉上混作一列 ——
+     它们的语义完全不同：上组是「调试到哪一步」，下组是「还在不在册 / 算不算工作量」。 */
+
+  /* ↑ 统计报表的阶段小计行（`R-0161` 刀 4）：每阶段行下方一行「本阶段需调试 N 台」。
+     ⚠️ 用背景色而非 `style=` —— 本仓 e2e 有内联 style 零容忍守卫 */
+.cs-ti-row      { height:54px }
+  /* ↑ 调试项行的**外层容器**（`<tr>`）：承载 `data-stages` + 增删行 / 勾选格的事件委托锚点。
+     🔴 2026-10-10（使用者）：去掉卡片外框（`border`/`background`/`padding`/`border-radius`
+        全清）—— 字段只剩两个时外框只是噪音；序号并排在字段行左侧。
+     🔴 2026-10-20 矩阵化：**唯一职责从「行式 flex 排布」换成「钉住行高」**。
+        原 `min-width:0` 已删（那是行式 flex 子项收缩的前提；现在行是 `<tr>`，宽度由 `<col>`
+        列宽 + `table-layout:fixed` 决定）。`height:54px` 是本次改造的核心诉求 ——
+        **行高必须与勾选的阶段数无关**（旧形态 chip 一换行行高就变，实测读数 54/54 恒定）。
+        ⚠️ 别把它删成「看起来没用的空规则」：`tests/api/test_frontend_class_tokens_defined.py`
+           会因「类被引用但 CSS 无规则」判红。⚠️ 改数值要同步 e2e 的行高一致性断言。
+        ⚠️ `.cs-ti-row` 这个**类名本身是契约** —— JS（`_itemStageIds` / `tplItemDel` /
+           `tplItemAdd`）与 e2e 全按它定位，勿删类名。
+        ⚠️ 行首序号必须继续用 `span.muted.u-numcell`（`tplItemAdd` 取 max 编号就靠它）。 */
+.cs-itemspec    { font-size:var(--fs-sm); color:var(--muted); line-height:1.5 }
+  /* ↑ 提交调试弹窗里每项的「预期效果 / 测试数据 / 备注」明细行。
+     ⚠️ 不复用 `.muted.u-fs11`（那是单行 div 的组合类，这里要成组渲染多行）。
+     🔴 2026-10-20：11px → `var(--fs-sm)`(12px) —— 使用者报「调试项描述的字太小」，
+        原 11px 比同行的项名（当时 12px）**还小一号**，缩在角落里看不清。
+        提到 12px 后仍是「次要信息」层级（低于项名 13px / 正文 13px），但可读。 */
+/* 🔴 2026-10-20：调试项「所属阶段」由「行内 chips + ▾ 浮层」改为**矩阵勾选表**
+   （使用者选型；原痛点 = chip 换行导致行高逐行不同、且阶段数不定给不出稳定列宽）。
+
+   ⚠️ 列宽**全部写死**在 `<col>` 上（配 `table-layout:fixed`）—— 这是「列宽与状态无关」
+      铁律（§5.3 / R-0159）在本表的落地：勾选与否**完全不影响**任何列的宽度，
+      所以不会出现「勾了几个阶段后整表横向重排」。
+   ⚠️ 两个输入列（调试内容 / 预期效果）给 `<col>` 但**不给 `width`** ⇒ fixed 布局把剩余宽度
+      平分给它们：阶段少时自动变宽（不浪费空白），阶段多时被压到 `.cs-ti-c-txt` 的下限
+      （150px），触底后由外层 `.tbl-scroll` 出横向滚动（不裁内容、不把格子挤没）。
+      —— 这就是使用者「尽量不要横向滚动」诉求的落点：900px 弹窗可容纳 10+ 阶段不滚动。
+   ⚠️🔴 **`<col>` 个数必须与表头单元格逐个对齐**（序号 + 内容 + 预期 + N 个阶段 + 操作）：
+      fixed 布局按序挂列，少给一个就整体错位（实测少给两个输入列的 `<col>` 时，
+      阶段列实际宽度变成 106/156/106，「窄列 + 竖排表头」整个前提失效）。 */
+.cs-ti-mtx        { table-layout:fixed; width:100% }
+  /* ↑ 矩阵表本体。
+     🔴 **`width:100%` 不能省**：`table-layout:fixed` 只有在表格有**确定宽度**时才按 `<col>`
+        声明分列；只写 `min-width:100%`（`width:auto`）时浏览器仍会退回内容驱动分列，
+        实测 3 个阶段拿到 `[106,156,106]` 而不是声明的 `30`（阶段名竖排内容把列撑开了）。
+        ⚠️ 阶段多到列宽总和超出容器时，表格宽度随之和 `width:100%` 解耦（按列宽撑开），
+        由父级 `.tbl-scroll` 出横向滚动条 —— 不裁内容、不把格子挤没。 */
+.cs-ti-mtx th,
+.cs-ti-mtx td    { padding:6px 4px; vertical-align:middle }
+  /* ↑ 收掉全局 `th,td` 的 `10px 12px`：矩阵是**密排勾选网格**，
+     12px 横向内边距乘 10 个阶段列就是 120px 白扔（直接吃掉 4 个阶段列的宽度）。 */
+.cs-ti-c-txt      { min-width:150px }
+  /* ↑ 两个**输入列**（调试内容 / 预期效果）的最小宽（阶段多时的压缩下限）。
+     ⚠️ **只能挂在输入列的 `<td>` 上，绝不能写成 `.cs-ti-mtx td{min-width:…}`** ——
+        那会把 30px 的阶段格也顶成 150px，列宽声明直接失效（2026-10-20 实测踩过：
+        阶段列被撑到 106/156/106）。 */
+.cs-ti-c-no       { width:34px }
+  /* ↑ 序号列。窄且写死 —— 序号是 1~2 位数，34px 足够，且各行必然对齐。 */
+.cs-ti-c-stg      { width:66px }
+  /* ↑ **每个阶段列 66px**（2026-10-20 从 30px 放宽）：表头阶段名由**竖排改横排**
+     （使用者反馈竖排字体「很奇怪 很整体不搭」）⇒ 每列要放得下 2 行 × 4 个汉字（12px）。
+     ⚠️ **代价 = 横向滚动阈值收紧**：858px 内容宽下，扣掉序号 34 + 操作 44 + 两个输入列
+        各 150（`min-width`）= 剩余 480 ⇒ 480/66 ≈ **7 个阶段**不滚动（原 30px 时是 16 个）。
+        ⇒ 阶段多了会出横向滚动条（`.tbl-scroll` 兜底），这是「可读性优先于容量」的取舍。
+     ⚠️ 数值 66 与表头 2 行断字、e2e 的「阶段列宽」断言**三方联动**，改它要同步看
+        `tests/e2e/test_commissioning_tpl_item_stage_ui.py`。 */
+.cs-ti-c-act      { width:44px }
+  /* ↑ 操作列（只有 ✕）。写死同理：删列时右侧不留忽宽忽窄的空洞。 */
+.cs-ti-c-no .u-numcell { text-align:center; display:block }
+  /* ↑ 序号在格子里居中（原行式是 `text-align:right`，进表格后居中更稳）。
+     ⚠️ `.u-numcell` 类名本身**必须保留**（`tplItemAdd` 取 max 编号靠它选元素）。 */
+.cs-ti-hcell      { display:flex; flex-direction:column; align-items:center; gap:6px;
+                    cursor:pointer; font-weight:400; margin:0; min-height:44px }
+  /* ↑ 表头单元格的纵向布局：**上=列头 checkbox（整列批量勾选）、下=横排阶段名**。
+     🔴 2026-10-20 使用者订正两处：
+       ① **checkbox 顶部对齐** ⇒ `align-items:center` 只管左右，**纵向靠 `min-height` 兜底**：
+          各列名长不同（「单机调试」4 字 vs 「全功能测试验收」7 字）⇒ 竖排时列高不同 ⇒
+          checkbox 被顶得高低不齐（截图实锤）。改成横排 + 名字**限高 2 行**后，
+          所有表头格**行数相同** ⇒ checkbox 自然齐平；`min-height:44px` 再兜一层底。
+       ② **字体观感**：竖排中文是「古籍竖版」观感，与全站横排界面不搭（使用者原话
+          「感觉很奇怪 很整体不搭」）⇒ 阶段名改**横排**，字号 12px（与全局角标同级），
+          继承全局 `-apple-system/PingFang SC/Microsoft YaHei` 字体栈（不指定 font-family）。
+     ⚠️ 整格包在 `<label>` 里 ⇒ 点名字/点空白区都等价于点 checkbox（与资料库标签树
+        `.libtag-pick` 同一交互词汇）。 */
+.cs-ti-vh         { max-width:100%; overflow:hidden; text-align:center;
+                    font-size:12px; line-height:1.35; color:var(--ink);
+                    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+                    word-break:break-all }
+  /* ↑ **横排阶段名**（2026-10-20 从竖排改来）。
+     🔴 **限高 2 行**是「checkbox 顶对齐」的**前提**：不限行数的话，名字长的列会多出一行
+        ⇒ 该列表头格更高 ⇒ 同列的 checkbox 又被顶下去（问题复发）。
+     ⚠️ `-webkit-line-clamp` + `-webkit-box-orient:vertical` 是一对，**必须同时写**，
+        只写 `line-clamp` 在 Firefox/部分 Chromium 下不生效（→ 名字铺满、行高不齐）。
+     ⚠️ 超长名被截成 2 行 + 省略 ⇒ **完整名进 `title`**（表头 `<th>` 与行内 checkbox 都挂了
+        title），悬停可见，信息不丢。
+     ⚠️ 无障碍：`<label>` 包裹 + checkbox 的 `title` ⇒ 读屏能报出阶段名，键盘也能 Tab 到勾选。 */
+.cs-ti-vh.off     { color:var(--muted); text-decoration:line-through }
+  /* ↑ **停用**阶段的表头（灰 + 删除线）。
+     ⚠️ 停用阶段**照常列出、照常可勾**（配置期口径，见 `_stageChoices` 注释）——
+        这里只是视觉标记，绝不 `disabled`（`disabled` 会让它在 UI 上不可取消，
+        那个 id 就只能靠改库删了）。完整说明进 `title`。 */
+.cs-ti-mtx .cs-ti-ck { display:block; margin:0 auto }
+  /* ↑ 表头与格子的 checkbox 一律**水平居中**。
+     ⚠️ 类名 `libtag-ck` **必须保留**（全局 `input{width:100%}` 的解药，见 DEV_CODING_GUIDE §5.5），
+        `u-wauto` 同理（覆盖 `width:100%`）。`margin:0` 去掉 `.libtag-ck` 自带的
+        `0 4px 0 0`（那是给树行排布用的，这里要贴着格子正中）。 */
+.cs-ti-mtx thead th.cs-ti-c-stg { width:66px }
+  /* ↑ 阶段**表头格**显式给宽（与 `<col>` 同值）：fixed 布局下 `<col>` 管数据格，
+     但表头的**内容最小宽**（2 行 × 4 字 ≈ 56px + padding）若大于 66 会把列撑宽、
+     反过来挤掉两个输入列 ⇒ 双写一份把两边的约束钉在同一值上。 */
+
+/* 🔴 2026-10-20 已删除的三条规则（矩阵化后无任何调用点）：
+   `.cs-ti-stages`（行内 178px 固定宽的 ▾ + chips 容器）、`.cs-stage-chips`（chip 换行区）、
+   `.cs-stage-pop`（▾ 多选浮层）。
+   `.cs-chip-tag`（「停用」小标）**保留** —— 阶段字典卡片 `renderStages` 仍在用它，
+   且矩阵表头的停用表达换成了 `.cs-ti-vh.off`（灰 + 删除线），不依赖它。 */
+.cs-chip-tag    { margin-left:4px; padding:0 4px; border-radius:3px; font-size:10px;
+                  background:var(--chip-line); color:var(--chip-ink); white-space:nowrap }
+/* 定宽（非 max-width）：给 flex 行内的 `.combo` 用 —— 它是块级容器，宽度靠内容撑，
+   里面 input 又是 100%，不加定宽会塌成占位文字的宽度。`flex:0 0` 防被同行元素挤扁。 */
+.u-w320         { width:320px; flex:0 0 320px }
+.u-py24         { padding:24px 0 }             /* 族：u-lh17var（`.u-para` 的 --lh 旋钮） */
+.perm-block.flat{ border-top:0; padding-top:0; margin-top:0 }
+  /* ↑ 「权限分配」区里紧跟标题的 perm-block（`users.js` 两处：用户权限 / 模板权限）。
+     原先是内联三连置零 —— 压过 `.perm-block:first-child{border-top:0;padding-top:4px;margin-top:4px}`。 */
+.acl3           { display:inline-flex; gap:3px }
+  /* ↑ 合同级权限矩阵单元格：一行三态按钮（无/授予/拒绝）。原先这行写在每个 span 的内联 style 上 */
+.acl3-btn       { padding:2px 8px; border:1px solid var(--line-2); border-radius:4px; font-size:12px;
+                  cursor:pointer; background:var(--panel); color:var(--ink-2) }
+.acl3-btn.on    { color:var(--on-accent) }
+.acl3-btn[data-v="none"].on  { background:var(--muted-4) }
+.acl3-btn[data-v="grant"].on { background:var(--ok) }
+.acl3-btn[data-v="deny"].on  { background:var(--bad) }
+.acl3-btn:disabled           { border-color:var(--ok); background:var(--ok); color:var(--on-accent);
+                               cursor:not-allowed; opacity:.9 }
+  /* ↑ 选中态用 `data-v` 属性选择器分色（按钮本来就带 data-v）、禁用态（锁定用户）单独一档 ——
+     这样 `Users.aclSet` 点击后只需 `classList.toggle('on')`，**不必再写 CSSOM 颜色**
+     （旧写法每次点击都会在按钮上留下内联 background/color，后续改 CSS 会被它静默盖掉）。 */
+.acl-conflict   { border-color:var(--bad); margin-bottom:10px }
+  /* ↑ 保存矩阵失败时的冲突卡片（`.u-mv6-18` 给 margin，这里只覆盖下边距与边框色）*/
+.mc-token-out   { height:110px; font-family:monospace; font-size:12px }        /* 族：u-lh16 / u-lh17 / u-lh18 */
+.u-mv-4-10      { margin:-4px 0 10px }     /* 负上边距：贴合上方控件（表单提示行） */
+button.ghost.u-btn-bad-ghost { color:var(--bad); border-color:var(--line-danger) }
+  /* ↑ 明细「操作」列的删除按钮（供货/采购各一处）。⚠️ 选择器必须带 `button.` + `.ghost`：
+     `button.ghost`(0,1,1) 在 L178 定了 color/border，**单个 `.u-xxx` 类（0,1,0）压不过它**
+     —— 这正是这处原先只能写内联的原因（「工具类突然不生效」的典型成因）。 */
+.sup-linked     { padding:0 6px; border-radius:3px; font-size:12px; background:var(--warn-bg);
+                  color:var(--warn-2); border:1px solid var(--line-danger) }
+  /* ↑ 送货行「🔒 联动」角标（联动下单生成的行；删除会一并清采购下单与供需匹配） */
+.tag.lump       { margin-left:6px; padding:1px 6px; border-radius:6px; font-size:12px }
+  /* ↑ 「整笔请款」标签。底色/字色沿用既有 `.tag-auto`（同值）；这里只补原内联对 `.tag` 盒模型的
+     覆盖（1px 7px→1px 6px、9px→6px、var(--fs-xs)→12px）。 */
+.si-pricing-live{ margin-left:auto; text-align:right; font-size:14px; white-space:nowrap; color:var(--ink-strong) }
+  /* ↑ 右侧留出日历按钮的位置；等宽数字避免掩码装填时字宽跳动。 */
+.u-datepick   { position:absolute; right:2px; top:50%; transform:translateY(-50%);
+                border:none; background:none; padding:2px 6px; cursor:pointer; font-size:14px;
+                color:var(--muted-2); line-height:1 }
+  /* ↑ 日历按钮：透明底、无边框，hover 才出色（避免抢文本框的视觉重心）。 */
+.u-datepick:hover { color:var(--brand) }
+.u-datepick-native { position:absolute; right:2px; width:1px; height:1px; opacity:0;
+                     pointer-events:none; border:none; padding:0; margin:0 }
+  /* ↑ 藏起来的原生 date 控件：**只**用来承接 showPicker()（type=text 没有日历选择器）。
+     视觉上完全不可见，但仍是真实的可交互控件 —— 不能用 display:none，那会让 showPicker
+     直接抛错。pointer-events:none 保证它不会挡住文本框的点击。 */
+  /* ↑ 计价申请页「拟申请金额（含税）」实时块。⚠️「有未保存改动」的**变色**由
+     `pricing_apply.js::markChanged()` 在**内层 `<b>`** 上挂 `.u-cg` 实现（只改 innerHTML、不碰样式）
+     ⇒ 与本类的 color 不冲突（文字颜色沿用内层 b 的）。 */
+.cat-treepane   { border:1px solid var(--line); border-radius:8px; padding:6px; max-height:420px; overflow:auto }
+  /* ↑ 供货合同「分类」左树容器。⚠️ 不复用 `.u-be`：那是 `--line-3`，本条是 `--line`（色不同）。 */
+.sup-serialgrid { display:grid; justify-content:start; gap:6px 14px; max-height:180px; overflow:auto;
+                  grid-template-columns:repeat(var(--cols,1), max-content) }
+  /* ↑ 移交序列号勾选区：**列数由 JS 按可用宽度与最长序列号算**（随数据变化）⇒ 走 **CSSOM** 设
+     `--cols`，静态部分留在类里（与本仓树缩进 `data-lvl` + CSSOM 同一套路）。 */
+.t-serialitem   { display:inline-flex; align-items:center; gap:1em; font-size:13px; white-space:nowrap }
+.u-py60         { padding:60px 0 }
+.u-py80         { padding:80px 0 }              /* 族：u-mb6var / u-mb8var / u-mb10var / u-mb12var */
+.u-absinset     { position:absolute; inset:0 }
+.pt-preview     { min-height:340px; border:1px dashed var(--line); border-radius:8px;
+                  padding:16px; background:var(--surface-1) }
+.pt-ck14        { width:14px; height:14px; accent-color:var(--brand) }
+  /* ↑ 「设为默认」的小号复选框（全局 `input{width:100%}` 会把它撑满，故必须显式限宽） */
+.pt-filebtn     { cursor:pointer; display:inline-block; margin:0; padding:4px 10px; font-size:12px;
+                  background:var(--panel); color:var(--brand); border:1px solid var(--brand); border-radius:8px }
+  /* ↑ 「上传底图」的假按钮（`<label for="ptFile">`）。⚠️ 配色与 `button.ghost` 同款，但它是 label
+     不是 button ⇒ 复用不了 `button.ghost`；`margin:0` 用来覆盖 `label` 的默认外边距。 */
+.ov-z.qr-ph     { overflow:hidden }
+  /* ↑ 二维码占位区（原内联 `overflow:hidden`）；位置仍由 `applyZoneStyles` 用 CSSOM 落。 */
+
+/* ---- 内联样式迁移·收尾批：工具类补格 + 语义类（`R-0043` 第五步第九批，2026-09-24）------
+   ⚠️ 一律放文件末尾（后定义者胜 = 模拟原内联的最高优先级）。 */
+.u-py30         { padding:30px 0 }
+.u-py3          { padding:3px 0 }
+.u-mv8-18       { margin:8px 0 18px }          /* 族：u-m6-0-4var / u-m2-0-6var */
+.u-note.fs12    { font-size:12px }
+  /* ↑ ⚠️ **不能**写成 `.u-note u-fs12`：`.u-note`(L439) 在 `.u-fs12`(L420) **之后** ⇒
+     `font-size` 会被 `.u-note{font-size:var(--fs-xs)}` 拿回去（12px 静默变成 11px）。
+     要覆盖它只能靠更靠后的**复合**选择器 —— 与 `.perm-block.flat`、`.pill.clearable` 同源。 */
+button.ghost.u-btn-info-ghost { color:var(--brand-ink); border-color:var(--line-info) }
+  /* ↑ 信息色 ghost 按钮（编号设置横幅的「前往设置」）。与 `.u-btn-bad-ghost` 同理：
+     选择器必须带 `button.` + `.ghost`，否则压不过 `button.ghost`(0,1,1)。 */
+.nt-code        { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px;
+                  background:var(--surface-2); border:1px solid var(--line); border-radius:6px;
+                  padding:2px 8px; color:var(--ink-strong); word-break:break-all }
+.nt-fmt-input   { font-family:ui-monospace,Consolas,monospace }
+.nt-banner      { align-items:center; gap:10px; background:var(--chip); border:1px solid var(--line-info);
+                  border-radius:10px; padding:10px 14px; margin-bottom:14px; font-size:13px; color:var(--brand-ink) }
+.nt-close       { cursor:pointer; color:var(--brand-ink); font-size:16px; padding:0 4px }
+.att-thumb      { max-width:80px; max-height:48px; border-radius:6px; border:1px solid var(--line-3) }
+.att-thumb.sm40 { max-height:40px; margin:1px }      /* 物资页的小一号缩略图 */
+.att-row        { margin:6px 0; padding:6px; border:1px dashed var(--line-4); border-radius:8px }
+  /* ↑ 附件列表行（普通/已上传/回显三处共用外观） */
+.mat-metric     { min-width:150px; background:var(--surface-1); border:1px solid var(--line-5);
+                  border-radius:8px; padding:8px 10px }
+.kv-sep         { border-top:1px dashed var(--line); padding-top:8px; margin-top:8px }
+  /* ↑ 物资追溯页的 kv 分节（`.kv` 本身在本仓没有样式，只作语义标记） */
+.lib-acl-ck     { display:inline-flex; align-items:center; gap:3px; margin:0 8px 0 0; font-size:12px }
+  /* ↑ 资料库权限页的「读/写」勾选标签；禁用态另加 `.u-cna` + `.u-op45` */
+.lib-acl-side   { flex:0 0 380px; min-width:0 }
+.portal-card     { cursor:pointer; text-align:center; padding:28px 16px }
+  /* ↑ 门户功能卡片。⚠️ 必须放末尾：`.card`(L78) 同为单类且定了 `padding:20px`，靠后定义者胜。 */
+.portal-ico      { font-size:34px }
+  /* ↑ 门户卡片上的 emoji 图标行 */
+.portal-grid     { gap:16px; max-width:760px; margin:48px auto }
+  /* ↑ 门户卡片栅格（`#portalGrid`）。⚠️ 必须放末尾：`.grid`(L80) 同为单类（gap 14px），靠后定义者胜。 */
+.modal .box.box-print { max-width:780px }
+  /* ↑ 打印弹窗加宽。⚠️ `.modal .box`(L243) 是 (0,2,0) 且定了 `max-width:620px`，
+     **单个类（0,1,0）压不过它** ⇒ 只能靠更长的复合选择器（与 `button.ghost.u-btn-*-ghost` 同源）。 */
+.cf-box          { background:var(--panel,var(--panel)); color:var(--ink,var(--ink)); padding:22px;
+                   border-radius:10px; max-width:440px; box-shadow:var(--shadow-cf) }
+  /* ↑ 轻量确认浮层的面板（`common.js` 里那个自建遮罩的确认框）。原先是 `el.innerHTML` 串里的内联
+     样式属性 ⇒ **严格 CSP 下会被拦**（面板丢底色/圆角/阴影），是本批顺带修掉的一个真阻断点。
+     值照搬（含 `var(--panel,var(--panel))` 那个冗余回退，保持逐字等价）。 */
+.cf-pop          { padding:10px; width:240px }
+  /* ↑ 列筛选浮层的内容区 */
+.cf-val          { flex:1 1 auto; min-width:0 }
+  /* ↑ 列筛选值的截断容器（配 `.u-ellip`）。⚠️ **不复用 `.u-flex1min`**：那是 `flex:1`（basis 0%），
+     本条原值是 `flex:1 1 auto`（basis auto）—— 视觉等价但**计算值不同**，按「等价迁移」逐字保留。 */
+  /* ↑ 「未匹配项」页签（全部/供货/采购）。⚠️ 单类压得过 `button`(L177)（元素选择器 0,0,1）；
+     选中态改成 `.on` 而不是按 `side===v` 拼三种颜色 ⇒ 颜色只剩一个来源。 */
+td.is-danger     { color:var(--bad); font-weight:600 }
+td.is-warn       { color:var(--warn) }
+  /* ↑ 未匹配表「挂起天数」列（≥90 天 / ≥30 天）。⚠️ 带 `td` 前缀：本表在 `table.wide` 内，
+     防止将来更靠后的类改掉颜色。 */
+.match-subhd     { margin:8px 0 4px; font-weight:bold; font-size:13px }
+  /* ↑ 「新建匹配」弹窗里的分区小标题 */
+.pt-table        { table-layout:fixed }
+.pt-table th:nth-child(1) { width:13% }
+.pt-table th:nth-child(2) { width:27% }
+.pt-table th:nth-child(3) { width:17% }
+.pt-table th:nth-child(4) { width:23% }
+.pt-table th:nth-child(5) { width:20%; white-space:nowrap }
+  /* ↑ 往来单位（客户/供应商）两张表：`table-layout:fixed` + 逐列宽。原先是 `<table>` 与每个 `<th>`
+     各写一条内联样式 —— `:nth-child` 是列宽的**静态等价写法**（同一张表列数固定，挪不走）。 */
+.lib-b-tile[data-k="img"]     { background:var(--ft-img-bg); color:var(--brand-ink) }
+.lib-b-tile[data-k="pdf"]     { background:var(--bad-bg-2);  color:var(--bad) }
+.lib-b-tile[data-k="doc"]     { background:var(--chip);      color:var(--brand) }
+.lib-b-tile[data-k="xls"]     { background:var(--ok-bg-2);   color:var(--ok-d) }
+.lib-b-tile[data-k="ppt"]     { background:var(--warn-bg);   color:var(--warn-2) }
+.lib-b-tile[data-k="txt"]     { background:var(--surface-2); color:var(--ink-3) }
+.lib-b-tile[data-k="zip"]     { background:var(--violet-bg); color:var(--violet) }
+.lib-b-tile[data-k="other"]   { background:var(--surface-2); color:var(--muted-4) }
+  /* ↑ 文件类型图标色块（`library_browse.js` 的 `_tile`）。原先是 **JS 里两张色板表**
+     （`ICON_BG` / `ICON_FG`）拼成内联样式属性 ⇒ 严格 CSP 下色块会全白。搬到 CSS 后行上只剩
+     `data-k="<类型>"`（取值是闭集，不需转义）。
+     ⚠️ **刻意不给 `.lib-b-tile` 加基类规则**：它在本仓本来就没有任何样式（只作标记 + 底色/字色），
+     加基类会改变现状（这个 span 的尺寸/圆角完全由父级与内联决定）。 */
+
+
+/* ==================== 用户管理 ·「权限」子页签（R-0132 落地）====================
+   两张表：① 模块准入表（3 行，带「实际闸门」列 + 双向一致性提醒）；② 模块内权限表（9 组 / 18 码）。
+   为什么另起 `um-*` 类而不复用资料库标签树行 / .perm-check 卡片：结构语义都不同
+   （§5.3：树行是「缩进+名称」、卡片是「自由高度」；这里是「固定列的数据行」）。
+   颜色一律走 :root 变量（§5.6）；零内联样式（§4.6 CSP）。 */
+
+/* 左用户列表 + 右两个权限层的两栏骨架 */
+.um-wrap{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:12px;align-items:start}
+/* 层标题行（序号 + 标题 + 计数） */
+.um-layer{display:flex;align-items:center;gap:8px;margin:0 0 6px}
+.um-num{flex:0 0 auto;width:20px;height:20px;border-radius:50%;background:var(--brand);color:var(--on-accent);
+        font-size:var(--fs-xs);display:inline-flex;align-items:center;justify-content:center}
+/* 权限码列（等宽小字，与产品其它页的 .mono 同口径） */
+.um-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:var(--fs-xs);color:var(--muted-3)}
+/* 下半那张表：**固定可视高度 + 表内滚动**（18 行 + 9 组标题 ≈ 864px，不固定会把页面拉长） */
+.um-tblbox{height:var(--um-th);overflow:auto;border:1px solid var(--line);border-radius:var(--r-lg)}
+.um-tblbox table{margin:0}
+/* 组标题行吸顶（贴在滚动区自己的顶部；表外没有第二张表要抢 top） */
+.um-grp td{position:sticky;top:0;z-index:1;background:var(--surface-2);color:var(--ink-3);
+           font-size:var(--fs-xs);font-weight:600;padding:5px 10px}
+.um-grp .pill{margin-left:6px;font-weight:400}
+/* 未准入的组：整组行压暗（仅提示，不改变后端行为） */
+tr.um-off td{background:var(--surface-1);color:var(--muted-2)}
+/* 「实际闸门」标签 + 一致性提醒 */
+.um-gt{display:inline-block;font-size:var(--fs-xs);padding:1px 7px;border-radius:var(--r-sm);
+       border:1px solid var(--line);background:var(--surface-2);color:var(--muted-2);
+       margin:0 4px 2px 0;white-space:nowrap}
+.um-gt.on{background:var(--ok-bg);border-color:var(--ok-line);color:var(--ok-d)}
+.um-warn{background:var(--bad-bg-2);border:1px solid var(--bad-line);color:var(--bad-ink);
+         border-radius:var(--r-sm);padding:6px 9px;font-size:var(--fs-sm);line-height:1.7}
+.um-hint{background:var(--surface-1);border:1px solid var(--line);color:var(--ink-3);
+         border-radius:var(--r-md);padding:8px 10px;font-size:var(--fs-sm);line-height:1.7}
+/* 准入开关（原生 checkbox 换皮；宽度由本类定，**不要**再挂 u-wauto —— 会变成静默覆盖） */
+input.um-sw{appearance:none;-webkit-appearance:none;width:38px;height:20px;padding:0;margin:0;
+            border-radius:var(--r-pill);background:var(--line-2);border:1px solid var(--line-2);
+            position:relative;cursor:pointer;transition:background .15s;vertical-align:middle}
+input.um-sw::after{content:"";position:absolute;top:1px;left:1px;width:16px;height:16px;
+                   border-radius:50%;background:var(--panel);transition:left .15s}
+input.um-sw:checked{background:var(--brand);border-color:var(--brand)}
+input.um-sw:checked::after{left:19px}
+input.um-sw[disabled]{cursor:not-allowed;opacity:.5}
+/* 行内消息（错误/提示）—— **挂进已有的"按钮行"**，行高由按钮决定 ⇒ 它出现/消失不改变行高。
+   ⚠️ 这是 §4.3「禁止提示显隐/长短变化 ⇒ 页面位移」的标准做法之一（挂到"稳定行" + 固定槽位）：
+      · 位置：都在一组（较高）按钮的**右边**，从不独占一行；
+      · `nowrap + overflow:hidden + ellipsis` ⇒ 再长的文案也只占一行、不把行撑高；
+        完整文案由 JS 同步写进 `title`（悬停可读全）。
+      · `align-self:center` ⇒ **必须有**：挂进去的按钮行**不一定**带 `u-row-center`
+        （③ 资源授权那两行就是裸 `d-flex u-g10`）⇒ 少了它，这个 span 会被 `align-items:stretch`
+        拉满**行高**、文字贴顶，与左边按钮**不居中**（使用者 2026-09-26 指出）。
+        写在这里而不是给每个行加 `u-row-center`：这是**消息槽自己的**性质，换到哪一行都该成立。
+      · `flex:0 100 auto` ⇒ 收缩因子给 **100**（不是默认 1）：文案过长时**由这个消息槽自己**吃掉全部收缩量
+        （截断成省略号），**同行按钮不会被挤小**。3a/3b 那两行里按钮排在消息**之前**（`~ button` 选不到），
+        所以只能让消息"主动让位"，不能靠给按钮加 `flex:none`。无溢出时该值不生效 ⇒ 外观与默认一致。
+   ⚠️ 为什么**不**叠 `.err`：`.err` 自带 `margin-top:6px`，两个类都声明 margin-top 属"静默覆盖"
+      （门禁 `test_frontend_cascade_conflicts` 抓的就是这个）⇒ 这里把颜色/字号/边距一次声明全。 */
+.inline-msg{flex:0 100 auto;align-self:center;min-width:0;margin:0;color:var(--bad);font-size:var(--fs-sm);
+            white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 准入联动的可见提示：关闭某模块准入时被**一并取消勾选**的权限项数（重开该准入即恢复）。
+   ⚠️ 这是"便捷功能"能被发现的唯一途径 —— 没有它，使用者不知道"重开就回来了"。
+   ⚠️ 2026-09-26（使用者反馈"很讨厌这种导致页面跳变的问题"）：这个槽**恒占位、固定宽度、单行省略**，
+      并且放在**开关右边**（原来是开关下方的块，出现时把行高 42→60、第 2 层表上边界 +18px ⇒ 整页跳）。
+      宽度按最长文案量得（"已收起 8 项 · 重开即恢复" ≈ 128px）留到 152px：两位数项数也不会挤。
+      切页签 / 切模板 / 换用户都**不改变**它的占位 ⇒ 任何状态下行高都恒为 42px。 */
+.um-memo{display:inline-block;width:152px;margin-left:10px;vertical-align:middle;
+         font-size:var(--fs-xs);color:var(--muted-3);white-space:nowrap;
+         overflow:hidden;text-overflow:ellipsis}
+/* 准入列：开关 + 提示槽。`nowrap` 保证两者**永远同一行**（换行也会改变行高）。 */
+.um-acc{white-space:nowrap}
+.um-acch{white-space:nowrap}
+/* 第 1 层准入表：显式给定「模块 / 权限码 / 准入」三列宽度（说明与实际闸门自适应）。
+   ⚠️ 为什么必须写死第 5 列：它是 memo 的**家**，宽度必须与 memo 的有无**无关** ——
+      否则 memo 一出现，第 5 列从 82px 撑到 172px，浏览器按内容重新分配 ⇒ 其余四列全部横向重排。 */
+.um-l1col col:nth-child(1){width:96px}
+.um-l1col col:nth-child(2){width:172px}
+.um-l1col col:nth-child(5){width:238px}
+/* 面板顶部「固定提示槽」（2026-09-26 使用者反馈后新增）：位置固定在模板下拉框左侧、**恒占一行**。
+   ⚠️ 为什么必须"固定位置 + 单行"：提示的有无与长短**随选中的账号 / 模板变化**
+      （admin 的锁定说明、未准入的收起说明）——原先它们跟在头部下方，换一个对象整块内容就上下跳一次
+      （实测 admin ↔ 普通账号差 ~60px）；而**一换行**同样会把行高搞变 ⇒ nowrap + 省略号，
+      完整文字进 `title`（鼠标悬停可读全）。
+   ⚠️ `.um-head` 不许换行：窄面板里一旦换行，同样是在制造跳变。 */
+.um-head{flex-wrap:nowrap}
+.um-headnote{flex:0 1 auto;min-width:0;max-width:360px;font-size:var(--fs-sm);color:var(--muted-2);
+             white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.um-headnote.warn{color:var(--bad-ink)}
+
+/* ================ 用户管理 ·「资源授权」子页签（R-0131 第 2 批）================
+   三段（资料库标签 / 调试管理节点 / 合同级）共用既有类：`.libtag-*`（树行，缩进走 data-lvl）、
+   `.tbl`（用户表）、`.lib-acl-ck`（读/写勾选）、`.acl3`（合同级三态格）、`.subtabs`（分段标签）。
+   这里只补两个新类 —— 不要再造第二套等价物（同 §4.5「语义相同就复用」）。 */
+.ua-warn{color:var(--bad-ink);font-size:var(--fs-xs);margin-left:2px;font-style:normal;cursor:help}
+.ua-mark{color:var(--muted-3);font-size:var(--fs-xs);font-style:normal;margin-left:4px}
+/* 阶段授权段（②b）「刚建完阶段跳过来」时的目标列高亮（纯视觉，R3 引导）。
+   ⚠️ 只加背景/加粗，**不改列宽**（`.tbl` 的表格布局不受影响 ⇒ 不会引发布局跳动）。 */
+th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-line-2);font-weight:600}
+
+
+/* ================================================================================
+   调试打印工作台（2026-10-19，方案 docs/system_design_commissioning_print.md）
+   -------------------------------------------------------------------------------
+   约束（DEV_CODING_GUIDE §4.3/§4.5/§4.6）：
+   · 全部样式走类，**零静态内联 style**（CSP style-src 'self'）；
+   · 预览缩放 / 列宽百分比等动态值用 CSSOM 赋值（不受 CSP 管）；
+   · 横向页用 CSS named page 切纸（`page: cprint-land`），不动态注入 @page。
+   ================================================================================ */
+/* 具名页：一份文档里允许纵向封面 + 横向矩阵混排。
+   ⚠️ 别改成 JS 动态写 <style> —— style-src 'self' 会拦掉，打印直接丢版式。 */
+@page cprint-land{size:A4 landscape;margin:0}
+
+/* 🔴 2026-10-21（用户需求）：左右操作栏**对称加宽** —— 右栏「签署单位」的单位名称
+   输入框此前被挤成半截（截图：占位符只露「单位名称」且真实单位名放不下）。
+   两侧各 +40px（236→276 / 268→308），保持视觉对称。 */
+.cp-wrap{display:grid;grid-template-columns:276px minmax(0,1fr) 308px;gap:12px;align-items:start}
+.cp-side,.cp-panel{position:sticky;top:76px;max-height:calc(100vh - 120px);overflow:auto;
+  background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px}
+.cp-main{min-width:0}
+@media (max-width:1240px){
+  .cp-wrap{grid-template-columns:1fr}
+  .cp-side,.cp-panel{position:static;max-height:none}
+}
+
+.cp-sech{display:flex;align-items:center;gap:8px;margin:2px 0 8px;font-size:var(--fs-xs);
+  font-weight:700;letter-spacing:.06em;color:var(--muted-2);text-transform:uppercase}
+.cp-sech:after{content:"";flex:1;height:1px;background:var(--line)}
+.cp-sec{margin-bottom:14px}
+.cp-sec:last-child{margin-bottom:0}
+
+/* ---- 项目树（缩进由 Tree.applyIndent 写 padding-left；这里的 [data-lvl] 仅作无 JS 时兜底） ---- */
+.cp-tree{font-size:var(--fs-sm)}
+/* 🔴 2026-10-21：项目树 / 系统树**各自固定框高**（不再随内容伸缩）——
+   两棵树并列时高度一致，折叠/展开不会让下面的设备列表跳动。 */
+.cp-tree-fix{height:230px;overflow:auto;overflow-y:auto;overscroll-behavior:contain}
+.cp-tnode{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:5px;cursor:pointer;
+  color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cp-tnode:hover{background:var(--surface-2)}
+.cp-tnode.on{background:var(--sel-bg);color:var(--brand-d)}
+.cp-tnode[data-lvl="1"]{padding-left:6px}
+.cp-tnode[data-lvl="2"]{padding-left:18px}
+.cp-tnode[data-lvl="3"]{padding-left:30px}
+.cp-tnode[data-lvl="4"]{padding-left:42px}
+.cp-tnode[data-lvl="5"]{padding-left:54px}
+.cp-tnode[data-lvl="6"]{padding-left:66px}
+.cp-tnode .car{width:12px;flex:none;text-align:center;font-size:10px;color:var(--muted-3);transition:transform .12s}
+.cp-tnode.open .car{transform:rotate(90deg)}
+.cp-tnode .cnt{margin-left:auto;flex:none;font-size:var(--fs-xs);color:var(--muted-3)}
+.cp-tnode .nm{overflow:hidden;text-overflow:ellipsis}
+
+/* ---- 系统树（分类行 + 其下挂载的模板行） ---- */
+/* 模板行：挂在所属分类下，字号略小、颜色淡一档，与分类行区分 */
+.cp-tnode-tpl .nm{color:var(--muted-2);font-size:var(--fs-xs)}
+.cp-tnode-tpl .car{color:var(--muted-3)}
+/* 项目分组行 = 「全部系统」 */
+.cp-cats-grp .nm{font-weight:700}
+
+/* ---- 设备列表 ---- */
+.cp-devs{display:flex;flex-direction:column;gap:3px}
+.cp-dev{display:flex;gap:8px;padding:6px 7px;border:1px solid transparent;border-radius:6px;cursor:pointer}
+.cp-dev:hover{background:var(--surface-2)}
+.cp-dev.on{background:var(--sel-bg);border-color:var(--line-info)}
+.cp-dev input{margin:2px 0 0;flex:none}
+.cp-dev .nm{font-size:var(--fs-sm);line-height:1.35}
+.cp-dev .mt{margin-top:2px;font-size:var(--fs-xs);color:var(--muted-3);display:flex;gap:5px;flex-wrap:wrap;
+  overflow:hidden;max-height:2.8em}
+.cp-dev .mt .pill{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cp-dev .sp{flex:1;min-width:0}
+
+/* ---- 分段控件 ---- */
+/* 🔴 2026-10-21（使用者实测「与打印/导出 PDF 一致」+「选中与未选中的颜色逻辑和其他页面不一致」）：
+   旧写法 `.cp-seg button` **只覆盖了 color、没覆盖 background** ⇒ 未选中项从全局 base 规则
+   `button{background:var(--brand)}` **继承了品牌蓝底**；而 `.on` 又用 `--panel` 白底盖住
+   ⇒ 视觉上变成「**未选中=蓝底、选中=白底**」，与全项目其它分段控件**正好颠倒**。
+   全项目既有范式（`.pt-seg` / `.pm-tab` / `.tab` 三处一致）：
+       未选中 = 白底 + 浅边 + 灰字；选中 = 品牌蓝实底 + 白字。
+   本控件此前是**唯一例外** ⇒ 现按该范式对齐。 */
+/* ⚠️ 容器底色一并去掉：`.cp-seg` 原本有 `background:var(--surface-2)` 灰槽（它是全项目**唯一**
+   带灰底的分组控件 —— `.pt-seg` / `.pm-tabs` 容器都是透明）。白底按钮嵌在灰槽里会像
+   「灰底上摆白块」，且与其它页面观感不一致 ⇒ 现在按钮自带白底 + 描边，容器透明即可。 */
+.cp-seg{display:grid;gap:5px;padding:0;border-radius:7px}
+.cp-seg.cols-2{grid-auto-flow:column;grid-auto-columns:1fr}
+.cp-seg.cols-3{grid-auto-flow:column;grid-auto-columns:1fr}
+.cp-seg button{padding:5px 6px;border-radius:5px;font-size:var(--fs-sm);white-space:nowrap;
+  background:var(--panel);border:1px solid var(--line);color:var(--muted)}
+.cp-seg button.on{background:var(--brand);border-color:var(--brand);color:var(--on-accent);
+  box-shadow:0 1px 2px rgba(15,23,42,.08)}
+.cp-seg button:disabled{opacity:.45;cursor:default}
+
+/* 🔴 全局 input{width:100%} 会把 checkbox 拉成整行（§4.5 的已知陷阱）⇒ 必须显式归位 */
+.cp-wrap input[type=checkbox]{width:auto;flex:none;margin:0}
+.cp-row{display:flex;align-items:center;gap:7px;padding:4px 2px;font-size:var(--fs-sm);color:var(--ink-2)}
+.cp-row input[type=checkbox]{margin:0;flex:none}
+.cp-row .hint{margin-left:auto;font-size:var(--fs-xs);color:var(--muted-3)}
+.cp-note{margin-top:7px;padding:7px 9px;border:1px solid var(--line);border-radius:6px;
+  background:var(--surface-2);font-size:var(--fs-xs);line-height:1.6;color:var(--muted-3)}
+/* 合订方式的三句提示长度差一行；固定 3 行高，切换时不顶动下方板块（§4.3 页面跳变红线） */
+.cp-note-fix{min-height:5.2em}
+
+/* ---- 签署单位 / 补充信息 编辑器 ---- */
+/* 🔴 2026-10-21：右栏加宽后重排三列 —— 类型下拉固定 72px，名称框拿走剩余宽度
+   （此前 minmax(0,1fr) 被 74px 下拉 + 操作按钮挤到只剩几十 px，单位名称显示不全）。 */
+.cp-srow{display:grid;grid-template-columns:72px minmax(0,1fr) auto;gap:4px;margin-bottom:5px;align-items:center}
+.cp-srow select,.cp-srow input,.cp-ex input{height:27px;padding:0 6px;font-size:var(--fs-sm);
+  border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--ink);min-width:0;width:100%}
+.cp-ops{display:flex;gap:2px}
+.cp-ops button{width:21px;height:27px;border:1px solid var(--line);border-radius:4px;
+  font-size:11px;color:var(--muted-3);background:var(--panel)}
+.cp-ops button:hover:not(:disabled){background:var(--surface-2);color:var(--ink)}
+.cp-ops button:disabled{opacity:.35;cursor:default}
+.cp-ex{border:1px solid var(--line);border-radius:6px;padding:5px;margin-bottom:5px}
+.cp-ex .top{display:flex;gap:4px;align-items:center}
+.cp-ex .top input[type=text]{flex:1}
+.cp-ex .val{margin-top:4px}
+.cp-ex .del{width:21px;height:27px;flex:none;border:1px solid var(--line);border-radius:4px;
+  font-size:11px;color:var(--muted-3);background:var(--panel)}
+.cp-add{width:100%;margin-top:2px}
+
+/* ---- 工具栏 ---- */
+.cp-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.cp-bar .sp{flex:1}
+.cp-zoomv{width:42px;text-align:center;font-size:var(--fs-sm);color:var(--muted-3)}
+
+/* ---- 预览区 ---- */
+.cp-preview{background:var(--fill);border:1px solid var(--line);border-radius:10px;
+  padding:16px;overflow:auto;max-height:calc(100vh - 210px);position:relative}
+/* 🔴 2026-10-21（用户实测「点了没反应」）：取数往返期间必须**立即**有可见反馈。
+   旧实现只在请求回来后才重渲预览，点击后界面纹丝不动 ⇒ 感知为卡死。
+   这里用角标 + 半透明遮罩表达「正在取数」，不遮挡纸面轮廓，避免闪烁。 */
+.cp-preview.loading::after{content:"取数中…";position:absolute;top:10px;left:50%;
+  transform:translateX(-50%);z-index:5;display:flex;align-items:center;gap:6px;
+  padding:4px 12px;border-radius:999px;background:var(--brand);color:#fff;
+  font-size:var(--fs-sm);box-shadow:0 2px 8px rgba(15,23,42,.18);pointer-events:none}
+.cp-zoom{transform-origin:top center;transition:opacity .12s ease}
+.cp-preview.loading .cp-zoom{opacity:.45}
+.cp-stack{display:flex;flex-direction:column;align-items:center;gap:14px}
+.cp-empty{padding:60px 20px;text-align:center;font-size:var(--fs-sm);color:var(--muted-3)}
+
+/* ---- 纸面 ---- */
+.cp-page{width:210mm;min-height:297mm;background:#fff;color:#111827;flex:none;
+  padding:16mm 15mm 14mm;position:relative;box-shadow:0 5px 22px rgba(15,23,42,.18);
+  font-family:"Microsoft YaHei","PingFang SC",sans-serif}
+.cp-page.land{width:297mm;min-height:210mm;padding:13mm 15mm 12mm;page:cprint-land}
+.cp-foot{position:absolute;left:15mm;right:15mm;bottom:8mm;display:flex;justify-content:space-between;
+  border-top:.5px solid #d1d5db;padding-top:4px;font-size:9px;color:var(--muted-3)}
+.cp-foot .pn b{font-size:11px;color:#111827}
+
+/* 通用表格 */
+.cp-tbl{width:100%;border-collapse:collapse;table-layout:fixed}
+.cp-tbl th{background:#1f3d36;color:#fff;font-weight:600;font-size:9.5px;letter-spacing:.3px;
+  padding:5px 6px;border:.75px solid #1f3d36;text-align:left}
+.cp-tbl td{font-size:10px;padding:5px 6px;border:.75px solid #cbd5e1;vertical-align:top;line-height:1.45}
+.cp-tbl tbody tr:nth-child(even) td{background:#f8fafc}
+.cp-tbl .c{text-align:center}
+.cp-tbl .num{font-family:Consolas,monospace;font-size:9px;color:#6b7280}
+.cp-tbl .item{font-weight:600;color:#1f2937}
+.cp-tbl .data{font-family:Consolas,monospace;font-size:9px}
+.cp-tbl .res{text-align:center;font-weight:700;white-space:nowrap}
+.cp-tbl .res.p{color:#15803d}
+.cp-tbl .res.f{color:#b91c1c}
+.cp-tbl .res .g{margin-right:3px}
+/* 列宽（替代内联 col style） */
+.cp-tbl .c-no{width:9mm}
+.cp-tbl .c-name{width:41mm}
+.cp-tbl .c-std{width:44mm}
+.cp-tbl .c-data{width:33mm}
+.cp-tbl .c-res{width:15mm}
+.cp-tbl .c-date{width:20mm}
+.cp-tbl.no-std .c-name{width:52mm}
+.cp-tbl.no-std .c-data{width:42mm}
+/* 三线表变体 */
+.cp-tbl.bare th{background:none;color:#6b7280;border:0;border-bottom:.75px solid #111827;
+  font-size:8.5px;padding:0 5px 5px}
+.cp-tbl.bare td{border:0;border-bottom:.4px solid #e5e7eb;font-size:9px;padding:5px}
+.cp-tbl.bare tbody tr:nth-child(even) td{background:#fff}
+/* 矩阵：设备列窄、单元格内两行 */
+.cp-tbl.mx td{padding:3px 4px;text-align:center}
+.cp-tbl.mx td.l{text-align:left}
+.cp-tbl.mx .cell{display:flex;flex-direction:column;align-items:center;line-height:1.15}
+.cp-tbl.mx .cell .g{font-size:11.5px;font-weight:800}
+.cp-tbl.mx .cell .v{font-family:Consolas,monospace;font-size:7px;color:#4b5563}
+.cp-tbl.mx .cell.p .g{color:#15803d}
+.cp-tbl.mx .cell.n .g{color:#cbd5e1}
+
+/* ---- 经典表单 ---- */
+.cp-cl-head{display:flex;justify-content:space-between;align-items:flex-start;
+  border-bottom:2.5px solid #1f3d36;padding-bottom:9px}
+.cp-cl-logo{display:flex;align-items:center;gap:9px}
+.cp-cl-mark{width:26px;height:26px;border:1.5px solid #1f3d36;display:grid;place-items:center;
+  font-size:12px;font-weight:800;color:#1f3d36}
+.cp-cl-co b{display:block;font-size:13.5px;letter-spacing:1px;color:#1f3d36}
+.cp-cl-co span{font-size:8.5px;letter-spacing:2.4px;color:#9ca3af}
+.cp-cl-doc{text-align:right;font-size:9.5px;color:#4b5563;line-height:1.8}
+.cp-cl-doc b{font-family:Consolas,monospace;font-size:10.5px;color:#111827}
+.cp-title{margin:13px 0 3px;text-align:center;font-size:25px;font-weight:700;letter-spacing:7px}
+.cp-sub{text-align:center;font-size:9.5px;letter-spacing:2.6px;color:#9ca3af;margin-bottom:13px}
+.cp-proj{display:flex;justify-content:center;gap:8px;font-size:11.5px;color:#374151;margin-bottom:12px}
+.cp-proj b{font-weight:600;border-bottom:.75px solid #9ca3af;padding:0 8px 1px}
+.cp-meta{display:grid;grid-template-columns:repeat(4,1fr);border-top:.75px solid #9ca3af;
+  border-left:.75px solid #9ca3af;margin-bottom:10px}
+.cp-meta .m{border-right:.75px solid #9ca3af;border-bottom:.75px solid #9ca3af;padding:5px 7px 4px;min-height:13mm}
+.cp-meta .m.w2{grid-column:span 2}
+.cp-meta .m.w4{grid-column:span 4}
+.cp-meta .lb{font-size:8px;color:#6b7280;letter-spacing:.6px;margin-bottom:2px}
+.cp-meta .vl{font-size:11px;color:#111827;line-height:1.35;word-break:break-all}
+.cp-meta .vl.mono{font-family:Consolas,monospace;font-size:10.5px}
+.cp-round{display:flex;align-items:center;gap:9px;margin:10px 0 5px;padding:4px 7px;
+  background:#f1f5f9;border-left:2.5px solid #1f3d36;font-size:9.5px;color:#374151}
+.cp-round .sp{flex:1}
+.cp-round .k{color:#6b7280}
+.cp-tag{padding:0 5px;border-radius:2px;font-size:8.5px;font-weight:700}
+.cp-tag.p{background:#dcfce7;color:#15803d}
+.cp-tag.f{background:#fee2e2;color:#b91c1c}
+.cp-sum{font-size:9px;color:#4b5563;line-height:1.6;background:#f8fafc;
+  border-left:2.5px solid #cbd5e1;padding:4px 8px;margin:-2px 0 6px}
+.cp-verdict{display:flex;border:.75px solid #1f3d36;margin-top:8px}
+.cp-verdict .l{width:26mm;background:#1f3d36;color:#fff;display:grid;place-items:center;
+  font-size:10px;letter-spacing:2px;font-weight:600}
+.cp-verdict .v{flex:1;padding:7px 10px;font-size:10px;line-height:1.6;color:#374151}
+.cp-body{display:flex;flex-direction:column;min-height:266mm}
+.cp-body .cp-sign{margin-top:auto}
+
+/* ---- 签署栏（数量/顺序由数据决定） ---- */
+.cp-sign{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;border:.75px solid #cbd5e1;margin-top:9px}
+.cp-sign .s{padding:6px 9px;min-height:21mm;border-right:.75px solid #cbd5e1;min-width:0;
+  display:flex;flex-direction:column}
+.cp-sign .s:last-child{border-right:0}
+.cp-sign .k{font-size:8px;color:#6b7280;letter-spacing:.8px}
+.cp-sign .u{font-size:8.5px;color:#111827;line-height:1.35;margin-top:1px;word-break:break-all}
+.cp-sign .ln{margin-top:auto;border-bottom:.5px solid #9ca3af}
+.cp-sign .d{font-size:7px;color:#9ca3af;text-align:right;margin-top:2px;white-space:nowrap}
+.cp-sign.many .s{padding:5px 6px}
+.cp-sign.many .k{font-size:7px}
+.cp-sign.many .u{font-size:7.5px}
+.cp-sign.compact .s{min-height:16mm;padding:4px 7px}
+.cp-sign.compact .d{font-size:6.5px}
+.cp-sign.plain{border:0;border-top:.5px solid #111827;margin-top:16px}
+.cp-sign.plain .s{border-right:.4px solid #e5e7eb;padding:7px 10px 7px 0}
+.cp-sign.plain .s:last-child{border-right:0;padding-right:0}
+
+/* ---- 合订：封面 / 摘要 / 明细 ---- */
+.cp-cover{position:relative;height:265mm;display:flex;flex-direction:column}
+.cp-cover .frame{position:absolute;inset:0;border:1px solid #1f3d36}
+.cp-cover .frame:after{content:"";position:absolute;inset:4mm;border:.5px solid #b08d57}
+.cp-cover .inner{position:relative;padding:22mm 18mm;display:flex;flex-direction:column;height:100%}
+.cp-cover .top{display:flex;justify-content:space-between;align-items:flex-start}
+.cp-cover .co{font-size:10px;letter-spacing:3px;color:#1f3d36}
+.cp-cover .co b{display:block;font-size:14px;letter-spacing:2px;margin-bottom:2px}
+.cp-cover .co span{font-size:7.5px;letter-spacing:2.6px;color:#9ca3af}
+.cp-cover .kind{font-size:8px;letter-spacing:3px;color:#b08d57;border:1px solid #b08d57;padding:3px 8px}
+.cp-cover .mid{flex:1;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center}
+.cp-cover .kicker{font-size:9px;letter-spacing:6px;color:#b08d57;margin-bottom:14px}
+.cp-cover h1{font-family:"Songti SC",SimSun,serif;font-size:40px;letter-spacing:12px;
+  margin:0 0 6px;font-weight:600;color:#14211d;text-indent:12px}
+.cp-cover .en{font-size:8.5px;letter-spacing:3.4px;color:#9ca3af;margin-bottom:24px}
+.cp-cover .rule{width:34mm;height:1px;background:#b08d57;margin:0 auto 24px}
+.cp-cover .proj{font-size:13.5px;color:#374151;letter-spacing:1px;line-height:1.7;max-width:130mm}
+.cp-cover .bottom{display:flex;justify-content:space-between;align-items:flex-end;
+  border-top:.5px solid #d1d5db;padding-top:6mm}
+.cp-cover .binfo{display:grid;grid-template-columns:auto auto;gap:3px 16px;font-size:9px;color:#6b7280}
+.cp-cover .binfo b{color:#111827;font-family:Consolas,monospace}
+.cp-cover .seal{width:22mm;height:22mm;border:.75px dashed #cbd5e1;display:grid;place-items:center;
+  font-size:7px;color:#cbd5e1;letter-spacing:1px;text-align:center;line-height:1.5}
+.cp-bh{display:flex;justify-content:space-between;align-items:center;border-bottom:1.5px solid #1f3d36;
+  padding-bottom:5px;margin-bottom:9px}
+.cp-bh .l{display:flex;align-items:baseline;gap:8px}
+.cp-bh .l b{font-size:14px;letter-spacing:2px;color:#1f3d36}
+.cp-bh .l span{font-size:8px;color:#9ca3af;letter-spacing:1.6px}
+.cp-bh .r{font-size:8px;color:#6b7280;font-family:Consolas,monospace}
+.cp-bsum{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:10px 0 12px}
+.cp-bsum .k{border:.75px solid #d1d5db;border-top:2px solid #1f3d36;padding:7px 9px}
+.cp-bsum .n{font-family:Consolas,monospace;font-size:20px;font-weight:700;color:#1f3d36;line-height:1.1}
+.cp-bsum .t{font-size:8.5px;color:#6b7280;margin-top:2px}
+.cp-bsec{font-size:10.5px;color:#374151;line-height:2;margin:4mm 0 0}
+.cp-bdev{border:.75px solid #cbd5e1;margin-bottom:7px}
+.cp-bdev .hd{display:flex;align-items:center;gap:8px;background:#f8fafc;padding:4px 8px;
+  border-bottom:.75px solid #cbd5e1}
+.cp-bdev .hd b{font-size:10.5px;font-family:Consolas,monospace;color:#1f3d36}
+.cp-bdev .hd .sp{flex:1}
+.cp-bdev .bd{display:grid;grid-template-columns:repeat(4,1fr);gap:2px 10px;padding:5px 8px;
+  font-size:8.5px;color:#4b5563}
+.cp-bdev .bd i{font-style:normal;color:#9ca3af;margin-right:3px}
+.cp-bnote{font-size:9px;color:#4b5563;line-height:1.7;border-left:2px solid #b08d57;
+  background:#fbf9f4;padding:6px 9px;margin-top:8px}
+
+/* ---- 矩阵 ---- */
+.cp-mxh{display:flex;justify-content:space-between;align-items:flex-end;
+  border-bottom:2px solid #111827;padding-bottom:6px;margin-bottom:7px}
+.cp-mxh .l b{font-size:18px;letter-spacing:3px}
+.cp-mxh .l span{display:block;font-size:8.5px;color:#6b7280;margin-top:2px}
+.cp-mxh .r{text-align:right;font-size:8px;color:#6b7280;line-height:1.7}
+.cp-mxh .r b{font-family:Consolas,monospace;color:#111827}
+.cp-mxextra{display:flex;gap:20px;flex-wrap:wrap;margin:-3px 0 6px;font-size:8.5px;color:#374151}
+.cp-mxextra i{font-style:normal;color:#9ca3af;margin-right:4px}
+.cp-mxlegend{display:flex;gap:16px;align-items:center;margin-top:7px;font-size:8px;color:#6b7280}
+.cp-mxlegend b{color:#111827}
+.cp-mxconcl{display:flex;gap:10px;margin-top:8px;align-items:stretch}
+.cp-mxconcl .c{flex:1;min-width:0;border:1px solid #111827;padding:5px 9px;font-size:9px;line-height:1.55}
+/* 签字栏在 flex 里必须给弹性权重 + min-width:0，否则被结论框压成一条窄缝 */
+.cp-mxconcl .cp-sign{flex:1.6;min-width:0;margin-top:0}
+
+/* ---- 简约版 ---- */
+.cp-mn{padding:4mm 2mm}
+.cp-mntop{display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:14px}
+.cp-mntop .co{font-size:9px;letter-spacing:2.2px;color:#6b7280}
+.cp-mntop .co b{display:block;font-size:12px;letter-spacing:1.4px;color:#111827;margin-bottom:1px}
+.cp-mntop .no{text-align:right;font-size:8px;color:#9ca3af;line-height:1.9}
+.cp-mntop .no b{font-family:Consolas,monospace;color:#111827;font-size:10px}
+.cp-mntitle{font-size:26px;font-weight:300;letter-spacing:5px;color:#111827;margin:2px 0 4px}
+.cp-mntitle b{font-weight:700}
+.cp-mnsub{font-size:9px;letter-spacing:3px;color:#9ca3af;margin-bottom:20px}
+.cp-mnmeta{display:grid;grid-template-columns:repeat(3,1fr);gap:10px 18px;padding-bottom:14px;
+  border-bottom:.5px solid #111827;margin-bottom:14px}
+.cp-mnmeta .k{font-size:7.5px;color:#9ca3af;letter-spacing:1px;margin-bottom:2px}
+.cp-mnmeta .v{font-size:10px;color:#111827}
+.cp-mntbl{width:100%;border-collapse:collapse;table-layout:fixed}
+.cp-mntbl th{border-bottom:.75px solid #111827;font-size:8.5px;font-weight:600;color:#6b7280;
+  letter-spacing:.7px;padding:0 5px 5px;text-align:left}
+.cp-mntbl td{border-bottom:.4px solid #e5e7eb;font-size:9px;padding:5px;vertical-align:top;line-height:1.45}
+.cp-mntbl .c{text-align:center}
+.cp-mntbl .num{font-family:Consolas,monospace;font-size:8px;color:#9ca3af}
+.cp-mntbl .data{font-family:Consolas,monospace;font-size:8.5px}
+.cp-mntbl .p{color:#15803d;font-weight:600}
+.cp-mntbl .f{color:#b91c1c;font-weight:600}
+.cp-mntbl .c-no{width:9mm}
+.cp-mntbl .c-name{width:44mm}
+.cp-mntbl .c-std{width:50mm}
+.cp-mntbl .c-data{width:36mm}
+.cp-mntbl .c-res{width:14mm}
+.cp-mnsum{display:flex;justify-content:space-between;align-items:flex-end;margin-top:14px;
+  padding-top:11px;border-top:.75px solid #111827}
+.cp-mnsum .k{font-size:8px;color:#9ca3af;letter-spacing:1px}
+.cp-mnsum .v{font-size:15px;font-weight:300;letter-spacing:2px;margin-top:2px}
+.cp-mnsum .v b{font-weight:700}
+
+/* ---- 提示条（后端 warnings / 作废设备 / 无记录组合）---- */
+.cp-warn{border:1px solid #fde68a;background:#fffbeb;border-radius:8px;padding:7px 10px;
+  margin-bottom:10px;font-size:var(--fs-sm);color:#92400e;line-height:1.6}
+.cp-warn b{display:block;margin-bottom:2px;letter-spacing:.04em}
+.cp-warn ul{margin:0;padding-left:16px}
+.cp-warn li{margin:1px 0}
+
+/* 字段开关：当前版式未使用的置灰（不许出现“能点、纸上没变化”） */
+.cp-row.off{opacity:.42}
+
+/* 二维码（走 /api/qr 渲染，占比小，不抢表格版面） */
+.cp-qr{width:16mm;height:16mm;margin:4px 0 0 auto}
+.cp-qr img{width:100%;height:100%;display:block}
+.cp-qr.sm{width:11mm;height:11mm;margin:0}
+.cp-cl-doc .cp-qr{width:15mm;height:15mm}
+.cp-mxlegend .cp-qr{margin:0 0 0 auto}
+
+/* ---- 工程台账（A4 横向）---- */
+.cp-page.cp-wd{padding:12mm 14mm 14mm}
+.cp-wd-h{display:flex;justify-content:space-between;align-items:flex-start;
+  background:#111827;color:#fff;padding:3.5mm 4.5mm}
+.cp-wd-h .l b{display:block;font-size:17px;letter-spacing:3px;font-weight:600}
+.cp-wd-h .l span{font-size:7.5px;letter-spacing:2.2px;color:#9ca3af}
+.cp-wd-h .r{text-align:right;font-size:8px;font-family:Consolas,monospace;line-height:1.6;color:#d1d5db}
+.cp-wd-proj{font-size:9px;color:#374151;margin-top:2mm}
+.cp-wd-strip{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;
+  border:.75px solid #111827;margin-top:2mm}
+.cp-wd-strip .c{padding:3px 6px;border-right:.75px solid #cbd5e1;min-width:0}
+.cp-wd-strip .c:last-child{border-right:0}
+.cp-wd-strip .k{font-size:7.5px;color:#6b7280;letter-spacing:.4px}
+.cp-wd-strip .v{font-size:9px;color:#111827;line-height:1.3;word-break:break-all;margin-top:1px}
+.cp-wd-ex{display:flex;gap:14px;flex-wrap:wrap;margin-top:1.5mm;font-size:8px;color:#4b5563}
+.cp-wd-ex i{font-style:normal;color:#9ca3af;margin-right:3px}
+.cp-wd-round{display:flex;gap:8px;align-items:center;margin:2mm 0 1.5mm;padding:3px 7px;
+  background:#f1f5f9;border-left:2.5px solid #1f3d36;font-size:8.5px;color:#374151}
+.cp-wd-round .k{color:#6b7280}
+.cp-wd-round .sp{flex:1}
+.cp-wd-tbl th{background:#111827;border-color:#111827;font-size:8.5px;padding:4px 5px}
+.cp-wd-tbl td{font-size:8.5px;padding:3.5px 5px}
+.cp-wd-tbl tbody tr:nth-child(even) td{background:#f8fafc}
+.cp-wd-foot{display:flex;gap:10px;align-items:stretch;margin-top:2mm}
+.cp-wd-concl{flex:1;min-width:0;border:1px solid #111827;padding:4px 8px;font-size:8.5px;line-height:1.55}
+.cp-wd-concl .ok{color:#15803d;margin-left:8px;letter-spacing:2px}
+.cp-wd-foot .cp-sign{flex:1.6;min-width:0;margin-top:0}
+
+/* ---- 摘要里的小表 ---- */
+.cp-tbl.sm th{font-size:8.5px;padding:3px 5px}
+.cp-tbl.sm td{font-size:8.5px;padding:3px 5px}
+.cp-tbl .c-no2{width:9mm}
+.cp-tbl .c-num2{width:16mm}
+.cp-tbl .c-st2{width:26mm}
+.cp-bmore{font-size:8.5px;color:var(--muted-3);margin-top:2mm}
+.cp-meta-ex{margin-top:-.75px}
+
+/* ---- 打印 ---- */
+@media print{
+  #printArea .cp-page{width:210mm;height:297mm;min-height:0;margin:0;padding:16mm 15mm 14mm;
+    box-shadow:none;border:0;break-after:page;page-break-after:always;break-inside:avoid}
+  #printArea .cp-page.land{width:297mm;height:210mm;padding:13mm 15mm 12mm}
+  /* 工程台账：纸张边距必须与屏幕一致，否则打印时会比预览多出 2~3mm 而溢出 */
+  #printArea .cp-page.cp-wd{height:210mm;padding:12mm 14mm 14mm}
+  #printArea .cp-page:last-child{break-after:auto;page-break-after:auto}
+  /* 屏幕上预览用的缩放容器，打印时必须归位（否则整页被缩） */
+  #printArea .cp-zoom{transform:none !important;width:auto !important;height:auto !important}
+}
+
+/* ---- 配色切换菜单（浅色 / 深色，2026-10-22）----------------------------------
+   入口 = header `#userbox` 末尾的「配色 ▾」按钮（使用者定稿方案 A：不改造头像菜单）。
+   ⚠️ 用绝对定位而不是复用 `.pop`（`position:fixed`）：`.pop` 每次打开都要 JS 算坐标，
+      本菜单贴在按钮正下方即可，纯 CSS 定位更省事、也不会在滚动时漂移。
+   ⚠️ `.theme-opt` 必须显式给 `background`/`color`：`button` 元素选择器把它们定成
+      实心主色 + 反白（见上方 `button,.btn`），菜单项不覆盖就会变成两块蓝底。 */
+.theme-menu{position:relative;display:inline-block}
+.theme-pop{position:absolute;top:calc(100% + 6px);right:0;z-index:130;min-width:148px;
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--r-lg);
+  box-shadow:var(--shadow-2);padding:6px;display:none}
+.theme-pop.show{display:block}
+.theme-pop-t{padding:3px 8px 6px;margin-bottom:4px;border-bottom:1px solid var(--line);
+  font-size:var(--fs-xs);color:var(--muted)}
+.theme-opt{display:flex;align-items:center;gap:8px;width:100%;margin:0;padding:6px 8px;
+  background:transparent;border:0;border-radius:var(--r-sm);color:var(--ink-2);
+  font-size:var(--fs-base);text-align:left;cursor:pointer}
+.theme-opt:hover{background:var(--hover)}
+.theme-opt.on{color:var(--brand);font-weight:600}
+.theme-ck{margin-left:auto;opacity:0}                 /* 恒占位：切换时文字不左右跳 */
+.theme-opt.on .theme-ck{opacity:1}
+
+/* ===== 通用分页控件（pager.js，2026-10-27）=====
+   统一「长清单」分页 UI。容器只装控件本身：Pager.render 会覆盖其 innerHTML 并重绑事件。
+
+   ⚠️ 右侧是**一个**控件（`.pager-ctl` 统一外框 + 段间分隔线），不是"四个按钮 + 一个下拉"：
+   各段不单独描边，否则和表格里的按钮混在一起看不出是一组（2026-10-27 使用者截图反馈）。
+   ⚠️ `.pager-size-cell` 必须 `white-space:nowrap` + `flex:none`：窄容器下"每页"会被压成竖排两行。 */
+.pager{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+  padding:10px 2px;border-top:1px solid var(--line);margin-top:8px}
+.pager-info{font-size:var(--fs-sm);color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.pager-ctl{display:inline-flex;align-items:stretch;height:30px;flex:none;
+  border:1px solid var(--line);border-radius:var(--r-md);background:var(--panel);overflow:visible}
+/* 🔴 2026-11-29（使用者追问「其他页面有没有这个问题」后全站实测）：`overflow` 由 hidden 改 visible。
+   外框 30px（内容 28px）里装 26px 的 `.pager-size`、按钮则撑满 28px ⇒ 上下余量只有 1~2px，
+   而焦点环是 `outline 2px + offset 2px`（要 4px）⇒ **每个列表页**的分页控件上下各被切 3px。
+   ⚠️ 圆角改由首/尾子元素自己描（内圆角 = 外圆角 8 - 1px 边框）：外框不再裁切，子元素若保持
+      直角会盖住圆角处 1px 的边框；`.pager-size-cell` 是透明的、`.pager-size` 距右缘有 10px，
+      所以尾端不会出现直角色块。 */
+.pager-ctl>*:first-child{border-radius:calc(var(--r-md) - 1px) 0 0 calc(var(--r-md) - 1px)}
+.pager-ctl>*:last-child{border-radius:0 calc(var(--r-md) - 1px) calc(var(--r-md) - 1px) 0}
+/* ⚠️ `border-radius:0` 不能省（2026-10-27 第二版）：全局 `button{border-radius:var(--r-md)}` 会让
+   **每个分段自带圆角**，段间的 `border-left` 于是变成一条「左弧线」，而末尾 `.pager-size-cell`
+   是 span 没有圆角 ⇒ 直的竖线 —— 一段弧、一段直，看着像没对齐（使用者原话）。
+   圆角只留给外框：`.pager-ctl{overflow:hidden}` 负责把首尾裁圆。 */
+.pager-btn{appearance:none;border:0;border-radius:0;background:transparent;color:var(--brand);
+  padding:0 12px;font-size:var(--fs-sm);line-height:1;cursor:pointer;white-space:nowrap}
+/* ⚠️ 分隔线必须写在 `.pager-btn` **之后**（同特异性下后定义者胜）：它的 `border:0` 会覆盖
+   写在前面的一条 `>*+*{border-left}`，实测表现为"分隔线全没了、又变回一堆散按钮"。 */
+.pager-btn+.pager-btn{border-left:1px solid var(--line)}
+.pager-btn:hover:not(:disabled){background:var(--surface-2)}
+.pager-btn:disabled{color:var(--muted);cursor:not-allowed;opacity:1;background:transparent}
+.pager-size-cell{display:inline-flex;align-items:center;gap:5px;padding:0 10px;flex:none;
+  border-left:1px solid var(--line);
+  font-size:var(--fs-sm);color:var(--muted);white-space:nowrap}
+/* 覆盖全局 `input,select{width:100%;margin:4px 0;border…}`：这里是控件内的一小段，不能带自己的框。
+   ⚠️ 底色必须给**实色** `var(--panel)`、不能 `transparent`（2026-10-27 第二版）：原生下拉的
+   弹出层在深色模式下若取不到实底，会退回系统白底，而文字色沿用 `--ink`（深色模式是浅色）
+   ⇒ 白底浅字，几乎看不清（使用者截图反馈）。同时给 `option` 显式配色，覆盖弹层默认值。 */
+.pager-size-cell .pager-size{width:auto;height:26px;margin:0;padding:0 2px;border:0;border-radius:0;
+  background:var(--panel);font-size:var(--fs-sm);color:var(--ink);cursor:pointer}
+.pager-size-cell .pager-size option{background:var(--panel);color:var(--ink)}
+
+/* ---- 待过账角标（0108 自动生成配套，2026-11-06）----------------------------------------
+   自动生成只消灭「漏记」，不解决「漏过账」⇒ 角标是提醒的唯一出口：
+   门户卡片（总待过账）、仓库页签（分入库/出库）。空内容不占位（:empty 判断）。 */
+.portal-card     { position:relative }
+.portal-badge    { display:none; position:absolute; top:10px; right:12px; min-width:20px;
+  padding:0 6px; border-radius:10px; background:var(--bad-bg); color:var(--bad-2);
+  font-size:12px; line-height:18px; text-align:center }
+.portal-badge:not(:empty) { display:block }
+.tab-badge       { display:inline-block; min-width:18px; margin-left:4px; padding:0 5px;
+  border-radius:9px; background:var(--warn-bg); color:var(--warn-ink);
+  font-size:11px; line-height:16px; text-align:center }
+
+/* 打印页二维码占位文案（print.js 使用） */
+.csel-ph{color:var(--muted-2)}
+}
+
+@layer utilities {
+/* === 阶段1 收紧：inline style → utility class (T05) === */
+/* 仅替换「单一声明」inline style；多声明保留原 inline style */
+.d-flex {display:flex}
+.d-ib {display:inline-block}
+.d-b {display:block}
+.u-aib{align-items:baseline}
+.u-aic{align-items:center}
+.u-aifs{align-items:flex-start}
+.u-bbb{box-sizing:border-box}
+.u-cb{color:var(--brand)}
+.u-cb2{color:var(--brand-ink)}
+.u-cbad{color:var(--bad)}
+.u-cg{color:var(--ok)}
+.u-cp{cursor:pointer}
+.u-cp2{color:var(--violet)}
+.u-cs{color:var(--muted-3)}
+.u-df{display:flex}
+.u-dib{display:inline-block}
+.u-dif{display:inline-flex}
+.u-dn{display:none}
+.u-fs11{font-size:var(--fs-xs)}
+.u-fs12{font-size:var(--fs-sm)}
+.u-fs13{font-size:var(--fs-base)}
+.u-fs14{font-size:var(--fs-md)}
+.u-fs15{font-size:15px}
+.u-fw400{font-weight:400}
+.u-fw600{font-weight:600}
+.u-fww{flex-wrap:wrap}
+.u-g10{gap:10px}
+.u-g12{gap:12px}
+.u-g4{gap:4px}
+.u-g6{gap:6px}
+.u-g8{gap:8px}
+.u-hint{font-size:var(--fs-xs);line-height:1.6;margin-top:8px;border-top:1px solid var(--line-hint);padding-top:6px}
+.u-jcc{justify-content:center}
+.u-jcfe{justify-content:flex-end}
+.u-lh16{line-height:1.6}
+.u-lh17{line-height:1.7}
+.u-mb10{margin-bottom:10px}
+.u-mb12{margin-bottom:12px}
+.u-mb6{margin-bottom:6px}
+.u-mb8{margin-bottom:8px}
+.u-mh340{max-height:340px}
+.u-mh440{max-height:440px}
+.u-mh520{max-height:520px}
+.u-mh58v{max-height:58vh}
+.u-mh600{max-height:600px}
+.u-minw0{min-width:0}
+.u-mt10{margin-top:10px}
+.u-mt12{margin-top:12px}
+.u-mt14{margin-top:14px}
+.u-mt16{margin-top:16px}
+.u-mt4{margin-top:4px}
+.u-mt6{margin-top:6px}
+.u-mt8{margin-top:8px}
+.u-mw200{max-width:200px}
+.u-mw42{max-width:42%}
+.u-tac{text-align:center}
+.u-w100{width:100%}
+.u-w200{width:200px}
+.u-w220{width:220px}
+.u-wauto{width:auto}
+.u-wn{white-space:nowrap}
+.u-wno{white-space:normal}
+/* 保留换行 + 自动折行（多行文本展示：总结/备注等 textarea 来源内容）。
+   2026-10-20（R-0209）新增：弹窗里渲染多行总结用 —— 禁内联样式（CSP），
+   也不复用 .lb-prev-txt（它带边框/底色/padding，是资料库预览块的样式）。 */
+.u-prewrap{white-space:pre-wrap;word-break:break-word}
+
+/* 复合 utility（2026-09-07 内联收编：从 inline style 抽出，变量化允许值覆盖） */
+.u-row         { display:flex; gap:var(--gap,8px) }
+.u-row-end     { display:flex; gap:var(--gap,8px); justify-content:flex-end }
+.u-row-between { display:flex; align-items:center; justify-content:space-between; margin-bottom:var(--mb,0) }
+.u-row-center  { display:flex; align-items:center; gap:var(--gap,8px) }
+/* R-0353（2026-12-11）：长表格的**保存栏吸底**。
+   🔴 缺陷现场：用户管理「权限」页与「资源授权」页的保存/撤销行都排在整张长表格**之后**，
+      用户改完表格要一路滚到底才能点保存 —— 改到一半想保存时，"保存"根本不在视野里。
+   ⚠️ 前提（已逐个核过）：两页的保存行都在 `.card` 内、**不在** `.tbl-scroll` 里，
+      且 `#panel` / `.wrap` / `body` / `html` 均未设 `overflow` ⇒ 粘性容器就是文档滚动区。
+      ⚠️ 将来若给这两页的祖先加 `overflow:auto/hidden`，吸底会**静默失效**（sticky 找不到滚动容器），
+      届时必须回到这里复核。
+   ⚠️ `z-index:5` 是必要的：`.tbl-scroll{position:relative}` 等定位元素在 DOM 顺序上可能靠后，
+      不给 z-index 会被表格内容盖住半截。取值刻意**小于** `header`(20) 与各类浮层（`.pop` 120 / `.toast` 99）。
+   ⚠️ 必须给不透明底色 + 上边框：否则滚到它下方的表格行会与按钮文字互相穿透。
+   ⚠️ **不加负 margin** 去贴卡片边缘：资源授权页的保存行在 `.card > .d-flex > .fx1` 这条
+      flex 链里，负 margin 会让它溢出 flex 项的宽度、把右侧树栏挤歪。宁可左右留白，
+      也不能改动既有布局（本次只解决"够得着保存"，不顺手重排）。 */
+.save-bar{position:sticky;bottom:0;z-index:5;background:var(--panel);
+  border-top:1px solid var(--line);padding:10px 0}
+.u-row-mb      { display:flex; align-items:center; gap:var(--gap,8px); margin-bottom:var(--mb,0) }
+.u-col-gap     { display:flex; flex-direction:column; gap:var(--gap,12px) }
+.u-info-col    { display:flex; flex-direction:column; gap:var(--gap,4px); font-size:var(--fs,13px) }
+.u-tags-wrap   { display:flex; gap:var(--gap,8px); flex-wrap:wrap }
+.u-sub-note    { font-size:12px; margin-top:var(--mt,6px) }
+/* 2026-09-11：把控件组推到行尾 —— 与 `fx1` 弹性占位不同，`margin-left:auto` 在
+   **该组被 flex-wrap 换到下一行时仍然生效**（此时 `fx1` 已被留在上一行，起不到右推作用）。
+   统计报表顶部「统计口径 + 下拉 + 查询」用它保证查询按钮恒在行的最右端。 */
+.u-mla   { margin-left:auto }
+.u-mta   { margin-top:auto }
+.u-w170   { width:170px }
+/* 2026-12-12：一物一码资产台账的「序列号」列（厂商 S/N 可达 20+ 字符） */
+.u-w180   { width:180px }
+
+
+/* 2026-09-09：S12 inline style 单声明静态模式抽取（评审 §5 P1 S12） */
+.u-gap6 { --gap:6px }
+.u-mb10var { --mb:10px }
+.u-mxh340 { --max-h:340px }
+.u-mxh230 { --max-h:230px }
+.u-mxh66vh { --max-h:66vh }
+.u-mt4var { --mt:4px }
+.u-gap4-18 { --gap:4px 18px }
+.u-mb14 { margin-bottom:14px }
+.u-cwarn { color:var(--warn) }
+.u-cmuted { color:var(--muted) }
+.u-cmuted4 { color:var(--muted-4) }
+.u-cbad2 { color:var(--bad-2) }
+.u-bb-line { border-bottom:1px solid var(--line) }
+.u-mb0 { margin-bottom:0 }
+.u-jcsb { justify-content:space-between }
+.u-ml6 { margin-left:6px }
+.u-mb4 { margin-bottom:4px }
+
+/* ---- R-0043 第五步：CSP 收尾（`style-src` 去 `'unsafe-inline'`）—— 高频缺失工具类（2026-09-24）----
+   背景：`style-src` 去掉 `'unsafe-inline'` 的前提是把内联 `style="…"` 清零。清点到
+   剩余时发现长尾里有一批**高频**声明没有对应类（`--gap:10px` 25 处、`border-radius:6px` 8 处…）
+   ⇒ 按「覆盖率优先」补这一批，之后由 `scripts/inline_style_to_class.py` 机械替换。
+   取舍：**只补高频**（长尾一次性值不补 —— 那等于把内联样式搬进 CSS）；
+   命名沿用既有族（`.u-g*` / `.u-my*` / `.u-p8x12` / `.u-w92` / `.u-gap6`）；
+   色值/圆角一律走变量（门禁 C5 禁硬编码色值）。 */
+.u-gap10  { --gap:10px }
+.u-gap12  { --gap:12px }
+.u-gap18  { --gap:18px }
+.u-w90    { width:90px }
+.u-bcol   { border-collapse:collapse }
+.u-hauto  { height:auto }
+.u-g14    { gap:14px }
+
+/* 2026-09-24：级联修正（内联 → class 迁移的**真风险**，实测撞到 2 处）------------------
+   `--mb` / `--m` 是 `.u-row-between` / `.u-para` 的**局部旋钮**（它们把 `margin-bottom`
+   / `margin` 写成 `var(--mb,0)` / `var(--m,2px 0 18px)`）。这两个组件规则**定义更靠后**
+   ⇒ 元素上再挂普通工具类（`.u-mb8` / `.mv6h`）会被**静默盖掉**（同特异性、后者胜）。
+   ⚠️ 内联样式原本优先级最高，所以这四个位置在迁移前是对的、迁移后会丢间距 ——
+   修法是**设旋钮**（与既有 `.u-mb10var` / `.u-mt4var` 同族），而不是给 `!important`
+   或挪动工具类定义顺序（后者会波及全站所有用到该工具类的元素）。 */
+.u-mb8var { --mb:8px }
+.u-mb6var { --mb:6px }
+.u-m6hvar { --m:6px 0 }
+.u-cna        { cursor:not-allowed }
+.u-op55       { opacity:.55 }
+/* 补齐 `text-align` 家族（已有 `.u-tac` / `.u-tar`，缺 left —— 全站 8 处内联都在等它） */
+.u-tal        { text-align:left }
+.u-h100p      { height:100% }
+.u-w120       { width:120px }
+.u-h120       { height:120px }
+.u-cink3      { color:var(--ink-3) }
+
+/* 2026-09-24：`.u-para` 的旋钮（级联守卫抓到的第 2 组，`R-0043`）--------------------------
+   `.u-para{line-height:var(--lh,1.6); margin:var(--m,2px 0 18px)}` **定义更靠后**，
+   ⇒ 元素上挂普通工具类 `.u-lh17` / `.u-mt8` 会被盖掉（内联原本优先级最高，迁移后会丢样式）。
+   ⚠️ 这一组还暴露了守卫的一个**盲区**：`.u-mt8`（长写）被 `margin`（**简写**）盖掉时，
+   属性名不同 ⇒ 旧判据（按属性名比对）漏报。故本批同时给守卫加了「简写 vs 长写」检测。 */
+.u-lh17var    { --lh:1.7 }
+.u-m8-18var   { --m:8px 0 18px }
+.u-mxw560 { max-width:560px }
+.u-mxw320 { max-width:320px }
+.u-tar { text-align:right }
+.u-w92 { width:92px }
+.u-w160 { width:160px }
+.u-db { display:block }
+.u-onone { outline:none }
+.u-lh18 { line-height:1.8 }
+
+/* ---- 树行变体 + 缩进外置（`R-0043` 缩进专项，2026-09-24）---------------------------
+   背景：树行原先把「缩进 + 变体声明」写在内联 `style=` 上。CSP 要收紧 `style-src`
+   就必须外置 —— 缩进是**逐行不同**的数值（层级深度无上限，做不成静态 class）⇒ 走
+   **CSSOM**：行上写 `data-lvl="N"`，渲染后由 `tree.js::applyIndent` 落 `padding-left`
+   （`Tree.rowsInto(el, html)` 一步到位）。其余「同一类行完全相同」的声明外置到下面。
+
+   ⚠️ 定义位置必须在 `.muted`(L251) / `.u-cmuted`(L547) **之后**：这一组里 `.u-cmuted2`
+     与 `.muted` 都声明 `color`，行上同时带 `muted` 与 `u-cmuted2` 时靠「后定义者胜」
+     拿到 `--muted-2`（与原先内联 `color:var(--muted-2)` 逐字等价）。挪到前面会静默变色。
+   ⚠️ `.libtag-row.tall` / `.libtag-row.wrap` 刻意写成**复合选择器**（特异性高于
+     `.libtag-row`，且天然被 `tests/api/test_frontend_cascade_conflicts.py` 的顶层纯
+     `.class` 扫描跳过 —— 那种覆盖是缺陷面，本组是**有意的修饰符**）。 */
+.u-cd           { cursor:default }              /* 族：u-cp(pointer) / u-cna(not-allowed) */
+.u-cmuted2      { color:var(--muted-2) }
+.u-mt2          { margin-top:2px }
+.u-minw22       { min-width:22px }
+.u-minw190      { min-width:190px }
+.u-minw210      { min-width:210px }
+  /* ↑ 左树右内容双栏（模板与分类页 / 项目授权页）。轨道宽度用旋钮给，避免两条轨道各抄一份 minmax。 */
+.u-aside380x460 { --aside-min:380px; --aside-max:460px }
+  /* ↑ 停用阶段的小标：**唯一使用者 = 阶段字典卡片 `renderStages`**（矩阵表头的停用表达
+     改用 `.cs-ti-vh.off` 灰 + 删除线，不再用 chip 小标）。
+     ⚠️ 与阶段字典卡片的 `.pill`「停用」同一语义，但此处更小 —— chip 本身已经很小，套 `.pill` 会撑高。
+     🔴 **底色不能用 `--chip`**：它嵌在 `.chip` 内部，而 `.chip` 自身就是 `background:var(--chip)`
+     ⇒ 同色叠加等于"没有小标"。用 `--chip-line`（深一档的靛蓝边色）+ `--chip-ink`（深靛蓝字）。
+     ⚠️ `white-space:nowrap` 防「停用」两字在窄容器里被拆行。
+     ⚠️ 刻意不给停用 chip 加透明度（曾写 `.cs-chip-off{opacity:.72}`，已删）——
+     chip 里含 `×` 删除按钮，整体半透明会让它**看起来像 disabled**，而它其实完全可点。 */
+
+/* ---- 用户与权限（users.js）语义类 + 工具类补充（`R-0043` 第五步，2026-09-24）--------
+   ⚠️ 同样定义在文件末尾：`.perm-block.flat` 必须压过 `.perm-block:first-child`（同为 2 个简单
+      选择器，靠「后定义者胜」），`.acl3-btn` 的状态色必须压过基色。挪前面会静默失效。 */
+.u-mw230        { max-width:230px }
+.u-mw140        { max-width:140px }
+.u-mw320        { max-width:320px }
+.u-m6-0-4var    { --m:6px 0 4px }        /* 族：u-m6hvar / u-m8-18var（`.u-para` 的 --m 旋钮） */
+.u-m2-0-6var    { --m:2px 0 6px }
+.u-m10-0-6var   { --m:10px 0 6px }
+.u-lh18var      { --lh:1.8 }
+  /* ↑ MCP 令牌一次性展示的只读输入框 */
+
+/* ---- 供货/采购合同（contracts_supply.js / contracts_purchase.js）（`R-0043` 第五步第七批）--
+   ⚠️ 同样全部放文件末尾（后定义者胜，模拟原内联的最高优先级）。 */
+.u-mxw130       { max-width:130px }
+.u-vab          { vertical-align:bottom }
+.u-mb12var      { --mb:12px }              /* 族：u-mb6var / u-mb8var / u-mb10var */
+.u-mt8var       { --mt:8px }               /* 族：u-mt4var */
+.u-cink2        { color:var(--ink-2) }     /* 族：u-cink3 */
+.u-cmuted3      { color:var(--muted-3) }   /* 族：u-cmuted / u-cmuted2 / u-cmuted4 */
+.u-lh19         { line-height:1.9 }
+.u-datewrap   { position:relative; display:inline-flex; align-items:center; width:100% }
+  /* ↑ 掩码日期框（2026-10，替代原生 type=date 的 6 位年份手感）。文本框 + 内嵌日历按钮，
+     外层 position:relative 供按钮绝对定位；display:inline-flex 让它随 label 宽度拉伸。 */
+.u-datemask   { padding-right:34px; font-variant-numeric:tabular-nums; letter-spacing:.3px }
+  /* ↑ 序列号勾选行。⚠️ **不要**写成 `.u-row-center u-dif`：两条都是单类，而 `.u-row-center`(L505)
+     在 `.u-dif`(L415) **之后** ⇒ display 会被定成 flex（丢掉 inline-flex），级联守卫也会报这一类；
+     这里要的就是 inline-flex，故单开一个语义类。 */
+
+/* ---- 打印管理（print.js）（`R-0043` 第五步第八批，2026-09-24）--------------------------
+   ⚠️ 逐区的位置/字号/对齐是**数据驱动的动态值**（拖拽出来的坐标）⇒ 不走 class，走 **CSSOM**
+     （`applyZoneStyles` / `makePtZone` 里 `el.style.xxx = v`）：CSP 只管 HTML 源里的 `style=`
+     与 `setAttribute('style', …)`，**不管 CSSOM**（实测见 `scripts/probe_csp_style_semantics.py`）。 */
+.u-mono         { font-family:ui-monospace,Menlo,Consolas,monospace }
+.u-ofc          { object-fit:contain }
+.u-gap4         { --gap:4px }              /* 族：u-gap6 / u-gap10 / u-gap12 */
+.u-mb14var      { --mb:14px }
+.u-mb2          { margin-bottom:2px }
+.u-mt18         { margin-top:18px }
+.u-ml8          { margin-left:8px }
+.u-mr6          { margin-right:6px }
+.u-fs16         { font-size:16px }
+.u-mxw220       { max-width:220px }
+.u-mxw260       { max-width:260px }
+.u-mxw180       { max-width:180px }
+.u-minw160      { min-width:160px }
+.u-minw220      { min-width:220px }
+.u-minw280      { min-width:280px }
+.u-fdc          { flex-direction:column }
+.u-op45         { opacity:.45 }
+.u-m6-0-2var    { --m:6px 0 2px }
+  /* ↑ 树区宽度（320 → 380，2026-09-26 使用者反馈「调宽一点」）。**①②两段共用同一个类**
+     ⇒ 改一处即两段一致（这是使用者点名要求的「两个标签要保持一致」）。
+     选 380 而不是更宽：右侧是「用户 × 读/写」表，树再宽会把 `用户`/`全局码` 列压到换行（实测见提交说明）。 */
+
+/* ---- 内联样式迁移·终批：工具类补格 + 语义类（`R-0043` 第五步第十批，2026-09-24）---------
+   ⚠️ 一律放文件末尾（后定义者胜 = 模拟原内联的最高优先级）。 */
+.u-ml10          { margin-left:10px }
+.u-mxw440        { max-width:440px }
+}

@@ -1,0 +1,45 @@
+<view class="page">
+  <view class="card welcome">
+    <view class="welcome-name">{{user ? user.username : '—'}}</view>
+    <view class="muted">欢迎使用项目助手移动端</view>
+  </view>
+
+  <view class="card scan-card" bindtap="scanCode">
+    <view class="scan-main">
+      <view class="scan-title">扫码定位单据</view>
+      <view class="scan-sub">扫纸质单据 / 标签上的二维码，直达下单、到货、移交、签收</view>
+    </view>
+    <view class="scan-go">扫</view>
+  </view>
+
+  <view class="card">
+    <view class="card-title">业务概览</view>
+    <view class="stat-grid">
+      <view class="stat-cell" wx:for="{{cards}}" wx:key="lbl">
+        <view class="num">{{item.num}}</view>
+        <view class="lbl">{{item.lbl}}</view>
+      </view>
+    </view>
+  </view>
+
+  <view class="card">
+    <view class="card-title">金额统计（含税）</view>
+    <view class="row"><text class="k">供货合同总额</text><text class="v">{{amountTexts.supply}}</text></view>
+    <view class="row"><text class="k">采购合同总额</text><text class="v">{{amountTexts.purchase}}</text></view>
+    <view class="row"><text class="k">甲方收款合计</text><text class="v">{{amountTexts.collections}}</text></view>
+    <view class="row"><text class="k">供应商付款合计</text><text class="v">{{amountTexts.payments}}</text></view>
+    <view class="row"><text class="k">毛利（供−采）</text><text class="v">{{amountTexts.margin}}</text></view>
+  </view>
+
+  <view class="quick">
+    <view class="quick-btn" bindtap="goSupply">供货合同</view>
+    <view class="quick-btn" bindtap="goPurchase">采购合同</view>
+    <view class="quick-btn" bindtap="goTrace">物资追溯</view>
+    <!-- 移出「我的」：tabBar 已有一个「我的」，这里再放一个纯属重复占位 -->
+    <view class="quick-btn" bindtap="goMaterial">物资查询</view>
+    <view class="quick-btn" bindtap="goParties">往来单位</view>
+    <view class="quick-btn" bindtap="goLibrary">资料库</view>
+  </view>
+
+  <view wx:if="{{loading}}" class="muted" style="text-align:center;padding:20rpx">加载中…</view>
+</view>

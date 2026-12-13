@@ -1,0 +1,67 @@
+# 单体镜像部署（all-in-one）：应用 + 内置 PostgreSQL 18 同处一个容器
+# 一条命令即可跑起来，数据用三个命名卷持久化。
+#
+# 用法：
+#   1. 复制配置：cp .env.example .env
+#      - POSTGRES_PASSWORD 必填（≥16 位）
+#      - JWT_SECRET 可留空：首次启动自动生成并持久化到 appdata 卷（重启不丢失会话）
+#      - CORS_ORIGINS 填真实域名（同源部署通常可空）
+#      - SEED_ON_START=true 可灌入演示账号与示例数据（默认 false = 空库）
+#   2. 启动：  docker compose -f docker-compose.single.yml up -d --build
+#   3. 日志：  docker compose -f docker-compose.single.yml logs -f
+#   4. 访问：  http://服务器IP:8000/   （生产建议用 Caddy/DSM 反代 + HTTPS，仅开 443）
+#
+# 备份：  docker compose -f docker-compose.single.yml exec app pg_dump -U ssr sunshinerose > pg.dump
+#        上传附件在 uploads 卷：docker compose -f docker-compose.single.yml cp app:/app/uploads ./uploads_backup
+#
+# 升级：  git pull 后 docker compose -f docker-compose.single.yml up -d --build
+#
+# 想连外部数据库（云 PG / RDS）：在 .env 设 DATABASE_URL（asyncpg 连接串），
+#   本镜像会跳过内置 PG 直接连它（此时 pgdata 卷可删）。
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sunshinerose:allinone
+    container_name: sunshinerose
+    restart: unless-stopped
+    # ⭐ 2026-09-20 进程拆分 P3：容器里跑 **两个进程**（web + 清洗 worker）——
+    #    停机时 entrypoint 要先让 worker **把当前附件跑完**（单附件实测最长约 9.7s，
+    #    worker 自身宽限 20s）⇒ docker 默认的 **10s 不够**，会 SIGKILL 强杀（当前任务白跑、
+    #    且 worker 来不及把未开始的任务放回 pending）。
+    stop_grace_period: 30s
+    environment:
+      ENVIRONMENT: production
+      POSTGRES_USER: ssr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: sunshinerose
+      JWT_SECRET: ${JWT_SECRET:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      SEED_ON_START: ${SEED_ON_START:-false}
+    ports:
+      # 仅监听本机回环，由 Caddy/nginx/DSM 反代对外；临时直连可改为 "8000:8000"
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # 内置 PostgreSQL 数据
+      - uploads:/app/uploads              # 物资附件
+      - appdata:/app/data                 # 持久化自动生成的 JWT_SECRET 等
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/').status==200 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+    # ⭐ 日志总量上限（2026-09-20）：容器内日志走 stdout 交 docker 收集，
+    #    由 log driver 兜住 —— 否则 json 日志文件会无限增长
+    #    （本地 dev 侧已实测过同类膨胀：裸重定向的 err.log 涨到 1.9MB 且无轮转）。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pgdata:
+  uploads:
+  appdata:

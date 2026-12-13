@@ -1,0 +1,87 @@
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant FE as frontend/index.html
+    participant SR as supply.py::create_shipment
+    participant PR as purchase.py::candidate_items
+    participant NC as number_checks.py
+    participant DB as PostgreSQL (AsyncSession)
+
+    Note over U,FE: === 阶段1：打开下单跟踪弹窗 ===
+    U->>FE: 供货合同详情 → 下单 → 「+ 下单」
+    FE->>SR: GET /supply-contracts/{cid}
+    SR-->>FE: items[] (含 material_id)
+    FE->>SR: GET /supply-contracts/next-shipment-no?prefix=SO
+    SR-->>FE: {shipment_no:"SO-00X"} → 只读填入
+    FE->>FE: 默认选中首个物资 → setOrderRemain() 算供货未下单量
+
+    Note over U,FE: === 阶段2：加载「对应采购合同」下拉 ===
+    FE->>PR: GET /purchase-contracts/candidate-items?material_id=M
+    PR->>DB: SELECT purchase_items JOIN contracts WHERE material_id=M
+    DB-->>PR: rows
+    PR->>PR: remaining_qty = round(planned_qty - ordered_qty, 4)，过滤 <=1e-6
+    PR-->>FE: [{purchase_item_id, contract_no, name, remaining_qty}]
+    FE->>FE: 渲染「合同号 | 物资名 | 未下单 N」
+
+    Note over U,FE: === 阶段3：输入数量，双上限前端提示 ===
+    U->>FE: 输入数量 q
+    FE->>FE: checkOrderQty() 供货未下单量 / checkPurchaseQty() 采购未下单量
+
+    alt 3a. 未选采购合同 → 二次确认
+        U->>FE: 点击「保存」
+        FE->>U: confirmOverlay("未选择对应的采购合同，确定不选择对应的采购合同下单吗？")
+        alt 用户点「取消」
+            U-->>FE: false
+            FE-->>U: 中止提交，弹窗与已填数据原样保留
+        else 用户点「确定」
+            U-->>FE: true
+            FE->>SR: POST /shipments {item_id,qty,...}（不含 purchase_item_id）
+        end
+    else 3b. 已选采购合同
+        U->>FE: 点击「保存」
+        FE->>SR: POST /shipments {item_id,qty,...,purchase_item_id:P}
+    end
+
+    Note over SR,DB: === 阶段4：后端单事务写入 ===
+    rect rgb(232,242,255)
+        Note over SR,DB: 事务开始（get_db 的 async with SessionLocal）
+        SR->>DB: get(SupplyContract, cid) / get(SupplyItem, item_id)
+        SR->>SR: 校验明细归属本合同，否则 400
+        SR->>SR: kind==order → qty <= planned_qty - delivered_qty，否则 400
+
+        opt purchase_item_id 非空
+            SR->>DB: get(PurchaseItem, P)
+            SR->>SR: P 存在？kind==order？material_id 一致？否则 400
+            SR->>NC: purchase_order_guard(db, p_item, qty)
+            NC-->>SR: qty > planned-ordered → HTTPException(400,"本次下单数量(x)超过未下单数量(...)")
+            SR->>NC: supply_demand_match_guard(db, item.id, P, qty)
+            NC-->>SR: 超可匹配余量 → HTTPException(400,"匹配数量(x)超过可匹配余量(...)")
+        end
+
+        SR->>DB: allocate_no("SO") + 唯一性兜底
+        SR->>DB: add(SupplyShipment) [写①]
+        SR->>DB: UPDATE supply_items SET delivered_qty = delivered_qty + q [写②]
+
+        opt purchase_item_id 非空
+            SR->>DB: allocate_no("PO") + 唯一性兜底
+            SR->>DB: add(PurchaseOrder{contract_id: p_item.contract_id, item_id: P, qty}) [写③]
+            SR->>DB: UPDATE purchase_items SET ordered_qty = ordered_qty + q [写④]
+            SR->>DB: add(SupplyDemandMatch{supply_item_id, P, qty, created_by}) [写⑤]
+        end
+
+        SR->>DB: COMMIT（全流程唯一提交点）
+        Note over SR,DB: 事务结束
+    end
+
+    alt 全部成功
+        DB-->>SR: OK
+        SR->>DB: refresh(ship)
+        SR-->>FE: 200 SupplyShipmentRead
+        FE->>U: toast("已记录下单，并已同步采购下单与供需匹配")
+        FE->>FE: closeModal() + supSub('orders', cid) 刷新列表
+    else 任一步抛 HTTPException(400) / DB 异常
+        Note over SR,DB: 未执行 COMMIT → async with 退出时 ROLLBACK
+        Note over DB: 写①②③④⑤ 全部撤销，三表零残留
+        SR-->>FE: 400 {detail:"中文错误信息"}
+        FE->>U: $("#s_err").textContent = e.message（弹窗保留，可修正重试）
+    end

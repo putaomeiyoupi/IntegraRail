@@ -1,0 +1,166 @@
+# ===== Python 环境 =====
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# ===== 数据库（SQLite 二进制不便版本合并，不纳入 Git）=====
+# 多设备同步数据库请单独拷贝 contract.db（连同时停服并 wal_checkpoint，见 README）
+contract.db
+contract.db-journal
+contract.db-wal
+contract.db-shm
+
+# ===== 本地数据库/数据备份快照（一次性产物，不纳入 Git）=====
+backup_*/
+backups/
+snapshots/
+# git 损坏恢复时挪走的旧 .git 目录（内含完整对象库，绝不可入库）
+.git_damaged_*/
+.git_broken_old_*/
+# 临时分析/恢复脚本（一次性，乱放污染脚本目录）
+# ⚠️ 2026-09-11（审计 P2-#13）由「只匹配 scripts/ 与根目录」改为 **全仓匹配**：
+#    原写法覆盖不到 tests/ ⇒ `tests/api/_tmp_diag_library_tags.py` 一路无阻，被 2026-09-09
+#    二次重建的 init 提交 `241266f` 连带入库（`.gitignore` 对被**已追踪**文件无效，故门禁 R2
+#    同步加了模式扫描做二次拦截 —— 两层缺一不可）。
+# ⚠️ gitignore **不支持** {} 花括号展开，必须逐条写；`**/` 前缀 = 任意目录层级。
+**/_tmp_*.py
+**/_tmp_*.sh
+**/_tmp_*.txt
+**/_tmp_*.tmp
+# ⚠️ 2026-09-12（本会话实测踩到）：「只认 `_tmp_*`」仍是**盲区** —— 下面这些**既不进忽略、也逃过门禁 R2**：
+#    - `_pytest_*.txt`：`pytest-flow` skill 与 `scripts/run_pytest.sh` 的**默认输出名**（写项目根，最容易忘删）；
+#    - `_probe_*`：排障探针产物（沿用「下划线前缀 = 临时」的既有约定）；
+#    - `probe_*/`：**目录**形态的临时探针（实测出现过 `probe_tail/`）。只匹配目录 ⇒ 不误伤
+#      已登记的正式探针文件 `scripts/probe_startup.py` / `scripts/probe_acl_users.py`（它们是 `probe_` 开头但带 `.py`）。
+#    两层防线同步扩：本文件 + `scripts/check_conventions.py::_r2_temp_scripts`（缺一不可，理由同上）。
+**/_pytest_*.txt
+**/_probe_*
+**/probe_*/
+
+# ===== 日志 =====
+*.log
+_server.log
+server.log
+# 应用落盘日志目录（2026-09-18 起 logging_utils.setup_logging 会写这里）。
+# ⚠️ 必须忽略**整个目录**而不是只靠上面的 `*.log`：轮转产生的备份名是
+#    `app.log.1` / `app.log.2` / `app.log.3` —— **不以 .log 结尾，上面的规则盖不住**。
+logs/
+
+# ===== 上传文件（业务附件，不纳入 Git，需单独同步）=====
+uploads/
+
+# ===== 工作记忆（含个人工作日志，默认排除；如需多设备同步记忆可手动纳入）=====
+.workbuddy/
+
+# ===== Windows 保留名文件（无法删除，排除）=====
+nul
+nul*
+
+# ===== 密钥 / 环境变量 =====
+.env
+.env.*
+!.env.example
+
+# ===== 测试运行产物（每次跑 pytest 都会重写，不入库）=====
+.pytest_cache/
+# browser fixture 写入的实际达成级别（L1/L2/L3）
+.e2e_level
+# scripts/run_tests_detached.py 的输出
+.pytest_detached.log
+# e2e 截图归档（2026-09-12 起从 deliverables/ 迁出）。
+# ⚠️ 背景：三个 e2e 文件原把截图写进**受版本控制**的 deliverables/，
+#    导致**每次跑 e2e 都弄脏 16 个已跟踪 PNG**（`git status` 一片 ` M`），
+#    一次 `git add -A` 就会把二进制快照裹进无关提交。
+#    迁到此处后 deliverables/ 里的证据图恢复「归档快照」语义（不再被测试覆盖）。
+#    需要刻意刷新证据图时：`SSR_TEST_SHOT_DIR=<repo>/deliverables pytest tests/e2e -k shot`。
+tests/_artifacts/
+
+# ===== 许可文件与合规自检脚本：屏蔽已全部解除（2026-09-25 完结）=====
+# 🔴 2026-09-25（`R-0111`，用户拍板「三个全入开发库」）：`LICENSE` / `NOTICE.md` /
+#    `COMMERCIAL-LICENSE.md` **已解除屏蔽并入库**。三条理由（均可复核）：
+#      ① 许可声明守卫 `tests/api/test_notice_license_contract.py` 在**干净检出 / CI 上必然 skip**
+#         ⇒ 这条线在 CI 上无人看守（守卫已同步改为「文件缺失即失败」，不再静默跳过）；
+#      ② 历史收口证据 `file:NOTICE.md` 在 git 里**复核不到**（`R-0097` 已踩过一次）；
+#      ③ `scripts/sync_public.py` 对 `EXTRA_UNTRACKED` 逐个做存在性检查、缺失即
+#         `sys.exit("白名单声明的文件不存在")` ⇒ 任何 clone 开发库的人 / 新机器 / CI
+#         跑公开同步都会**立刻退出** —— 入库后这条路径才真正可用。
+#    ⚠️ 公开库口径**不变**（`sync_public.py` 硬编码）：`LICENSE` + `NOTICE.md` **随开源发布**、
+#       `COMMERCIAL-LICENSE.md` **禁止发布**（`FORBIDDEN_RE` 双保险）
+#       ⇒ **README / CONTRIBUTING 不得链接 `COMMERCIAL-LICENSE.md`**（它们会进公开库，链接必死）。
+#
+# 🔴 2026-09-25（`R-0115`，用户拍板「入库，但**不进公开库**」）：同批第 4 个文件
+#    `scripts/check_frontend_vendored.py`（前端第三方库版权自检）**已解除屏蔽并入库**
+#    ⇒ 本批「2026-08-24 临时屏蔽」4 个文件**全部解除**，`.gitignore` 里不再有它们。
+#    ⚠️ **不进公开白名单**（`sync_public.py` 的 scripts 列表刻意不含它）⇒ 公开侧保持中性：
+#       `CONTRIBUTING.md` 对它的指名已于 `R-0116` 中性化、唯一仍指名它的 `scripts/README.md`
+#       也不随公开库发布 ⇒ **公开侧无死链**；⚠️ 把指名加回 CONTRIBUTING 会**立刻造出死链**。
+#    ⚠️ 它入库前**已结构性空转**（只扫 0 字符内联块、对 920KB 真实前端零覆盖，跑它得假绿）——
+#       已由 `R-0118` 修复并防退化：扫描面 = `frontend/*.html` + `frontend/**/*.js` +
+#       `frontend/**/*.css`；新增**空转守卫**（扫描面低于下限即报错，绝不打印 ✅）；
+#       并纳入 `scripts/check_conventions.py` 的 **C9** 项 ⇒ 每次门禁 / CI 都会跑。
+#    发布前仍需：① 若接受外部 PR，需补 CLA（全仓现无 CLA 文件）。
+
+# ===== 品牌 Logo 设计产物（一次性设计资产，不纳入 Git）=====
+# 由 Design 工具产出的 `.miora` 工程文件与 15 张候选稿（二进制，单张数百 KB）。
+# 项目记忆已注明「未纳入 git」，但此前**未写进 .gitignore** ⇒ 它们长期以 ?? 状态挂在
+# `git status` 里，一次 `git add -A` 就会连带入库。这里显式忽略（2026-09-11 补齐）。
+project-assistant-logo.miora
+project-assistant-logo_assets/
+
+# ===== 交付产物中的 Excel（**用户约定 2026-09-12：一律不入库**）=====
+# 背景：某工程项目「工程量清单」的 **2 个源文件**（在项目外目录，项目内无副本）
+#    + 由 `scripts/price_list_to_supply_import.py` 产出的 **4 个导入模板 xlsx**
+#    曾在 `6e35703` / `0f5093d` 两个提交里入库。
+# 处置（2026-09-12）：用 `git commit-tree` 级 plumbing 重写，把 `deliverables/*.xlsx`
+#    从 master 全历史移除（旧 `0f5093d` ⇒ 新 tip `041ae56`），并在此显式忽略防复发。
+# ⚠️ `.gitignore` 对**已跟踪**文件无效 ⇒ 忽略规则只能防新增，防不了「已在库的」；
+#    新增导入模板后请确认 `git status` 里它是 `??` 而非 ` M`/`A`。
+# ⚠️ 若要忽略**全仓**任意位置的 xlsx（当前刻意只限 deliverables/），把下面两条换成 `*.xlsx`。
+deliverables/*.xlsx
+deliverables/**/*.xlsx
+
+# ===== req-tree 运行时产物（2026-09-22 接入需求真源）=====
+# 真源 tree.json / journal.jsonl / baselines.json 与 7 个视图**要入库**
+#   （与代码同版本 ⇒ `git log` 即审计日志；可直接在编辑器/GitHub 读视图）。
+# 但下面两类是「本机运行时」性质：锁文件无意义；快照按天累积（每天一份 40KB）且本项目已有 git 历史。
+docs/requirements/tree.lock
+docs/requirements/snapshots/
+
+# ===== 命令行工具的运行时状态（不属项目内容）=====
+# ⚠️ 2026-09-25 实测：在项目目录下运行 GitHub CLI（`gh`）会在**当前目录**创建
+#    `.local/state/gh/device-id`（gh 的设备标识，约 1KB）⇒ 以 `??` 挂在 git status 里，
+#    一次 `git add -A` 就会连带入库。显式忽略。
+.local/
+
+# ===== 小程序开发者工具的本机私有配置（2026-10-26 审计）=====
+# `project.private.config.json` 由微信开发者工具按**本机**偏好生成/改写
+#   （compileHotReLoad / useApiHook / condition / libVersion 等），换机即变，属个人设置而非项目配置。
+# 官方约定它不入库；此前一直被跟踪 ⇒ 已用 `git update-index --force-remove` 停止跟踪
+#   （**只动索引，未删磁盘文件**，工作区里那份仍在）。
+# ⚠️ 停止跟踪是一次性动作：本规则只防以后新增，别把它再 `git add` 回去。
+miniprogram/project.private.config.json
+
+# ===== 架构图 / 架构诊断产物（archify skill 输出）=====
+# 2026-12-06 用户决定：**不再整体忽略 `.archify/`** —— candidate.json、
+# baseline.json（诊断「接受」记录的唯一载体）、delivery/browser-check 回执
+# 与 *.html 架构图需要能随仓库走，否则接受状态只存在于本机。
+# ⚠️ 但仍排除两类**可重新生成**的重型中间件（两次分析实测合计 ~96MB）：
+#    · analysis/raw-facts.json（单次 ~38MB 的源码事实快照）
+#    · analysis/repo.analysis.html（单次 ~10MB 的离线工作台）
+#    排除后一次 `git add -A` 不会被撑爆；根级 `baseline.json` 与 findings.json 不受影响。
+.archify/**/analysis/raw-facts.json
+.archify/**/analysis/repo.analysis.html
+
+# 本机排查用的临时证据目录（openapi 前后快照、pytest 日志），不是 archify 产物
+.archify/import-cycle-fix/
+
+# ===== 编辑器本机配置（2026-11-12，用户要求）=====
+# `.vscode/` 是 VS Code 按本机偏好生成的工作区设置（调试配置、扩展推荐、
+# 本机路径等），换机即变，不属项目内容。此前长期以 `?? .vscode/` 挂在
+# git status 里，显式忽略，避免一次 `git add -A` 把个人配置裹进无关提交。
+# ⚠️ 与 `miniprogram/project.private.config.json` 同口径：忽略只防新增；
+#    若将来确需共享某项工作区配置，改为只忽略具体文件、把要共享的显式 add。
+.vscode/

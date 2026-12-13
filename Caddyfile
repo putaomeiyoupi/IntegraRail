@@ -1,0 +1,40 @@
+# Caddy 反向代理：让 http://<ip>/ 直接进 UI（无需 :8000、无需 /ui）
+#
+# 部署前提：
+#   - docker-compose.yml 中 web 已监听 127.0.0.1:8000（仅回环），由本 Caddy 对外暴露 80。
+#   - 前端与 API 同 origin（都在 http://<ip> 下），无需改 CORS。
+#   - /docs、/redoc 仅在非 production 环境可用（main.py 已按 ENVIRONMENT 关闭）。
+#
+# 用法（宿主机安装 caddy 后）：
+#   caddy run --config Caddyfile
+# 或后台：  caddy start --config Caddyfile
+#
+# 若已有域名并想上 HTTPS，把下面 ":80" 换成你的域名即可，Caddy 自动申请/续期证书：
+#   your.domain.com {
+#       reverse_proxy 127.0.0.1:8000
+#   }
+
+:80 {
+    # 审计 P2：/uploads 预览 URL 带 JWT（?token=），访问日志剥离查询参数防 JWT 泄漏。
+    # 需要 Caddy ≥ 2.6（redact 指令）；部署后请用 `caddy validate --config Caddyfile` 校验。
+    log {
+        format json {
+            redact query
+        }
+    }
+
+    # v2.6 S4（评审 §1.2 / §3.5 卡顿主因）：生产同享 GZip，容器未启 GZipMiddleware 或外部直连
+    # 8000 时由 Caddy 兜底（encode 在 reverse_proxy 之前，对响应压缩）。zstd 优先（压缩比
+    # 优于 gzip，浏览器支持见 RFC 8470 + caniuse），客户端不支持时回退到 gzip。
+    # /uploads 鉴权下载会带 JWT(?token=)，压缩不影响查询参数（压缩只改 body）。
+    encode gzip zstd
+
+    # 前端静态资源与 API 同源反代；root() 已返回 UI 单页，故 / 即控制台。
+    #
+    # ⚠️ 真实客户端 IP（2026-10-28）：uvicorn 只信任 FORWARDED_ALLOW_IPS（默认 127.0.0.1）。
+    #    本文件是「Caddy 在宿主机、反代到 127.0.0.1:8000」，默认值即为正确，无需额外配置。
+    #    若在 Caddy 之外**再加一层**反代（群晖 DSM / Nginx / Cloudflare），必须把该层地址
+    #    写进容器的 FORWARDED_ALLOW_IPS；否则所有请求被看成同一 IP ⇒ 登录 IP 频控
+    #    （5 次失败/60s）变成全公司共享一个计数桶，一两人输错密码就会全员 429。
+    reverse_proxy 127.0.0.1:8000
+}

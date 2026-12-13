@@ -1,0 +1,37 @@
+<view class="page">
+  <view class="lib-search">
+    <input class="lib-input" placeholder="搜索文件名 / 标题" value="{{q}}" bindinput="onSearchInput" confirm-type="search" bindconfirm="onSearchConfirm" />
+    <view wx:if="{{q}}" class="lib-clear" bindtap="clearSearch">✕</view>
+  </view>
+
+  <view class="seg">
+    <view class="seg-item {{tab==='library'?'on':''}}" data-t="library" bindtap="switchTab">资料库文件</view>
+    <view class="seg-item {{tab==='archive'?'on':''}}" data-t="archive" bindtap="switchTab">业务归档</view>
+  </view>
+
+  <scroll-view wx:if="{{tags.length}}" class="tag-bar" scroll-x enable-flex>
+    <view class="tag-chip {{tagId===0?'on':''}}" data-id="0" bindtap="onTag">全部</view>
+    <view wx:for="{{tags}}" wx:key="id" class="tag-chip {{tagId===item.id?'on':''}}" data-id="{{item.id}}" bindtap="onTag">
+      {{item.name}}<text wx:if="{{item.file_count}}" class="tag-count">{{item.file_count}}</text>
+    </view>
+  </scroll-view>
+
+  <view wx:if="{{noPerm}}" class="empty">当前账号没有资料库查看权限（library:read），请联系管理员开通。</view>
+  <view wx:elif="{{loading}}" class="muted" style="text-align:center;padding:30rpx">加载中…</view>
+  <block wx:else>
+    <view wx:if="{{list.length===0}}" class="empty">{{q ? '没有匹配的文件' : '这里还没有文件'}}</view>
+    <view wx:for="{{list}}" wx:key="id" class="file-item" data-ai="{{index}}" bindtap="openItem">
+      <view class="file-kind kind-{{item.kind}}">{{item.kindText}}</view>
+      <view class="file-body">
+        <view class="file-name">{{item.name}}</view>
+        <view class="file-meta">
+          <text>{{item.sizeText || '大小未知'}}</text>
+          <text wx:if="{{item.creator}}"> · {{item.creator}}</text>
+          <text wx:if="{{item.owner_type !== 'library'}}"> · 业务附件</text>
+        </view>
+      </view>
+    </view>
+    <view wx:if="{{loadingMore}}" class="muted" style="text-align:center;padding:20rpx">加载更多…</view>
+    <view wx:elif="{{!hasMore && list.length}}" class="muted" style="text-align:center;padding:20rpx">没有更多了</view>
+  </block>
+</view>

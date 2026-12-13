@@ -1,0 +1,9 @@
+.search {
+  margin-bottom: 16rpx;
+}
+.search input {
+  background: #fff;
+  border-radius: 12rpx;
+  padding: 18rpx 24rpx;
+  font-size: 28rpx;
+}
