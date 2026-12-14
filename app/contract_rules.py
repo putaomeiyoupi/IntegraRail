@@ -159,6 +159,8 @@ CONTRACT_EDIT_GROUPS: Dict[str, tuple] = {
 #: 明细字段组 → 字段名（供货 cates 用 CATE_FIELDS 展开；采购无分类列，字段不存在即不参与）。
 ITEM_EDIT_GROUPS: Dict[str, tuple] = {
     "remark": ("remark",),
+    # ⚠️ 未登记的字段会被 `_item_groups_changed` 静默跳过 ⇒ 等于对该字段**完全放行**，
+    #    新增可 PATCH 的明细字段必须在此登记。
     "text": ("name", "spec", "unit"),
     "material": ("material_id",),
     "cates": CATE_FIELDS,

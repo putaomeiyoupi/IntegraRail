@@ -125,7 +125,8 @@ class SupplyContractRead(ORMModel):
     created_by: int
     created_at: Optional[datetime] = None
     items: List[SupplyItemRead] = []
-    total_amount: float = 0.0  # 合同总金额(含税)
+    total_amount: float = 0.0  # 执行金额(含税，按当前清单实时算)
+    signed_amount: float = 0.0  # 初始签订金额(含税，创建时写死，不随清单调整变)
     # 合同级金额聚合（含税，与 total_amount 同口径）
     ordered_amount: float = 0.0   # 已下单金额 = Σ(已下单数 × 不含税单价 ×(1+税率))
     priced_amount: float = 0.0    # 已计价金额 = Σ(已计价数量 × 不含税单价 ×(1+税率))
@@ -472,7 +473,8 @@ class PurchaseContractRead(ORMModel):
     created_by: int
     created_at: Optional[datetime] = None
     items: List[PurchaseItemRead] = []
-    total_amount: float = 0.0
+    total_amount: float = 0.0  # 执行金额(含税，按当前清单实时算)
+    signed_amount: float = 0.0  # 初始签订金额(含税，创建时写死，不随清单调整变)
     # 合同级金额聚合（含税，与 total_amount 同口径）
     ordered_amount: float = 0.0   # 已下单金额 = Σ(已下单数 × 不含税单价 ×(1+税率))
     priced_amount: float = 0.0    # 已计价金额 = Σ(已计价数量 × 不含税单价 ×(1+税率))

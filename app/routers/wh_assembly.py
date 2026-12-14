@@ -116,6 +116,7 @@ async def resolve_stocktake_issue(
 
 async def _assembly_read(db: AsyncSession, o: models.AssemblyOrder) -> schemas.AssemblyRead:
     item = schemas.AssemblyRead.model_validate(o)
+    item.doc_title = "转换单" if o.is_conversion else "组装/拆解单"
     wh = await db.get(models.Warehouse, o.warehouse_id)
     item.warehouse_name = wh.name if wh else None
     pm = await db.get(models.Material, o.product_material_id)

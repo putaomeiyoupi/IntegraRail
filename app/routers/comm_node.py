@@ -184,22 +184,24 @@ async def create_node(
         await _require_node_write(db, user, parent.id)
         # 子节点合同**继承父节点**（2026-12-03）：传了不一致的合同直接拒 ——
         #   子节点与父节点属于不同合同是数据矛盾，不能靠"最后写入"掩盖。
-        if body.contract_id is not None and int(body.contract_id) != int(parent.contract_id):
+        # 父节点无合同（内部项目）时 contract_id 为 None：子节点同样无合同。
+        if body.contract_id is not None and int(body.contract_id) != parent.contract_id:
             raise HTTPException(400, "子节点的合同必须与父节点一致")
-        contract_id = int(parent.contract_id)
+        contract_id = parent.contract_id
     elif not has_permission(user, "commissioning:write"):
         # 新建项目根：无既有授权可依（授权只能覆盖已存在节点），须持全局写码
         raise HTTPException(403, "无权限执行该操作（新建项目需 commissioning:write）")
     else:
-        if body.contract_id is None:
-            raise HTTPException(400, "新建项目必须指定合同（contract_id）")
-        contract = await db.get(models.SupplyContract, int(body.contract_id))
-        if contract is None:
-            raise HTTPException(404, "供货合同不存在")
-        # 下拉只列 draft/active 还不够 —— 直接调接口可以绕过前端（R-0337）。
-        if contract.status not in (CONTRACT_DRAFT, CONTRACT_ACTIVE):
-            raise HTTPException(400, "该合同状态不可用于新项目（仅 draft / active）")
-        contract_id = int(body.contract_id)
+        # 合同可选（2026-12-13）：内部研发/改造/维保/框架外项目可以没有供货合同。
+        # 给了就必须可用 —— 下拉只列 draft/active 还不够，直接调接口能绕过前端（R-0337）。
+        contract_id = None
+        if body.contract_id is not None:
+            contract = await db.get(models.SupplyContract, int(body.contract_id))
+            if contract is None:
+                raise HTTPException(404, "供货合同不存在")
+            if contract.status not in (CONTRACT_DRAFT, CONTRACT_ACTIVE):
+                raise HTTPException(400, "该合同状态不可用于新项目（仅 draft / active）")
+            contract_id = int(body.contract_id)
     if await _dup_project_node(db, body.parent_id, body.name.strip()):
         raise HTTPException(400, "同级下已存在同名节点")
     node = models.ProjectNode(
@@ -237,18 +239,22 @@ async def update_node(
         if await _dup_project_node(db, node.parent_id, body.name.strip(), exclude_id=node.id):
             raise HTTPException(400, "同级下已存在同名节点")
         node.name = body.name.strip()
-    if body.contract_id is not None and int(body.contract_id) != int(node.contract_id):
-        # 合同只在树根承载：子节点必须随根（R-0337）。根改合同时级联整棵子树，
-        # 否则「子节点与根同合同」这条不变量会被一次编辑打破。
-        if node.parent_id is not None:
-            raise HTTPException(400, "子节点的合同由根项目决定，不能单独修改")
-        contract = await db.get(models.SupplyContract, body.contract_id)
-        if contract is None:
-            raise HTTPException(404, "供货合同不存在")
-        if contract.status not in (CONTRACT_DRAFT, CONTRACT_ACTIVE):
-            raise HTTPException(400, "该合同状态不可用于新项目（仅 draft / active）")
-        await _set_subtree_contract(db, node.id, int(body.contract_id))
-        await db.refresh(node)
+    # 合同三态（2026-12-13）：不传 = 不改；传 null = 清空；传 id = 补挂/更换。
+    # 只在树根承载（R-0337），改根级联整棵子树 —— 否则「子节点与根同合同」的不变量
+    # 会被一次编辑打破。
+    if "contract_id" in body.model_fields_set:
+        new_cid = None if body.contract_id is None else int(body.contract_id)
+        if new_cid != node.contract_id:
+            if node.parent_id is not None:
+                raise HTTPException(400, "子节点的合同由根项目决定，不能单独修改")
+            if new_cid is not None:
+                contract = await db.get(models.SupplyContract, new_cid)
+                if contract is None:
+                    raise HTTPException(404, "供货合同不存在")
+                if contract.status not in (CONTRACT_DRAFT, CONTRACT_ACTIVE):
+                    raise HTTPException(400, "该合同状态不可用于新项目（仅 draft / active）")
+            await _set_subtree_contract(db, node.id, new_cid)
+            await db.refresh(node)
     if body.node_type is not None:
         node.node_type = body.node_type
     if body.code is not None:

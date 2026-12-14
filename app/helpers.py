@@ -206,7 +206,6 @@ def purchase_item_read(p_item) -> Optional["schemas.PurchaseItemRead"]:
 
     Args:
         p_item: ``models.PurchaseItem`` 实例；为 None 时原样返回 None（调用方常见的可空场景）。
-
     Returns:
         回填了 line_amount 的 ``PurchaseItemRead``；入参为 None 时返回 None。
     """

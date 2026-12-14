@@ -104,6 +104,28 @@ async def create_arrival(
     # 0108：实际到仓必填（**事实**）。允许与下单仓不同（供应商送错仓、分批进不同仓），
     # 但**货权不能变** —— 见下方校验：我方仓之间可换，客户仓必须是同一个客户。
     arr_wh = await require_warehouse(db, payload.warehouse_id, field="实际到仓")
+    # v7 §5.1.1：该物料有「未到货的联动采购下单」时，采购到货必须挂对应下单单号；
+    # 否则自动反推不会触发，供货侧永远不到货，而供货手工到货已被禁。
+    if not payload.order_no:
+        linked = await db.scalar(
+            select(models.PurchaseOrder.id)
+            .join(models.SupplyShipment,
+                  models.SupplyShipment.id == models.PurchaseOrder.supply_shipment_id)
+            .join(models.PurchaseItem, models.PurchaseItem.id == models.PurchaseOrder.item_id)
+            .where(
+                models.PurchaseItem.material_id == int(item.material_id),
+                models.PurchaseOrder.voided_at.is_(None),
+                models.SupplyShipment.voided_at.is_(None),
+                (models.PurchaseOrder.deliver_to_warehouse_id == arr_wh.id)
+                | (models.PurchaseOrder.deliver_to_warehouse_id.is_(None)),
+            )
+            .limit(1)
+        )
+        if linked is not None:
+            raise HTTPException(
+                status_code=400,
+                detail="该物料有供货联动，请选择对应采购下单，否则供货到货无法生成",
+            )
     # 源仓可选：留空 = 到货时按「下单源仓 → 供应商仓（无则补建虚拟仓）」解析；
     # 给了就必须是本合同供应商的仓（与下单同口径，别家供应商的仓会把采购量记错人）。
     if payload.from_warehouse_id:
@@ -162,10 +184,24 @@ async def create_arrival(
         raise HTTPException(status_code=400, detail="数据不满足数据库约束，写入被拒绝，请检查填写内容后重试")
     await db.refresh(arr)
     ret = schemas.PurchaseArrivalRead.model_validate(arr)
+    await _fill_arrival_unit(db, ret)
     await fill_creator(db, [ret])  # 回填操作账号（username），供前端展示
     await fill_warehouse_names(db, [ret])  # 0108：回填仓名（打印/列表直接用）
     await links.fill_live_docs(db, [ret], links.SOURCE_PURCHASE_ARRIVAL)  # 自动生成的入库单
     return ret
+
+
+async def _fill_arrival_unit(db: AsyncSession, ret: schemas.PurchaseArrivalRead) -> None:
+    """回填单位（= 物料码库存单位；终局 A 下这是唯一数量口径）。
+
+    `unit` 是 schema-only 派生字段，漏回填时前端只显示数字没有单位，
+    「3」到底是 3 箱还是 3 个只能靠记忆（2026-12-13 复核发现作废/改序列号响应漏过）。
+    """
+    item = await db.get(models.PurchaseItem, int(ret.item_id))
+    if item is None:
+        return
+    mat = await db.get(models.Material, item.material_id)
+    ret.unit = mat.unit if mat is not None else None
 
 
 class _VoidArrivalResult(schemas.PurchaseArrivalRead):
@@ -270,6 +306,7 @@ async def void_arrival(
         await db.refresh(arr)
 
     ret = schemas.PurchaseArrivalRead.model_validate(arr)
+    await _fill_arrival_unit(db, ret)
     await fill_creator(db, [ret])
     stock_note = (
         "已按请求冲销库存并生成反向流水（warehouse:post 校验通过）"
@@ -329,6 +366,7 @@ async def update_arrival_serials(
     await db.commit()
     await db.refresh(arr)
     ret = schemas.PurchaseArrivalRead.model_validate(arr)
+    await _fill_arrival_unit(db, ret)
     await fill_creator(db, [ret])
     return ret
 
@@ -364,6 +402,7 @@ async def list_arrivals(cid: int,
         arr = schemas.PurchaseArrivalRead.model_validate(a)
         it = items.get(a.item_id)
         arr.material_code = mats[it.material_id].code if it and it.material_id in mats else None
+        arr.unit = mats[it.material_id].unit if it and it.material_id in mats else None
         out.append(arr)
     await fill_creator(db, out)  # 批量回填操作账号（username）
     await fill_warehouse_names(db, out)  # 0108：回填仓名（打印/列表直接用）

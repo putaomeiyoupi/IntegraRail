@@ -25,6 +25,9 @@ class SupplyShipmentCreate(BaseModel):
     to_warehouse_id: Optional[int] = None
     # purchase = 采购供货（默认，待匹配供应商）/ stock = 库存销售（不进入匹配）
     fulfillment: Literal["purchase", "stock"] = "purchase"
+    # v7 履约方式三态：pending 待定 / purchase 采购同物料 / stock 库存销售。
+    # 不传时按“选了采购明细→purchase；fulfillment=stock→stock；否则 pending”推导。
+    fulfillment_plan: Optional[Literal["pending", "purchase", "stock"]] = None
     # 到货行 -> 下单行（**到货必填**，服务端校验归属与剩余量）。
     # 2026-11-09 起不再接受「按单号反查」：`order_no` 只是服务端写入的展示快照，
     # 客户端传了也会被忽略（Pydantic extra='ignore'）。
@@ -50,6 +53,76 @@ class SupplyShipmentCreate(BaseModel):
     expected_date: Optional[date] = None
 
 
+class StockArrivalCandidate(BaseModel):
+    """从库存到货的候选实物码（同物料、在库、未分配）。"""
+    id: int
+    asset_code: str
+    warehouse_id: Optional[int] = None
+    warehouse_name: Optional[str] = None
+    vendor_serial: Optional[str] = None
+    inbound_at: Optional[datetime] = None
+    unit_cost: float = 0.0
+
+
+class StockArrivalWarehouseOption(BaseModel):
+    warehouse_id: int
+    warehouse_name: Optional[str] = None
+    qty: float = 0.0
+    reserved: float = 0.0
+    available: float = 0.0
+
+
+class StockArrivalInfo(BaseModel):
+    """从库存到货的物料信息：一物一码走选码；数量物料看各仓可用量。"""
+    material_id: int
+    material_name: Optional[str] = None
+    tracking_mode: Optional[str] = None
+    remaining: float = 0.0
+    warehouses: List[StockArrivalWarehouseOption] = []
+
+
+class StockArrivalCreate(BaseModel):
+    """v7 P2：从库存确认供货到货（一物一码，货已在仓，不动库存）。"""
+    order_id: int                      # 供货下单行（kind=order）
+    asset_ids: Optional[List[int]] = None   # 一物一码必填；数量物料不传
+    qty: Optional[float] = Field(default=None, gt=0)  # 数量物料必填
+    warehouse_id: int
+    arrival_date: date
+    remark: Optional[str] = None
+
+
+class SkuConversionCreate(BaseModel):
+    from_item_id: int                  # 子件（已到货）
+    to_item_id: int                    # 成品
+    qty: float = Field(gt=0)           # 转换套数（正整数）
+    asset_ids: List[int] = Field(min_length=1)  # 子件实物码（数量 = 套数 × BOM 用量）
+    warehouse_id: int
+    arrival_date: date
+    remark: Optional[str] = None
+
+
+class SkuConversionPreview(BaseModel):
+    can_convert: bool = False
+    required_assets: int = 0
+    reason: Optional[str] = None
+
+
+class SkuConversionRead(ORMModel):
+    id: int
+    contract_id: int
+    assembly_order_id: int
+    from_item_id: int
+    to_item_id: int
+    from_qty: float
+    to_qty: float
+    from_arrival_ids: Optional[list] = None
+    to_arrival_id: Optional[int] = None
+    status: str
+    created_by: Optional[int] = None
+    created_at: Optional[datetime] = None
+    voided_at: Optional[datetime] = None
+
+
 class SupplyShipmentRead(ORMModel):
     id: int
     contract_id: int
@@ -66,6 +139,7 @@ class SupplyShipmentRead(ORMModel):
     to_warehouse_id: Optional[int] = None
     to_warehouse_name: Optional[str] = None  # 派生：目的仓名
     fulfillment: Optional[str] = None  # purchase / stock
+    fulfillment_plan: Optional[str] = None  # v7：pending / purchase / stock
     parent_shipment_id: Optional[int] = None
     order_no: Optional[str] = None  # 到货记录对应的下单单号（展示快照；查询一律用 parent_shipment_id）
     remark: Optional[str] = None
@@ -229,12 +303,6 @@ class PurchaseOrderRead(ORMModel):
     supply_contract_no: Optional[str] = None  # 由供货下单联动生成时记录来源供货合同号（仅展示）
     # P2a：采购下单直连供货单的外键（N:1）；手工采购单为 None。
     supply_shipment_id: Optional[int] = None
-    # P2a：采购形态 'whole'（整件）/ 'component'（按 BOM 拆件），P2 阶段恒为 whole。
-    # 与 DB 的 NOT NULL 对齐，**不设 Python 默认值** —— 有默认时「字段没回显」也会静默
-    # 变成 'whole'，掩盖漏查/漏读；所有构造点都是 ORM `model_validate`，列值必存在。
-    procurement_mode: str
-    # P3/B1：组件模式下「每 1 套成品需要的件数」快照；whole 为 None。
-    component_qty_per: Optional[float] = None
     # 联动单是否已被单独编辑过到货日期（方案 D）。非空 = 供货单改日期时不再同步过来；
     # 供货侧列表据此展示「采购侧已单独调整为 X」，让分叉可见而非静默不一致。
     expected_date_edited_at: Optional[datetime] = None
@@ -267,10 +335,6 @@ class PurchaseCandidateItem(BaseModel):
     planned_qty: float = 0.0
     ordered_qty: float = 0.0
     remaining_qty: float = 0.0             # 未下单量 = round(planned_qty - ordered_qty, 4)
-    # P3/B1：候选为 BOM 直接子件时返回换算信息（whole 候选为 None / 'whole'）
-    component_material_id: Optional[int] = None
-    qty_per: Optional[float] = None        # 每 1 套成品需要的件数
-    procurement_mode: Optional[str] = None
     # P3-2：金额字段（派生、不落库；服务端 Decimal 计算，前端只做展示/求和）
     unit_price: float = 0.0                # 不含税单价（采购明细）
     tax_rate: float = 0.0                  # 税率
@@ -299,6 +363,8 @@ class PurchaseArrivalRead(ORMModel):
     material_code: Optional[str] = None  # 关联物资编码（便于按编码追溯）
     arrival_no: str
     qty: float
+    # 单位 = 物料码库存单位（终局 A）；派生字段，创建/列表/作废响应统一回填。
+    unit: Optional[str] = None
     arrival_date: date
     warehouse_id: Optional[int] = None
     warehouse_name: Optional[str] = None  # 派生：仓名（含所有者前缀，如「示例项目-备品备件仓」）

@@ -9,6 +9,7 @@ from .base import Base, SHIPMENT_KINDS
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from sqlalchemy import CheckConstraint, Date, DateTime, ForeignKey, Index, Integer, NUMERIC, String, Text, UniqueConstraint, func, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 from typing import Optional
 
@@ -32,6 +33,9 @@ class SupplyShipment(Base):  # 供货下单 / 到货跟踪（我方 -> 甲方）
     to_warehouse_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("warehouses.id", name="fk_ss_to_warehouse", ondelete="RESTRICT"), default=None
     )
+    # 履约方式（v7）：pending 待定（不能到货/移交）/ purchase 采购同物料 / stock 库存销售。
+    # 仅 kind=order 有值；历史行为 NULL（按只读兼容）。与旧 `fulfillment` 并存一个迁移周期。
+    fulfillment_plan: Mapped[Optional[str]] = mapped_column(String(20), default=None)
     # 履约方式：purchase = 采购供货（需匹配供应商）；stock = 库存销售（货来自历史采购到货）
     fulfillment: Mapped[str] = mapped_column(
         String(20), nullable=False, default="purchase", server_default=text("'purchase'")
@@ -68,6 +72,7 @@ class SupplyShipment(Base):  # 供货下单 / 到货跟踪（我方 -> 甲方）
     # 作废标记（0097 / R-0232 P2-2）：单向 NULL→非空（B3 作废不复活）。
     # 主语义=作废；附加路径=限制性物理删（未打印+空聚合）。已打印物理删由触发器拦。
     voided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=None)
+
     # 作废原因 / 操作人（0104 / R-0247）：作废簿要能回答「谁、为什么」（P2-6 四项里的后两项）。
     # 幂等不覆盖 —— 重复作废不得刷新这两个值（作废是终态，B3）。
     void_reason: Mapped[Optional[str]] = mapped_column(String(200), default=None)
@@ -146,6 +151,7 @@ class PurchaseArrival(Base):  # 采购到货（供应商 -> 我方）
     contract_id: Mapped[int] = mapped_column(ForeignKey("purchase_contracts.id", ondelete="CASCADE"), index=True)
     item_id: Mapped[int] = mapped_column(ForeignKey("purchase_items.id", ondelete="CASCADE"), index=True)
     arrival_no: Mapped[str] = mapped_column(String(60), unique=True, index=True)
+    # 数量 = 物料码的库存单位（终局 A；无第二套折算口径）。
     qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True))
     arrival_date: Mapped[date] = mapped_column(Date)
     # 实际到仓（**事实**，不是下单仓的副本）：默认带出下单仓，允许供应商送错仓时如实记录。
@@ -265,17 +271,6 @@ class PurchaseOrder(Base):  # 采购下单
         ForeignKey("supply_shipments.id", name="fk_po_supply_shipment", ondelete="RESTRICT"),
         default=None,
     )
-    # 采购形态（P3 表单才决定取值）：'whole' = 整件采购；'component' = 按 BOM 拆件采购。
-    # P2a 只建列，默认 whole，存量行全部按整件处理。
-    procurement_mode: Mapped[str] = mapped_column(
-        String(16), nullable=False, server_default=text("'whole'"), default="whole"
-    )
-    # P3/B1：组件模式的「每 1 套成品需要的件数」快照（NUMERIC(14,4)，迁移 0006）。
-    # 仅 procurement_mode='component' 时非空；反向到货换算只读它 —— BOM 事后修改
-    # 不影响存量订单（设计 §4.2）。whole 恒为 NULL。
-    component_qty_per: Mapped[Optional[Decimal]] = mapped_column(
-        NUMERIC(14, 4, asdecimal=True), default=None
-    )
     # 预计到货日期**最后一次被单独编辑**的时间；NULL = 从未单独编辑，即该值仍是供货单的
     # 派生值（方案 D，2026-10-16 / 迁移 0082）。供货单改日期时据此决定是否同步过来。
     # 必须显式记账而不能比较两侧日期是否相等：改完又改回原值时两者相等，
@@ -317,16 +312,6 @@ class PurchaseOrder(Base):  # 采购下单
         CheckConstraint(
             "expected_date IS NULL OR expected_date >= order_date",
             name="ck_purchase_orders_expected_ge_order",
-        ),
-        # 采购形态取值域（P2a / 迁移 0005）
-        CheckConstraint(
-            "procurement_mode IN ('whole','component')",
-            name="ck_purchase_orders_procurement_mode",
-        ),
-        # P3/B1（迁移 0006）：组件换算比例为正（NULL 允许，whole 恒为 NULL）
-        CheckConstraint(
-            "component_qty_per IS NULL OR component_qty_per > 0",
-            name="ck_po_component_qty_per_positive",
         ),
     )
 
@@ -388,3 +373,30 @@ class SupplyArrivalSource(Base):
 
 
 Index("ix_sas_purchase_arrival", SupplyArrivalSource.purchase_arrival_id)
+
+class SupplySkuConversion(Base):
+    """同合同 SKU 转换（v7 P4）：散件到货 → 成品到货的唯一例外。"""
+    __tablename__ = "supply_sku_conversions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    contract_id: Mapped[int] = mapped_column(
+        ForeignKey("supply_contracts.id", name="fk_sku_conv_contract", ondelete="CASCADE"))
+    assembly_order_id: Mapped[int] = mapped_column(
+        ForeignKey("assembly_orders.id", name="fk_sku_conv_assembly", ondelete="RESTRICT"))
+    from_item_id: Mapped[int] = mapped_column(
+        ForeignKey("supply_items.id", name="fk_sku_conv_from", ondelete="RESTRICT"))
+    to_item_id: Mapped[int] = mapped_column(
+        ForeignKey("supply_items.id", name="fk_sku_conv_to", ondelete="RESTRICT"))
+    from_qty: Mapped[Decimal] = mapped_column(NUMERIC(18, 4, asdecimal=True))
+    to_qty: Mapped[Decimal] = mapped_column(NUMERIC(18, 4, asdecimal=True))
+    from_arrival_ids: Mapped[Optional[list]] = mapped_column(JSONB, default=None)
+    to_arrival_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("supply_shipments.id", name="fk_sku_conv_arrival", ondelete="SET NULL"), default=None)
+    status: Mapped[str] = mapped_column(String(20), default="completed", server_default=text("'completed'"))
+    created_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", name="fk_sku_conv_user", ondelete="SET NULL"), default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    voided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=None)
+
+
+Index("ix_sku_conv_contract", SupplySkuConversion.contract_id)

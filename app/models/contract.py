@@ -36,6 +36,11 @@ class SupplyContract(Base):
     status: Mapped[str] = mapped_column(String(20), default="draft")  # draft/active/completed/closed
     remark: Mapped[Optional[str]] = mapped_column(Text, default=None)
     tax_rate: Mapped[Decimal] = mapped_column(NUMERIC(6, 4, asdecimal=True), default=0.13)  # 合同税率（小数，如 0.13 表示 13%）
+    # 初始签订金额基线（2026-12-14）：创建时写死，之后清单怎么调都不改它。
+    # 执行金额 = 读侧按当前清单实时算（`total_amount`），两者并列才能看出变更幅度。
+    signed_amount: Mapped[Decimal] = mapped_column(
+        NUMERIC(18, 2, asdecimal=True), nullable=False, default=0, server_default="0"
+    )
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -276,6 +281,11 @@ class PurchaseContract(Base):
     status: Mapped[str] = mapped_column(String(20), default="draft")  # draft/active/completed/closed
     remark: Mapped[Optional[str]] = mapped_column(Text, default=None)
     tax_rate: Mapped[Decimal] = mapped_column(NUMERIC(6, 4, asdecimal=True), default=0.13)  # 合同税率（小数，如 0.13 表示 13%）
+    # 初始签订金额基线（2026-12-14）：创建时写死，之后清单怎么调都不改它。
+    # 执行金额 = 读侧按当前清单实时算（`total_amount`），两者并列才能看出变更幅度。
+    signed_amount: Mapped[Decimal] = mapped_column(
+        NUMERIC(18, 2, asdecimal=True), nullable=False, default=0, server_default="0"
+    )
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -320,6 +330,8 @@ class PurchaseItem(Base):
     material_id: Mapped[int] = mapped_column(ForeignKey("materials.id"), index=True)
     name: Mapped[str] = mapped_column(String(150))
     spec: Mapped[Optional[str]] = mapped_column(String(150), default=None)
+    # 单位 = **物料码的库存单位**（2026-12-13 终局 A）：不再有「采购单位」第二口径，
+    # 写入时由路由按 `materials.unit` 校验，历史行已核对全部一致。
     unit: Mapped[str] = mapped_column(String(20), default="件")
     planned_qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True), default=0)    # 合同计划数量
     unit_price: Mapped[Decimal] = mapped_column(NUMERIC(14, 2, asdecimal=True), default=0)     # 采购单价（不含税）

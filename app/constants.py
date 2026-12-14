@@ -23,6 +23,8 @@ DDL 的 `CheckConstraint` 能拦住非法写入，但**业务判断**用的是 `
 
 from __future__ import annotations
 
+from typing import Literal
+
 # ---------------------------------------------------------------------------
 # 合同（供货 / 采购共用）
 # ---------------------------------------------------------------------------
@@ -190,9 +192,9 @@ COMMISSIONING_STATUS_ZH: dict[str, str] = {
 }
 
 #: 模板批量复制的结果（`TemplateBatchCopyResult.items[].status`，**不是持久化状态**）
-TEMPLATE_COPY_COPIED = "copied"
-TEMPLATE_COPY_RENAMED = "renamed"
-TEMPLATE_COPY_REJECTED = "rejected"
+TEMPLATE_COPY_COPIED: Literal["copied"] = "copied"
+TEMPLATE_COPY_RENAMED: Literal["renamed"] = "renamed"
+TEMPLATE_COPY_REJECTED: Literal["rejected"] = "rejected"
 TEMPLATE_COPY_STATUSES: tuple[str, ...] = (
     TEMPLATE_COPY_COPIED,
     TEMPLATE_COPY_RENAMED,
@@ -349,3 +351,16 @@ STATUS_ZH_BY_FAMILY: dict[str, dict[str, str]] = {
 }
 
 __all__ = [name for name in globals() if name.isupper()]
+#: 供货下单履约方式（v7，2026-12-14）：待定 / 采购同物料 / 库存销售
+FULFILLMENT_PENDING = "pending"
+FULFILLMENT_PURCHASE = "purchase"
+FULFILLMENT_STOCK = "stock"
+FULFILLMENT_PLANS: tuple[str, ...] = (FULFILLMENT_PENDING, FULFILLMENT_PURCHASE, FULFILLMENT_STOCK)
+#: 供货库存预留状态（v7 P3）
+RESERVATION_ACTIVE = "active"
+RESERVATION_CONSUMED = "consumed"
+RESERVATION_RELEASED = "released"
+
+#: 同合同 SKU 转换状态（v7 P4）
+SKU_CONVERSION_COMPLETED = "completed"
+SKU_CONVERSION_VOIDED = "voided"

@@ -677,7 +677,7 @@
       const copts = contracts.map(c =>
         '<option value="' + c.id + '">' + esc(c.contract_no || '') + ' · ' + esc(c.customer_name || '') + '</option>'
       ).join('');
-      contractField = '<label>所属供货合同</label><select id="cs_n_contract"><option value="">请选择合同</option>' + copts + '</select>';
+      contractField = '<label>所属供货合同（可空）</label><select id="cs_n_contract"><option value="">（无合同 / 内部项目）</option>' + copts + '</select>';
     }
     openModal('<h3>' + (parentId ? '在「' + esc(pathOf(parentId)) + '」下新建节点' : '新建项目（项目树根）') + '</h3>' +
       contractField +
@@ -702,9 +702,8 @@
       remark: $('#cs_n_remark').value.trim() || null,
     };
     if (parentId == null) {
-      const contractId = +$('#cs_n_contract').value || 0;
-      if (!contractId) { toast('请选择所属供货合同'); return; }
-      body.contract_id = contractId;
+      // 合同可空（2026-12-13）：内部研发/改造/维保项目没有供货合同是正常形态。
+      body.contract_id = +$('#cs_n_contract').value || null;
     }
     try {
       const created = await api('/commissioning/nodes', { method: 'POST', body: JSON.stringify(body) });
@@ -732,7 +731,9 @@
         '<option value="' + c.id + '"' + (c.id === n.contract_id ? ' selected' : '') + '>' +
         esc(c.contract_no || '') + ' · ' + esc(c.customer_name || '') + '</option>'
       ).join('');
-      contractField = '<label>所属供货合同</label><select id="cs_e_contract">' + eopts + '</select>';
+      contractField = '<label>所属供货合同（可空）</label><select id="cs_e_contract">' +
+        '<option value=""' + (n.contract_id ? '' : ' selected') + '>（无合同 / 内部项目）</option>' +
+        eopts + '</select>';
     }
     openModal('<h3>编辑节点</h3>' +
       contractField +

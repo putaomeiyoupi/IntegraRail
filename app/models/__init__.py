@@ -34,7 +34,7 @@ from .contract import (
 )
 from .logistics import (
     PurchaseArrival, PurchaseOrder, PurchaseSignoff, ShipmentNoSeq,
-    SupplyArrivalSource, SupplyShipment, TransferRecord,
+    SupplyArrivalSource, SupplyShipment, SupplySkuConversion, TransferRecord,
 )
 from .finance import (
     AmountEvent, PurchasePayment, PurchasePaymentShare, SupplyCollection, SupplyCollectionShare,
@@ -52,7 +52,7 @@ from .commissioning import (
 from .warehouse import (
     DOC_STATUSES, INBOUND_BIZ_TYPES, MOVE_BIZ_TYPES, MOVEMENT_MODES, MOVEMENT_TYPES,
     OUTBOUND_BIZ_TYPES, OWNER_SELF, OWNER_TYPES, STOCKTAKE_STATUSES, TRANSFER_STATUSES,
-    WAREHOUSE_TYPES, MaterialBom, MaterialBomChange, StockBalance, StockMove, Warehouse, WarehouseLocation,
+    WAREHOUSE_TYPES, MaterialBom, MaterialBomChange, StockBalance, StockMove, StockReservation, Warehouse, WarehouseLocation,
     WhInboundItem, WhInboundOrder, WhMovementLink, WhOutboundItem, WhOutboundOrder,
     AssemblyLine, AssemblyOrder,
     WhStocktakeAsset, WhStocktakeItem, WhStocktakeOrder, WhTransferItem, WhTransferOrder,

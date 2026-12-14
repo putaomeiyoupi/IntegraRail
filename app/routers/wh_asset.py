@@ -7,10 +7,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import models, schemas
+from .. import asset_ownership, models, schemas
 from .. import warehouse_links as links
 from ..database import get_db
-from ..constants import ASSET_DELIVERED, DOC_ASSET_ROLE_ZH, LABEL_PENDING
+from ..constants import ASSET_DELIVERED, CONTRACT_ACTIVE, CONTRACT_DRAFT, DOC_ASSET_ROLE_ZH, LABEL_PENDING
 from ..deps import get_current_user
 from .warehouse import (
     _customer_default_warehouse,
@@ -27,7 +27,12 @@ _DOC_MODEL_BY_TYPE = {
     "outbound": "WhOutboundOrder",
     "assembly": "AssemblyOrder",
     "stocktake": "WhStocktakeOrder",
+    # 2026-12-13：移交现在会更新码台账，详情页要能点回那张移交单
+    "transfer_record": "TransferRecord",
 }
+
+# 单号列名不统一：仓库单据是 `order_no`，移交记录是 `transfer_no`。
+_DOC_NO_ATTR = {"transfer_record": "transfer_no"}
 
 
 async def _doc_no_map(db: AsyncSession, keys) -> dict:
@@ -44,8 +49,9 @@ async def _doc_no_map(db: AsyncSession, keys) -> dict:
             # 未知 doc_type 不报错：历史数据可能来自已下线的单据种类，
             # 详情页显示「单据 #id」总比整页 500 好。
             continue
+        no_col = getattr(cls, _DOC_NO_ATTR.get(doc_type, "order_no"))
         for rid, no in (await db.execute(
-            select(cls.id, cls.order_no).where(cls.id.in_(list(ids)))
+            select(cls.id, no_col).where(cls.id.in_(list(ids)))
         )).all():
             out[(doc_type, int(rid))] = no
     return out
@@ -193,6 +199,61 @@ async def confirm_asset_delivery(
     return schemas.InventoryAssetRead.model_validate(a)
 
 
+@router.get("/assets/ownership-options", response_model=List[schemas.AssetOwnershipParty],
+            dependencies=[Depends(_READ)])
+async def ownership_options(db: AsyncSession = Depends(get_db)):
+    """可接收归属的供货合同（草稿/执行中），带签订/执行金额，供实物码编辑弹窗用。"""
+    rows = (await db.execute(
+        select(models.SupplyContract, models.Customer.name,
+               func.coalesce(func.sum(
+                   models.SupplyItem.planned_qty * models.SupplyItem.unit_price
+                   * (1 + models.SupplyItem.tax_rate)), 0))
+        .join(models.Customer, models.Customer.id == models.SupplyContract.customer_id)
+        .outerjoin(models.SupplyItem, (models.SupplyItem.contract_id == models.SupplyContract.id)
+                   & (models.SupplyItem.deleted_at.is_(None)))
+        .where(models.SupplyContract.status.in_((CONTRACT_DRAFT, CONTRACT_ACTIVE)))
+        .group_by(models.SupplyContract.id, models.Customer.name)
+        .order_by(models.SupplyContract.contract_no.desc())
+        .limit(300)
+    )).all()
+    return [schemas.AssetOwnershipParty(
+        contract_id=int(c.id), contract_no=c.contract_no,
+        customer_id=int(c.customer_id), customer_name=cname,
+        signed_amount=float(c.signed_amount or 0), execution_amount=float(exec_amt or 0),
+    ) for c, cname, exec_amt in rows]
+
+
+@router.get("/assets/{aid}/ownership-preview", response_model=schemas.AssetOwnershipPreview,
+            dependencies=[Depends(_READ)])
+async def ownership_preview(aid: int, contract_id: Optional[int] = Query(None),
+                            db: AsyncSession = Depends(get_db)):
+    """调整前预览：改到哪份合同、成本怎么挪、清单是否可动、被什么挡住。"""
+    a = await db.get(models.InventoryAsset, aid)
+    if a is None:
+        raise HTTPException(404, "资产不存在")
+    return await asset_ownership.preview(db, a, contract_id)
+
+
+@router.post("/assets/{aid}/ownership", response_model=schemas.InventoryAssetRead,
+             dependencies=[Depends(_POST)])
+async def change_ownership(aid: int, payload: schemas.AssetOwnershipChange,
+                           db: AsyncSession = Depends(get_db),
+                           user: models.User = Depends(get_current_user)):
+    """调整实物码归属（只允许在库；同步 A −1 / B +1 清单数量并留痕）。"""
+    a = (await db.execute(
+        select(models.InventoryAsset).where(models.InventoryAsset.id == aid).with_for_update()
+    )).scalar_one_or_none()
+    if a is None:
+        raise HTTPException(404, "资产不存在")
+    await asset_ownership.apply(
+        db, a, payload.contract_id, reason=payload.reason.strip(), user_id=int(user.id),
+    )
+    await db.commit()
+    await db.refresh(a)
+    item, _nm = await _asset_display_fields(db, a)
+    return item
+
+
 @router.get("/assets/{aid}", response_model=schemas.AssetDetailRead,
             dependencies=[Depends(_READ)])
 async def get_asset_detail(aid: int, db: AsyncSession = Depends(get_db)):
@@ -268,8 +329,8 @@ async def get_asset_detail(aid: int, db: AsyncSession = Depends(get_db)):
         remark=a.remark,
         inbound=_doc_ref(a.inbound_doc_type, a.inbound_doc_id, no_map, at=a.inbound_at),
         outbound=_doc_ref(a.outbound_doc_type, a.outbound_doc_id, no_map, at=a.outbound_at),
-        docs=[_doc_ref(l.doc_type, l.doc_id, no_map, role=l.role, at=l.created_at)
-              for l in link_rows],
+        docs=[r for l in link_rows
+              if (r := _doc_ref(l.doc_type, l.doc_id, no_map, role=l.role, at=l.created_at)) is not None],
         parent=parent,
         children=[schemas.AssetPeerRef(
             id=c.id, asset_code=c.asset_code,

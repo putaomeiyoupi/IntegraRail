@@ -39,13 +39,11 @@ from ..helpers import (
     like_contains,
     paginate_rows,
 )
-from .. import warehouse_bom as bom
 from ..money import r2, r4
-from ..rounding import reconcile_rounding
+from ..rounding import _exact_total, reconcile_rounding
 from ..number_checks import purchase_order_guard, EPS, _r
 from ..system_trees import stage_contract_tree_and_leaf, contract_leaf
 from ..numbering_alloc import allocate_no, release_no  # 编号分配/回收（S15 下沉；release_no 见 R-0229）
-from ..arrival_reverse import path_usage  # v6：跨层每套用量（与下单写值/反推同一函数）
 # ⚠️ 刻意**不再**引入 _cate_key / _sync_import_categories：采购已取消四级分类，
 #    导入去重口径收紧为「仅 material_id」，也不再同步分类主数据。
 #    这两个函数在 supply.py 中原样保留，供货侧照常使用。
@@ -165,10 +163,21 @@ async def create_purchase_contract(
     # 尾差对账（A-1 形态 2）：flush 让 Computed line_amount 生成后，末行补差 ±0.01 并写审计
     await db.flush()
     await reconcile_rounding(db, "purchase", contract.id, created_by=current.id)
+    # 初始签订金额基线：只在创建时写一次；之后的清单调整只改执行金额（读侧实时算）。
+    _signed_items = (await db.execute(
+        select(models.PurchaseItem).where(
+            models.PurchaseItem.contract_id == contract.id,
+            models.PurchaseItem.deleted_at.is_(None),
+        )
+    )).scalars().all()
+    contract.signed_amount = _exact_total(_signed_items)
     # D-19：合同树同步——同事务暂存「合同/采购合同/{contract_no}」叶，随本 commit 一并提交。
     # ⚠️ 必须在最终 commit 前且本函数内不提前 commit（allocate_no 行锁互斥约束）。
     await stage_contract_tree_and_leaf(db, "采购合同", contract_no)
     await db.commit()
+    # 创建时还会补写签订金额（一次 UPDATE），必须回读后再出响应：
+    # 否则响应里的 updated_at 是内存值、库内是另一个值，乐观并发首次编辑就 409。
+    await db.refresh(contract)
     read = await build_purchase_contract_read(db, contract)
     read.can_write = True  # 本端点要求 purchase:write，创建者必然可写
     return read
@@ -182,11 +191,6 @@ async def list_candidate_items(
     material_id: int,
     response: Response,
     supply_contract_id: Optional[int] = None,
-    mode: str = Query(
-        "whole",
-        description="whole=物资本身（旧行为）；component=该成品 BOM 的**全部后代件**"
-                    "（支持跨层选孙件，每套用量按路径累乘求和）",
-    ),
     limit: int = Query(200, ge=1, le=500, description="每页条数（S9：默认 200，最大 500，合同级明细放宽上限）"),
     offset: int = Query(0, ge=0, description="偏移量"),
     db: AsyncSession = Depends(get_db),
@@ -271,46 +275,12 @@ async def list_candidate_items(
             detail=f"无权限读取该供货合同（缺少 supply:read，合同范围 supply:{supply_contract_id}）",
         )
 
-    if mode not in ("whole", "component"):
-        raise HTTPException(status_code=400, detail="mode 只支持 whole / component")
-    # v6/C3：component 模式按「成品的**全部后代件**」过滤（跨层混买是真实需求）。
-    # 每套用量统一走 `arrival_reverse.path_usage` —— 与下单写
-    # `PurchaseOrder.component_qty_per`、到货反推消费完全同函数，避免三处口径漂移。
-    # ⚠️ 不能只取 `active_edges[root]`（直接子件）：那会让三级 BOM 的孙件在下拉里消失，
-    #    前端无法选到它，跨层采购只能绕过 UI 调 API（D4 回放即如此）。
-    child_ratio: dict[int, Decimal] = {}
-    if mode == "component":
-        edges = await bom.active_edges(db)
-        root = int(material_id)
-        reachable: set[int] = set()
-        stack = [root]
-        while stack:
-            cur = stack.pop()
-            for cid, _qp in (edges.get(cur) or []):
-                cid = int(cid)
-                if cid == root or cid in reachable:
-                    continue
-                reachable.add(cid)
-                stack.append(cid)
-        try:
-            child_ratio = {
-                mid: path_usage(edges, root, mid) for mid in sorted(reachable)
-            }
-        except ValueError as exc:
-            # 成环 / 超深属数据异常：读端点也不该 500，明确告诉用户先修 BOM。
-            raise HTTPException(status_code=400, detail=f"该成品的套装组成无法展开：{exc}") from exc
-        child_ratio = {mid: qp for mid, qp in child_ratio.items() if qp > 0}
-        if not child_ratio:
-            return paginate_rows([], response=response, limit=limit, offset=offset)
-
     rows = (await db.execute(
         select(models.PurchaseItem, models.PurchaseContract, models.Supplier)
         .join(models.PurchaseContract, models.PurchaseContract.id == models.PurchaseItem.contract_id)
         .outerjoin(models.Supplier, models.Supplier.id == models.PurchaseContract.supplier_id)
         .where(
-            models.PurchaseItem.material_id.in_(list(child_ratio.keys()))
-            if mode == "component"
-            else models.PurchaseItem.material_id == material_id
+            models.PurchaseItem.material_id == material_id
         )
         # 0097：软删明细不作为联动/下单候选（行仍参与历史追溯，但不再产生新业务）。
         .where(models.PurchaseItem.deleted_at.is_(None))
@@ -329,15 +299,6 @@ async def list_candidate_items(
         .order_by(models.PurchaseContract.contract_no.asc(), models.PurchaseItem.id.asc())
     )).all()
     mat = await db.get(models.Material, material_id)
-    _mat_map = {}
-    if mode == "component" and child_ratio:
-        _ids = list(child_ratio.keys())
-        _mat_map = {
-            int(mid): m
-            for mid, m in (await db.execute(
-                select(models.Material.id, models.Material).where(models.Material.id.in_(_ids))
-            )).all()
-        }
     out: List[schemas.PurchaseCandidateItem] = []
     # 下单操作者的旁路：有 logistics:read 时，采购合同"不可见"不再直接丢弃，
     # 只有**显式 DENY** 才拦（见 docstring「logistics:read 旁路」）。
@@ -356,30 +317,24 @@ async def list_candidate_items(
             )
             if not _bypass:
                 continue
-        _child_mat = _mat_map.get(int(p_item.material_id)) if mode == "component" else None
-        # 金额链：unit → 含税（r2）→ 折算到套（r2）；component 用已 r2 的含税单价再乘配比
+        # 金额链：unit → 含税（r2）；v7 只允许同物料，折算到套 = 含税单价。
         _u = money._d(p_item.unit_price)
         _t = money._d(p_item.tax_rate)
         _uwt = money.r2(_u * (Decimal(1) + _t))
-        _cps = (money.r2(money._d(_uwt) * child_ratio[int(p_item.material_id)])
-                if mode == "component" else _uwt)
+        _cps = _uwt
         out.append(schemas.PurchaseCandidateItem(
             purchase_item_id=p_item.id,
             contract_id=contract.id,
             contract_no=contract.contract_no,
             supplier_name=supplier.name if supplier else None,
             material_id=p_item.material_id,
-            material_code=(_child_mat.code if _child_mat else (mat.code if mat else None)),
+            material_code=(mat.code if mat else None),
             name=p_item.name,
             spec=p_item.spec,
             unit=p_item.unit or "件",
             planned_qty=_r(p_item.planned_qty),
             ordered_qty=_r(p_item.ordered_qty),
             remaining_qty=remaining,
-            component_material_id=(p_item.material_id if mode == "component" else None),
-            qty_per=(float(child_ratio[int(p_item.material_id)])
-                     if mode == "component" else None),
-            procurement_mode=mode,
             unit_price=money.r2(money._d(p_item.unit_price)),
             tax_rate=money.r4(money._d(p_item.tax_rate)),  # NUMERIC(6,4)，不能 r2（0.0325→0.03 会与含税价矛盾）
             unit_price_with_tax=_uwt,

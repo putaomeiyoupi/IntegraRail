@@ -128,6 +128,20 @@ class LocationRead(ORMModel):
 
 
 # ------------------------------ 库存 ------------------------------
+class StockReservationRead(ORMModel):
+    id: int
+    material_id: int
+    warehouse_id: int
+    supply_item_id: int
+    supply_shipment_id: int
+    qty: float
+    status: str
+    consumed_transfer_id: Optional[int] = None
+    created_by: Optional[int] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
 class StockBalanceRead(ORMModel):
     id: int
     warehouse_id: int

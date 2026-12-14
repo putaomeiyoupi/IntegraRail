@@ -5,7 +5,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from .. import models, schemas
+from .. import models, schemas, stock_reservation
 from ..constants import DOC_DRAFT, DOC_POSTED, DOC_VOID
 from ..database import get_db
 from sqlalchemy import delete as sa_delete
@@ -130,12 +130,23 @@ async def create_outbound(payload: schemas.OutboundCreate, db: AsyncSession = De
     _assert_non_empty(payload.items)
     await _assert_materials(db, (i.material_id for i in payload.items))
     await _assert_location_scope(db, wh, [(payload.warehouse_id, i.location_id) for i in payload.items])
-    if payload.project_node_id and await db.get(models.ProjectNode, payload.project_node_id) is None:
-        raise HTTPException(404, "项目节点不存在")
+    node = None
+    if payload.project_node_id:
+        node = await db.get(models.ProjectNode, payload.project_node_id)
+        if node is None:
+            raise HTTPException(404, "项目节点不存在")
     # R-0291 P3-B：项目领用必须选项目节点 —— 节点带出合同/客户，资产才能归集；
     #   不选就出库会得到「已出库、不知去向」的设备。
     if payload.biz_type == "project_out" and not payload.project_node_id:
         raise HTTPException(400, "项目领用必须选择项目节点（它带出所属合同与客户）")
+    # 2026-12-13 订正：项目本身可以没有合同（内部研发/改造/维保），但**领用出库必须有** ——
+    #   成本要靠合同归集，无合同就出库等于把成本挂到一份不存在的交易上。
+    if payload.biz_type == "project_out" and node is not None and not node.contract_id:
+        raise HTTPException(
+            400,
+            "该项目未关联供货合同：项目领用出库必须能归集成本。"
+            "请先到「调试 → 项目树」为项目根补挂合同，再回来领用（可先存草稿）",
+        )
     await _assert_outbound_customer(db, wh, payload.to_customer_id)
     # R-0263：**自有仓**销售出库必须指明客户 —— 否则货出了账，客户处既没有库存也没有交付记录。
     # ⚠️ 非自有仓（客户仓/供应商仓）的 sale_out 不适用本规则：那里的"客户/供应商"由
@@ -172,6 +183,28 @@ async def create_outbound(payload: schemas.OutboundCreate, db: AsyncSession = De
             db, warehouse_id=order.warehouse_id, material_id=row.material_id,
             qty=_q4(_d(row.qty)), asset_ids=row.asset_ids, doc_label=order.order_no,
         )
+        # 合同货在入库建码时已绑定供货合同（2026-12-13）⇒ 只能走「供货合同 → 移交」；
+        # 销售出库是**非合同销售**，逐件判据比「客户有没有合同」精确得多。
+        if payload.biz_type == "sale_out":
+            bound = next((a for a in picked if a.contract_id), None)
+            if bound is not None:
+                raise HTTPException(
+                    400,
+                    f"实物码 {bound.asset_code} 入库时已绑定供货合同（#{bound.contract_id}），"
+                    "不能走销售出库：请到「供货合同 → 移交」发货，否则供货移交量与计价会漏记",
+                )
+        # 项目领用：只发「本项目合同」或「未分配」的码；别把别的合同的货发给本项目
+        if payload.biz_type == "project_out" and node is not None:
+            want = node.contract_id
+            bad = next((a for a in picked if a.contract_id and
+                        (not want or int(a.contract_id) != int(want))), None)
+            if bad is not None:
+                raise HTTPException(
+                    400,
+                    f"实物码 {bad.asset_code} 已归属供货合同 #{bad.contract_id}，"
+                    f"不能用于本项目（合同 {('#' + str(want)) if want else '未关联'}）："
+                    "请先调整归属，或改从对应合同的项目领用",
+                )
         pairs.extend((int(item.id), int(a.id), 0) for a in picked)
     await _sync_doc_assets(db, doc_type="outbound", doc_id=order.id, pairs=pairs)
     _recalc_totals(order, objs)
@@ -266,6 +299,17 @@ async def post_outbound(oid: int, db: AsyncSession = Depends(get_db),
     _assert_non_empty(items, "出库明细")
     wh = await _get_warehouse(db, order.warehouse_id, must_active=True)
     _assert_self_warehouse(wh, "手工出库")
+    # 项目领用：草稿建好后合同可能被清空（项目树解耦后允许）⇒ 过账前复核，
+    #   否则资产快照会写出「无合同、无客户」，成本无处归集（与 sale_out 客户双闸同款）。
+    if order.biz_type == "project_out":
+        node = (await db.get(models.ProjectNode, int(order.project_node_id))
+                if order.project_node_id else None)
+        if node is None or not node.contract_id:
+            raise HTTPException(
+                400,
+                "该项目未关联供货合同（或合同已被清空）：项目领用无法归集成本，"
+                "请先为项目根补挂合同后再过账",
+            )
     # R-0263：本规则上线前建的 sale_out 草稿可能没填客户 —— 过账前拦下，别让货权凭空消失
     if (order.biz_type == "sale_out" and not order.to_customer_id
             and wh.owner_type == models.OWNER_SELF):
@@ -276,6 +320,50 @@ async def post_outbound(oid: int, db: AsyncSession = Depends(get_db),
         )
     await _assert_materials(db, (i.material_id for i in items))
     await _assert_location_scope(db, wh, [(order.warehouse_id, i.location_id) for i in items])
+
+    # 销售出库（非合同）：草稿建好后码的合同归属可能被改（例如补录了供货合同）⇒ 过账前复核。
+    if order.biz_type == "project_out" and order.project_node_id:
+        _node = await db.get(models.ProjectNode, int(order.project_node_id))
+        _want = _node.contract_id if _node is not None else None
+        cond = (
+            models.InventoryAsset.contract_id.is_not(None)
+            if not _want
+            else (models.InventoryAsset.contract_id.is_not(None)
+                  & (models.InventoryAsset.contract_id != int(_want)))
+        )
+        bad_no = await db.scalar(
+            select(models.InventoryAsset.asset_code)
+            .join(models.WhDocAsset, models.WhDocAsset.asset_id == models.InventoryAsset.id)
+            .where(
+                models.WhDocAsset.doc_type == "outbound",
+                models.WhDocAsset.doc_id == order.id,
+                cond,
+            )
+            .limit(1)
+        )
+        if bad_no:
+            raise HTTPException(
+                400,
+                f"实物码 {bad_no} 的供货合同归属与本项目不一致："
+                "请先调整归属，或改从对应合同的项目领用后再过账",
+            )
+    if order.biz_type == "sale_out":
+        bound_no = await db.scalar(
+            select(models.InventoryAsset.asset_code)
+            .join(models.WhDocAsset, models.WhDocAsset.asset_id == models.InventoryAsset.id)
+            .where(
+                models.WhDocAsset.doc_type == "outbound",
+                models.WhDocAsset.doc_id == order.id,
+                models.InventoryAsset.contract_id.is_not(None),
+            )
+            .limit(1)
+        )
+        if bound_no:
+            raise HTTPException(
+                400,
+                f"实物码 {bound_no} 已绑定供货合同：销售出库只能发非合同货，"
+                "请作废本单并改走「供货合同 → 移交」",
+            )
 
     await _ensure_balance_rows(db, order.warehouse_id, [(i.material_id, i.location_id) for i in items])
     # M3：按 (warehouse_id, material_id, location_id) 排序预锁，防并发交叉单死锁
@@ -289,6 +377,19 @@ async def post_outbound(oid: int, db: AsyncSession = Depends(get_db),
         bal = await _lock_balance(db, order.warehouse_id, it.material_id, it.location_id)
         qty = _q4(it.qty)
         # v4 §2.4：供应商仓是采购发出量台账，允许负库存；其余仓仍校验余额。
+        if wh.owner_type == models.OWNER_SELF:
+            # v7 P3：数量物料被供货承诺预留的部分不可被其它出库吃掉
+            mat = await db.get(models.Material, int(it.material_id))
+            if mat is not None and (mat.tracking_mode or "quantity") != "serial":
+                avail = await stock_reservation.available_qty(
+                    db, int(it.material_id), int(order.warehouse_id)
+                )
+                if avail + _ZERO < qty:
+                    raise HTTPException(
+                        400,
+                        f"可用库存不足：{names.get(int(it.material_id), '物料')} 需出 {qty}，"
+                        f"扣除供货预留后仅 {avail}；如确需出库请先处理对应供货到货/移交",
+                    )
         if wh.owner_type == "supplier":
             unit_cost = _q6(it.unit_cost) or _q6(_avg_cost(bal))
             out_amount, new_qty, new_amount = _apply_out_supplier(bal, qty, unit_cost)

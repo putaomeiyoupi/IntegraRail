@@ -110,12 +110,16 @@ class InventoryAsset(Base):
     customer_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("customers.id", name="fk_ia_customer", ondelete="SET NULL"), default=None
     )
+    # **当前归属**的供货合同：合同货建码即写；移交时写成交付的那份（2026-12-13）。
     contract_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("supply_contracts.id", name="fk_ia_contract", ondelete="SET NULL"), default=None
     )
     inbound_purchase_contract_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("purchase_contracts.id", name="fk_ia_in_purchase", ondelete="SET NULL"), default=None
     )
+    # **入库绑定快照**（只读）：建码时若是合同货就写供货合同，备库存货为 NULL。
+    # 移交会改 `contract_id`（当前归属），作废冲销时按本列还原 —— 否则备库存货会被永久绑死。
+    # ⚠️ 2026-12-13 前本列无任何写入方（死字段），现由 `allocate_assets_for_inbound` 写入。
     allocated_supply_contract_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("supply_contracts.id", name="fk_ia_alloc_supply", ondelete="SET NULL"), default=None
     )

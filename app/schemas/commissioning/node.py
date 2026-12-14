@@ -10,9 +10,9 @@ from ..common import ORMModel
 class ProjectNodeCreate(BaseModel):
     """新建项目节点。parent_id 缺省 = 根（项目一级）。
 
-    ⚠️ `contract_id`：**建项目根时必填**，建子节点时可省略——子节点一律**继承父节点的合同**
-    （2026-12-03 修正：原先要求每个子节点都传，既能传错、又让调用方被迫重复）。
-    DB 层 contract_id 仍是 NOT NULL（R-0291 P3-B：有合同才有项目）。
+    ⚠️ `contract_id`：**建根时可省略**（= 无合同的内部项目，2026-12-13 订正）；
+    建子节点时也省略 —— 子节点一律**继承父节点的合同**（父为 None 则同样无合同）。
+    传了且与父不同 ⇒ 400（子节点不能自己选合同）。
     """
     contract_id: Optional[int] = None
     parent_id: Optional[int] = None
@@ -24,7 +24,11 @@ class ProjectNodeCreate(BaseModel):
 
 
 class ProjectNodeUpdate(BaseModel):
-    """改节点（改名/类型/排序/启停/备注/所属合同）。"""
+    """改节点（改名/类型/排序/启停/备注/所属合同）。
+
+    ⚠️ `contract_id` 三态：**不传** = 不改；传 `null` = 清空（仅树根，级联子树）；
+    传 id = 补挂/更换（仅树根，级联子树）。靠 `model_fields_set` 区分前两者。
+    """
     contract_id: Optional[int] = None
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     node_type: Optional[str] = Field(default=None, max_length=50)
@@ -42,7 +46,7 @@ class ProjectNodeRead(ORMModel):
     - frozen_device_count：该节点直接设备中被冻结数（节点加子层后置冻结）。
     """
     id: int
-    contract_id: int
+    contract_id: Optional[int] = None
     parent_id: Optional[int] = None
     code: Optional[str] = None
     name: str

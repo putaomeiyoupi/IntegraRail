@@ -198,3 +198,37 @@ class StockOverlapReview(Base):
         CheckConstraint("status IN ('pending', 'duplicate', 'both_ok')", name="ck_sor_status"),
         Index("ix_sor_status", "status"),
     )
+
+class StockReservation(Base):
+    """供货库存预留（v7 P3）：数量记账物料被供货承诺占用的数量。
+
+    一物一码不建行（码绑定即预留）；数量物料 `available = balance.qty − Σ active`。
+    """
+    __tablename__ = "stock_reservations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    material_id: Mapped[int] = mapped_column(
+        ForeignKey("materials.id", name="fk_sr_material", ondelete="RESTRICT"))
+    warehouse_id: Mapped[int] = mapped_column(
+        ForeignKey("warehouses.id", name="fk_sr_warehouse", ondelete="RESTRICT"))
+    supply_item_id: Mapped[int] = mapped_column(
+        ForeignKey("supply_items.id", name="fk_sr_item", ondelete="CASCADE"))
+    supply_shipment_id: Mapped[int] = mapped_column(
+        ForeignKey("supply_shipments.id", name="fk_sr_shipment", ondelete="CASCADE"))
+    qty: Mapped[Decimal] = mapped_column(NUMERIC(18, 4), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="active", server_default=text("'active'"))
+    consumed_transfer_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("transfer_records.id", name="fk_sr_transfer", ondelete="SET NULL"), default=None)
+    created_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", name="fk_sr_created_by", ondelete="SET NULL"), default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(),
+        onupdate=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        Index("ix_sr_material_wh_status", "material_id", "warehouse_id", "status"),
+        Index("ix_sr_shipment", "supply_shipment_id"),
+    )

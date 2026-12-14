@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 
 # R-0320：Decimal 与 float 直接比较会让 mypy 推断退化，也违反金额精度纪律（§⑱）
 from typing import List, Optional
@@ -11,6 +11,8 @@ from sqlalchemy import func, select, text, update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..constants import ASSET_IN_STOCK, FULFILLMENT_PENDING, FULFILLMENT_PURCHASE, FULFILLMENT_STOCK
+from .. import supply_sku_conversion, supply_stock_arrival
 from ..database import get_db
 from .. import models, schemas, number_checks
 from ..doc_void import mark_voided, revert_accum
@@ -25,12 +27,10 @@ from ..contract_acl import (
 from ..print_guard import refuse_if_printed
 from ..helpers import fill_creator, fill_warehouse_names, paginate, require_warehouse
 from .. import warehouse_links as links
-from .. import warehouse_bom as bom
 from .. import warehouse_service as wh_service
 from .. import warehouse_movement as wh_movement
-from .. import asset_service
+from .. import asset_service, stock_reservation
 from ..arrival_reverse_db import release_sources_for_shipment  # v6：作废自动到货单时释放来源
-from ..arrival_reverse import path_usage  # v6：跨层混买的每套用量（与反推侧同一函数）
 from ..storage import (
     storage_key_for_content,
     sha256_hex,
@@ -337,66 +337,31 @@ async def _shipment_plan_purchase(
     if _pids:
         if kind != "order":
             raise HTTPException(status_code=400, detail="到货记录不能关联采购合同")
-        # (b) 先全部加锁，再开始逐条校验
-        locked: list[models.PurchaseItem] = []
+        # v7 P1b：联动采购必须同物料，不做 BOM 换算。散件请走独立采购下单 →
+        # 仓库组装 → 成品“从库存到货”，不允许在单据层把散件折成成品。
+        locked = []
         for pid in _pids:
             pi = await db.scalar(
                 select(models.PurchaseItem).where(models.PurchaseItem.id == pid).with_for_update()
             )
             if pi is None or pi.deleted_at is not None:
                 raise HTTPException(status_code=400, detail="所选采购明细不存在")
+            if int(pi.material_id) != int(item.material_id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="供货与采购必须同物料，不支持组件换算；散件请走独立采购下单，"
+                           "待仓库组装出成品后再做供货到货",
+                )
             locked.append(pi)
-        _edges = None
-        modes: set = set()
         for pi in locked:
-            if int(pi.material_id) == int(item.material_id):
-                m = "whole"; ratio = None; q = Decimal(str(payload.qty))
-            else:
-                if _edges is None:
-                    _edges = await bom.active_edges(db)
-                # v6：多级 BOM 跨层混买（用户 11-12 定调为真实需求）。每套成品对该
-                # 采购件的总用量 = 沿 BOM 各路径累乘之**和**（菱形按路径求和，口径 A），
-                # 不再限于直接子件。`component_qty_per` 因此扩展为「跨层累计每套用量」，
-                # 与反推侧 `arrival_reverse.path_usage` 用同一函数 ⇒ 下单/反推口径天然一致。
-                per = path_usage(_edges, int(item.material_id), int(pi.material_id))
-                if per <= 0:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="所选采购合同的物资既不是本成品、也不是其 BOM 直接子件或孙件（不在 BOM 路径上）",
-                    )
-                raw = Decimal(str(payload.qty)) * per
-                _q4d = raw.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-                if _q4d != raw:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"换算后的组件数量精度超过 4 位（{raw}），请调整套数或 BOM 用量",
-                    )
-                m = "component"; ratio = per; q = _q4d
-            modes.add(m)
             _pc_no = await _shipment_check_purchase_item(
-                db, pi, q, current_user, perms_map,
+                db, pi, Decimal(str(payload.qty)), current_user, perms_map,
             )
-            plan.append({"p_item": pi, "qty": q, "mode": m, "ratio": ratio, "pc_no": _pc_no})
-        # (d1) 本次提交内模式一致
-        if len(modes) > 1:
-            raise HTTPException(status_code=400, detail="同一次联动只能整件或按组件")
-        po_mode = next(iter(modes))
-        # (d2) 与该供货明细的历史模式一致
-        _modes = (await db.execute(
-            select(models.PurchaseOrder.procurement_mode)
-            .join(models.SupplyShipment,
-                  models.SupplyShipment.id == models.PurchaseOrder.supply_shipment_id)
-            .where(
-                models.SupplyShipment.item_id == item.id,
-                models.PurchaseOrder.voided_at.is_(None),
-            )
-            .distinct()
-        )).scalars().all()
-        if _modes and (len(set(_modes)) > 1 or _modes[0] != po_mode):
-            raise HTTPException(
-                status_code=400,
-                detail="同一供货明细只允许一种采购模式（整件/组件）",
-            )
+            plan.append({
+                "p_item": pi, "qty": Decimal(str(payload.qty)),
+                "mode": "whole", "ratio": None, "pc_no": _pc_no,
+            })
+        po_mode = "whole"
 
     # 日期逻辑关系：预计到货日期不得早于下单日期（第 2 层防线）。
     # 放在联动分支**之外** —— 联动下单与采购合同页手工下单都必须受同一道闸，
@@ -460,8 +425,6 @@ async def _shipment_write_rows(
                 deliver_to_warehouse_id=place_wh_id,
                 created_by=current_user.id,
                 supply_shipment_id=ship.id,
-                procurement_mode=ent["mode"],
-                component_qty_per=ent["ratio"],
             )
             db.add(po_obj)
             await db.flush()
@@ -524,6 +487,24 @@ async def _shipment_validate_base(
         )
         if not ord_rec:
             raise HTTPException(status_code=400, detail="对应的下单单号不存在")
+        # v7：到货必须有实物来源（采购到货自动 / 从库存到货），手工到货一律停用。
+        # 历史行 fulfillment_plan 为 NULL 的保持旧行为，仅禁新单。
+        _fp = getattr(ord_rec, "fulfillment_plan", None)
+        if _fp == FULFILLMENT_PENDING:
+            raise HTTPException(
+                status_code=400,
+                detail="该供货下单还是「待定」：请先定履约方式（采购同物料/从库存到货），再到货",
+            )
+        if _fp == FULFILLMENT_PURCHASE:
+            raise HTTPException(
+                status_code=400,
+                detail="采购供货的到货由采购到货自动生成，不能手工录入；请到采购合同页录入采购到货",
+            )
+        if _fp == FULFILLMENT_STOCK:
+            raise HTTPException(
+                status_code=400,
+                detail="库存销售不需要到货：请直接从库存移交；后续版本将并入「从库存到货」",
+            )
         # 到货明细必须与所选下单单号所属供货明细一致，否则会产生错位/孤儿联动数据
         if ord_rec.item_id != item.id:
             raise HTTPException(status_code=400, detail="到货明细与所选下单单号的物资不一致")
@@ -629,6 +610,31 @@ async def _shipment_check_purchase_item(
     return _pc_no
 
 
+def _resolve_fulfillment_plan(payload: schemas.SupplyShipmentCreate, kind: str) -> Optional[str]:
+    """v7 履约方式三态：pending / purchase / stock（到货行为 None）。
+
+    - 不传按推导：选采购明细 → purchase；fulfillment=stock → stock；否则 pending；
+    - purchase 必须真有采购明细；pending 不能带采购明细；stock 必须用库存方式。
+    """
+    if kind != "order":
+        return None
+    pids = payload.purchase_item_ids or ([payload.purchase_item_id] if payload.purchase_item_id else [])
+    fp: Optional[str] = payload.fulfillment_plan
+    if fp is None:
+        fp = FULFILLMENT_PURCHASE if pids else (
+            FULFILLMENT_STOCK if payload.fulfillment == FULFILLMENT_STOCK else FULFILLMENT_PENDING)
+    if fp == FULFILLMENT_PURCHASE and not pids:
+        raise HTTPException(
+            status_code=400,
+            detail="采购供货必须先选择同物料的采购明细；暂不采购请选择「待定」，先建需求后补采购",
+        )
+    if fp == FULFILLMENT_PENDING and pids:
+        raise HTTPException(status_code=400, detail="已选择采购明细，履约方式不能是「待定」")
+    if fp == FULFILLMENT_STOCK and payload.fulfillment != FULFILLMENT_STOCK:
+        raise HTTPException(status_code=400, detail="库存销售的履约方式必须是「库存销售」")
+    return fp
+
+
 @router.post("/{cid}/shipments", response_model=schemas.SupplyShipmentRead, summary="下单/到货跟踪")
 async def create_shipment(
     cid: int,
@@ -687,6 +693,8 @@ async def create_shipment(
     #    故**不再** pop；联动时下方写③ 还会把它一并写入 PurchaseOrder.expected_date。
     data.pop("purchase_item_id", None)
     data.pop("purchase_item_ids", None)
+    # ---------- v7：履约方式三态 ----------
+    data["fulfillment_plan"] = _resolve_fulfillment_plan(payload, kind)
     # ---------- 序列号校验（选填）----------
     data["serial_numbers"] = _shipment_check_serials(payload)
     # 用上方归一化后的 kind 覆盖原始值：全函数的分支判断都基于局部变量 kind
@@ -804,6 +812,195 @@ async def sync_shipment_attachments_to_purchase(
             copied += 1
     await db.commit()
     return {"synced": copied}
+
+
+@router.get("/{cid}/stock-arrival-candidates", response_model=List[schemas.StockArrivalCandidate],
+            dependencies=[Depends(make_contract_dep("supply:read"))])
+async def list_stock_arrival_candidates(
+    cid: int, order_id: int, db: AsyncSession = Depends(get_db),
+):
+    """该供货下单可选的实物码：同物料、在库、供货合同为空（含仓库名）。"""
+    order = await db.get(models.SupplyShipment, int(order_id))
+    if order is None or order.contract_id != cid or (order.kind or "") != "order":
+        raise HTTPException(404, "供货下单不存在")
+    item = await db.get(models.SupplyItem, order.item_id)
+    if item is None:
+        raise HTTPException(400, "供货明细不存在")
+    whs = {w.id: w.name for w in (await db.execute(select(models.Warehouse))).scalars().all()}
+    rows = (await db.execute(
+        select(models.InventoryAsset)
+        .where(
+            models.InventoryAsset.material_id == int(item.material_id),
+            models.InventoryAsset.status == ASSET_IN_STOCK,
+            models.InventoryAsset.contract_id.is_(None),
+        )
+        .order_by(models.InventoryAsset.id.desc())
+        .limit(500)
+    )).scalars().all()
+    return [schemas.StockArrivalCandidate(
+        id=int(a.id), asset_code=a.asset_code,
+        warehouse_id=int(a.warehouse_id) if a.warehouse_id else None,
+        warehouse_name=whs.get(int(a.warehouse_id)) if a.warehouse_id else None,
+        vendor_serial=a.vendor_serial, inbound_at=a.inbound_at,
+        unit_cost=float(a.unit_cost or 0),
+    ) for a in rows]
+
+
+@router.get("/{cid}/stock-arrival-info", response_model=schemas.StockArrivalInfo,
+            dependencies=[Depends(make_contract_dep("supply:read"))])
+async def stock_arrival_info(cid: int, order_id: int, db: AsyncSession = Depends(get_db)):
+    """从库存到货信息：物料跟踪方式、剩余未到货量、各仓可用量（扣预留）。"""
+    order = await db.get(models.SupplyShipment, int(order_id))
+    if order is None or order.contract_id != cid or (order.kind or "") != "order":
+        raise HTTPException(404, "供货下单不存在")
+    item = await db.get(models.SupplyItem, order.item_id)
+    mat = await db.get(models.Material, item.material_id) if item else None
+    if item is None or mat is None:
+        raise HTTPException(400, "供货明细/物资不存在")
+    arrived = await db.scalar(
+        select(func.coalesce(func.sum(models.SupplyShipment.qty), 0)).where(
+            models.SupplyShipment.parent_shipment_id == order.id,
+            models.SupplyShipment.kind == "arrive",
+            models.SupplyShipment.voided_at.is_(None),
+        )
+    )
+    remaining = max(0.0, float(order.qty or 0) - float(arrived or 0))
+    whs = (await db.execute(select(models.Warehouse).order_by(models.Warehouse.id))).scalars().all()
+    opts = []
+    if (mat.tracking_mode or "quantity") != "serial":
+        for w in whs:
+            if (w.owner_type or "") != models.OWNER_SELF:
+                continue
+            bal = await stock_reservation.balance_qty(db, int(mat.id), int(w.id))
+            res = await stock_reservation.reserved_qty(db, int(mat.id), int(w.id))
+            if bal <= 0:
+                continue
+            opts.append(schemas.StockArrivalWarehouseOption(
+                warehouse_id=int(w.id), warehouse_name=w.name,
+                qty=float(bal), reserved=float(res), available=float(bal - res),
+            ))
+    return schemas.StockArrivalInfo(
+        material_id=int(mat.id), material_name=mat.name,
+        tracking_mode=mat.tracking_mode, remaining=remaining, warehouses=opts,
+    )
+
+
+@router.get("/{cid}/sku-conversions", response_model=List[schemas.SkuConversionRead],
+            dependencies=[Depends(make_contract_dep("supply:read"))])
+async def list_sku_conversions(cid: int, db: AsyncSession = Depends(get_db)):
+    return (await db.execute(
+        select(models.SupplySkuConversion)
+        .where(models.SupplySkuConversion.contract_id == cid)
+        .order_by(models.SupplySkuConversion.id.desc())
+        .limit(200)
+    )).scalars().all()
+
+
+@router.get("/{cid}/sku-conversions/preview", response_model=schemas.SkuConversionPreview,
+            dependencies=[Depends(make_contract_dep("supply:read"))])
+async def preview_sku_conversion(
+    cid: int, from_item_id: int, to_item_id: int, qty: float,
+    db: AsyncSession = Depends(get_db),
+):
+    contract = await db.get(models.SupplyContract, cid)
+    f_it = await db.get(models.SupplyItem, int(from_item_id))
+    t_it = await db.get(models.SupplyItem, int(to_item_id))
+    if contract is None or f_it is None or t_it is None:
+        raise HTTPException(404, "合同或明细不存在")
+    return await supply_sku_conversion.preview_convert(
+        db, contract=contract, from_item=f_it, to_item=t_it, qty=qty,
+    )
+
+
+@router.post("/{cid}/sku-conversions/{rid}/void", response_model=schemas.SkuConversionRead,
+             summary="作废同合同 SKU 转换（反向组装 + 到货回退）")
+async def void_sku_conversion(
+    cid: int, rid: int, payload: schemas.VoidRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+):
+    if not has_permission(current_user, "warehouse:post"):
+        raise HTTPException(403, "作废转换需要仓库过账权限（warehouse:post）")
+    contract = await db.get(models.SupplyContract, cid)
+    if contract is None:
+        raise HTTPException(404, "供货合同不存在")
+    rec = await db.scalar(
+        select(models.SupplySkuConversion).where(
+            models.SupplySkuConversion.id == int(rid),
+            models.SupplySkuConversion.contract_id == cid,
+        ).with_for_update()
+    )
+    if rec is None:
+        raise HTTPException(404, "转换记录不存在")
+    await supply_sku_conversion.void_conversion(
+        db, contract=contract, rec=rec, reason=payload.reason,
+        user_id=int(current_user.id),
+    )
+    await db.commit()
+    await db.refresh(rec)
+    return rec
+
+
+@router.post("/{cid}/sku-conversions", response_model=schemas.SkuConversionRead,
+             summary="同合同 SKU 转换（v7 P4）")
+async def create_sku_conversion(
+    cid: int, payload: schemas.SkuConversionCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+):
+    """子件已到货 → 仓库组装 → 成品到货；仅限同一份供货合同。"""
+    if not has_permission(current_user, "warehouse:post"):
+        raise HTTPException(403, "同合同转换需要仓库过账权限（warehouse:post）")
+    contract = await db.get(models.SupplyContract, cid)
+    if contract is None:
+        raise HTTPException(404, "供货合同不存在")
+    f_it = await db.get(models.SupplyItem, int(payload.from_item_id))
+    t_it = await db.get(models.SupplyItem, int(payload.to_item_id))
+    if f_it is None or t_it is None:
+        raise HTTPException(400, "子件/成品明细不存在")
+    rec = await supply_sku_conversion.convert(
+        db, contract=contract, from_item=f_it, to_item=t_it, qty=payload.qty,
+        asset_ids=payload.asset_ids, warehouse_id=int(payload.warehouse_id),
+        arrival_date=payload.arrival_date, user_id=int(current_user.id),
+        remark=payload.remark,
+    )
+    await db.commit()
+    await db.refresh(rec)
+    return rec
+
+
+@router.post("/{cid}/stock-arrivals", response_model=schemas.SupplyShipmentRead,
+             summary="从库存确认供货到货（v7 P2）")
+async def create_stock_arrival_endpoint(
+    cid: int,
+    payload: schemas.StockArrivalCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+):
+    """选同物料、在库、未分配的实物码 → 生成供货到货并绑定合同（不产生库存移动）。"""
+    contract = await db.get(models.SupplyContract, cid)
+    if contract is None:
+        raise HTTPException(404, "供货合同不存在")
+    order = await db.scalar(
+        select(models.SupplyShipment).where(
+            models.SupplyShipment.id == int(payload.order_id),
+            models.SupplyShipment.contract_id == cid,
+        ).with_for_update()
+    )
+    if order is None:
+        raise HTTPException(404, "供货下单不存在")
+    item = await db.get(models.SupplyItem, order.item_id)
+    if item is None or item.contract_id != cid:
+        raise HTTPException(400, "供货下单的明细不属于本合同")
+    ship = await supply_stock_arrival.create_stock_arrival(
+        db, contract=contract, item=item, order=order,
+        asset_ids=payload.asset_ids,
+        qty=(Decimal(str(payload.qty)) if payload.qty is not None else None),
+        arrival_date=payload.arrival_date,
+        warehouse_id=int(payload.warehouse_id), user_id=int(current_user.id),
+        remark=payload.remark,
+    )
+    return await _shipment_commit_and_read(db, ship, cid, unmatched=False)
 
 
 @router.get("/{cid}/shipments", response_model=List[schemas.SupplyShipmentRead],
@@ -1155,6 +1352,9 @@ async def delete_shipment(
     # 登记表（R-0229）：显式回收本单的号。已打印的在守卫 0（P0）处已被拒，这里再兜一层
     if ship.shipment_no:
         await release_no(db, ship.shipment_no)
+    if ship.kind == "arrive":
+        # v7 P3：到货删除 → 释放数量物料预留（无预留则 0 行）
+        await stock_reservation.release_shipment(db, ship.id)
     await db.delete(ship)
     await db.commit()
     return ret
@@ -1248,6 +1448,8 @@ async def void_shipment(
     # 守卫 1d（0108）：草稿出库单随源单一起作废；已过账的必须先人工冲销。
     #   到货 → 出库单；下单行本身不生成仓库单据，故只对到货分支校验。
     if ship.kind == "arrive":
+        # v7 P3：到货作废 → 释放该到货的数量预留
+        await stock_reservation.release_shipment(db, sid)
         await links.void_draft_live_doc(db, links.SOURCE_SUPPLY_ARRIVAL, sid, reason=payload.reason)
         await links.assert_no_live_doc(db, links.SOURCE_SUPPLY_ARRIVAL, sid)
         # H2：冲销统一移动单默认不执行；仅显式请求且持有 warehouse:post 才回滚

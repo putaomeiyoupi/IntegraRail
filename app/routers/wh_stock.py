@@ -109,6 +109,26 @@ async def list_stock(
     return out
 
 
+@router.get("/stock/reservations", response_model=List[schemas.StockReservationRead],
+            dependencies=[Depends(_READ)])
+async def list_stock_reservations(
+    material_id: Optional[int] = Query(None),
+    warehouse_id: Optional[int] = Query(None),
+    status: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """v7 P3：库存预留查询（数量物料；一物一码看码绑定）。"""
+    stmt = select(models.StockReservation).order_by(models.StockReservation.id.desc()).limit(limit)
+    if material_id:
+        stmt = stmt.where(models.StockReservation.material_id == int(material_id))
+    if warehouse_id:
+        stmt = stmt.where(models.StockReservation.warehouse_id == int(warehouse_id))
+    if status:
+        stmt = stmt.where(models.StockReservation.status == status)
+    return (await db.execute(stmt)).scalars().all()
+
+
 @router.get("/stock/export", dependencies=[Depends(_READ)])
 async def export_stock(
     warehouse_id: Optional[int] = Query(None),

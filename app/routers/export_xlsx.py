@@ -39,7 +39,7 @@ async def _material_map(db: AsyncSession) -> dict:
     mats = (await db.execute(select(models.Material))).scalars().all()
     # ⚠️ 2026-09-12：不再返回 cate1~4 —— 物资主数据已移除四级分类（见 models/master.py）。
     #    供货导出的分类一律取明细级快照（SupplyItem.cate1~4），物资库不再是分类回退来源。
-    return {m.id: {"code": m.code, "brand": m.brand} for m in mats}
+    return {m.id: {"code": m.code, "brand": m.brand, "unit": m.unit} for m in mats}
 
 
 @router.get("/supply-contracts/{cid}", dependencies=[Depends(make_contract_dep("supply:read"))])

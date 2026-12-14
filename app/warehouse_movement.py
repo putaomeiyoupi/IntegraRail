@@ -158,7 +158,19 @@ async def contracts_of_source(
     row: Any = None
     if order.source_type == "purchase_arrival":
         row = await db.get(models.PurchaseArrival, int(order.source_id))
-        return (int(row.contract_id) if row is not None else None), None
+        if row is None:
+            return None, None
+        # 采购到货只是「采购合同」；**供货合同**要沿「采购下单 → 供货下单」这条外键链取
+        # （`purchase_orders.supply_shipment_id`，v6 反推用的同一条链）。
+        # 取不到就是「备库存货」——不要按物料/机型猜合同（会把流水记到别人的合同上）。
+        sc_id = None
+        if row.purchase_order_id:
+            po = await db.get(models.PurchaseOrder, int(row.purchase_order_id))
+            if po is not None and po.supply_shipment_id:
+                ship = await db.get(models.SupplyShipment, int(po.supply_shipment_id))
+                if ship is not None and ship.voided_at is None:
+                    sc_id = int(ship.contract_id)
+        return int(row.contract_id), sc_id
     if order.source_type == "supply_arrival":
         row = await db.get(models.SupplyShipment, int(order.source_id))
         return None, (int(row.contract_id) if row is not None else None)
@@ -249,6 +261,7 @@ async def consume_serial_assets(
     biz_type: str = "out_assemble",
     purchase_contract_id: Optional[int] = None,
     supply_contract_id: Optional[int] = None,
+    asset_ids: Optional[Sequence[int]] = None,
 ) -> tuple[list[models.InventoryAsset], Decimal]:
     """一物一码耗用的**唯一收口**：扣码 + 扣余额 + 写流水，三件事同事务对齐。
 
@@ -291,6 +304,7 @@ async def consume_serial_assets(
 
     picked = await asset_service.pick_assets_fifo(
         db, material_id=int(material_id), warehouse_id=int(warehouse_id), qty=need,
+        asset_ids=asset_ids,
     )
     out_amount = _q2(sum((Decimal(str(a.unit_cost)) for a in picked), _ZERO))
     new_qty = _q4(cur_qty - need)
@@ -456,6 +470,48 @@ async def _build_order(
     return order, objs, fw, tw
 
 
+async def _source_contract_refs(
+    db: AsyncSession, order: models.WhTransferOrder
+) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    """来源的 (采购合同, 供货合同, 客户)。备库存货后两者为空 —— 不猜。"""
+    pc_id, sc_id = await contracts_of_source(db, order)
+    customer_id = None
+    if sc_id:
+        sc = await db.get(models.SupplyContract, int(sc_id))
+        customer_id = sc.customer_id if sc is not None else None
+    return pc_id, sc_id, customer_id
+
+
+async def _allocate_procurement_assets(
+    db: AsyncSession,
+    *,
+    order: models.WhTransferOrder,
+    item: models.WhTransferItem,
+    tw: models.Warehouse,
+    qty,
+    unit_cost,
+    item_serials,
+    pc_id: Optional[int],
+    sc_id: Optional[int],
+    customer_id: Optional[int],
+) -> None:
+    """采购到货建码：写采购合同 + （合同货才有）供货合同与客户（2026-12-13）。
+
+    v7（2026-12-14）：**建码只写采购合同**；供货合同/客户由供货到货（自动反推或从库存到货）
+    再绑定 —— 绑定只由到货产生，避免“绑了合同但没到货”的码。`sc_id/customer_id` 仅保留
+    形参兼容调用方，本函数不再写入资产。
+    """
+    await asset_service.allocate_assets_for_inbound(
+        db, material_id=item.material_id, warehouse_id=tw.id,
+        location_id=item.to_location_id, qty=qty, unit_cost=unit_cost,
+        doc_type="movement", doc_id=order.id, doc_item_id=item.id,
+        vendor_serials=(item_serials or {}).get(int(item.row_no)),
+        purchase_contract_id=pc_id,
+        supply_contract_id=None,
+        customer_id=None,
+    )
+
+
 async def _post_one_step(
     db: AsyncSession,
     order: models.WhTransferOrder,
@@ -488,6 +544,8 @@ async def _post_one_step(
         )).scalars().all()
     }
     serial_ids = await asset_service.serial_material_ids(db, {int(i.material_id) for i in items})
+    # 合同维度只解析一次：采购合同 + 供货合同 + 客户
+    pc_id, sc_id, sc_customer_id = await _source_contract_refs(db, order)
 
     for it in items:
         qty = _q4(it.qty)
@@ -527,13 +585,10 @@ async def _post_one_step(
         #   只对自有仓建码（客户仓/供应商仓是台账，不是我的实物）；`item_serials` 按 row_no
         #   对应本行写进 vendor_serial（序列号不进码面，见 asset_code.py）。
         if order.movement_type == "procurement" and tw.owner_type == models.OWNER_SELF:
-            pc_id = (await contracts_of_source(db, order))[0]  # 与流水侧同源
-            await asset_service.allocate_assets_for_inbound(
-                db, material_id=it.material_id, warehouse_id=tw.id,
-                location_id=it.to_location_id, qty=qty, unit_cost=unit_cost,
-                doc_type="movement", doc_id=order.id, doc_item_id=it.id,
-                vendor_serials=(item_serials or {}).get(int(it.row_no)),
-                purchase_contract_id=pc_id,
+            await _allocate_procurement_assets(
+                db, order=order, item=it, tw=tw, qty=qty, unit_cost=unit_cost,
+                item_serials=item_serials, pc_id=pc_id, sc_id=sc_id,
+                customer_id=sc_customer_id,
             )
         elif order.movement_type == "transfer" and int(it.material_id) in serial_ids:
             # R-0291 P3：一步式调拨的资产换仓（不建码，只换位置）。

@@ -416,11 +416,15 @@ async def _get_node(db: AsyncSession, node_id: int, what: str = "节点") -> mod
     return n
 
 
-async def _set_subtree_contract(db: AsyncSession, root_id: int, contract_id: int) -> None:
+async def _set_subtree_contract(
+    db: AsyncSession, root_id: int, contract_id: Optional[int]
+) -> None:
     """把以 ``root_id`` 为根的整棵子树的合同统一改为 ``contract_id``（R-0337）。
 
     合同只在树根承载；根改合同时必须级联，否则「子节点与根同合同」这条不变量
     会被一次编辑打破，后续按合同汇总客户/成本时会出现半新半旧。
+    ``contract_id`` 可为 None（2026-12-13 起项目可以没有合同），级联同样是把
+    整棵子树清空 —— 否则会出现「根没合同、子节点还挂着旧合同」的半截状态。
     """
     tree = (
         select(models.ProjectNode.id)

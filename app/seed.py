@@ -86,6 +86,7 @@ from .permissions import (
 # 合同编号统一走业务侧的分配器（与「新建合同」接口完全同源），演示数据不再硬编码 SC-001/PC-001。
 # 无循环依赖：numbering_alloc.py 只依赖 models/numbering，其中没有任何一个 import 本模块。
 from .numbering_alloc import allocate_no
+from .rounding import _exact_total
 from . import warehouse_movement
 from . import warehouse_service
 
@@ -218,6 +219,8 @@ _RESET_TABLES: tuple = (
     "wh_outbound_items",
     # R-0328：疑似重复核实记录。FK 指向 stock_moves（CASCADE），必须**先于**它清
     "stock_overlap_reviews",
+    "supply_sku_conversions",
+    "stock_reservations",
     "stock_moves",
     "stock_balances",
     "warehouse_locations",
@@ -731,6 +734,8 @@ async def _seed_demo_business(db: AsyncSession, admin_id: Optional[int]) -> None
     s_item1 = models.SupplyItem(contract_id=sc.id, material_id=m1.id, name=m1.name, spec=m1.spec, unit=m1.unit, planned_qty=100, unit_price=2000, tax_rate=0.13)
     s_item2 = models.SupplyItem(contract_id=sc.id, material_id=m2.id, name=m2.name, spec=m2.spec, unit=m2.unit, planned_qty=10, unit_price=50000, tax_rate=0.13)
     db.add_all([s_item1, s_item2])
+    await db.flush()
+    sc.signed_amount = _exact_total([s_item1, s_item2])
     await db.commit()
     print(f"已创建演示供货合同 {sc_no}（外部编号 {sc.external_no}）")
 
@@ -746,6 +751,8 @@ async def _seed_demo_business(db: AsyncSession, admin_id: Optional[int]) -> None
     p_item1 = models.PurchaseItem(contract_id=pc.id, material_id=m1.id, name=m1.name, spec=m1.spec, unit=m1.unit, planned_qty=100, unit_price=1500, tax_rate=0.13)
     p_item2 = models.PurchaseItem(contract_id=pc.id, material_id=m2.id, name=m2.name, spec=m2.spec, unit=m2.unit, planned_qty=30, unit_price=42000, tax_rate=0.13)
     db.add_all([p_item1, p_item2])
+    await db.flush()
+    pc.signed_amount = _exact_total([p_item1, p_item2])
     await db.commit()
     print(f"已创建演示采购合同 {pc_no}（外部编号 {pc.external_no}）")
 
@@ -861,7 +868,7 @@ async def _seed_demo_business(db: AsyncSession, admin_id: Optional[int]) -> None
         order_date=_d("2026-02-25"), deliver_to_warehouse_id=wh_cust.id,
         from_warehouse_id=sup_wh_id,
         # P2b/2d：直供单的供货来源；整件采购
-        supply_shipment_id=so3.id, procurement_mode="whole",
+        supply_shipment_id=so3.id,
     )
     db.add(po3); await db.flush()
     p_item2.ordered_qty = Decimal("25")
@@ -925,6 +932,7 @@ async def _seed_demo_business(db: AsyncSession, admin_id: Optional[int]) -> None
         unit=m2.unit, planned_qty=20, unit_price=42000, tax_rate=0.13,
     )
     db.add_all([pi_a, pi_b]); await db.flush()
+    pc2.signed_amount = _exact_total([pi_a, pi_b])
     po_a = models.PurchaseOrder(
         contract_id=pc2.id, item_id=pi_a.id, order_no="PO-004", qty=5,
         order_date=_d("2026-03-02"), deliver_to_warehouse_id=wh_main.id,
@@ -932,19 +940,10 @@ async def _seed_demo_business(db: AsyncSession, admin_id: Optional[int]) -> None
         # P2b 双写：1 供货 → N 采购时，两张采购单**各自**指向同一张供货单
         # （`purchase_orders.supply_shipment_id` 是 N:1，允许多对一）
         supply_shipment_id=so4.id,
-        procurement_mode="whole",  # pi_a 物资 == 供货物资
     )
-    po_b = models.PurchaseOrder(
-        contract_id=pc2.id, item_id=pi_b.id, order_no="PO-005", qty=5,
-        order_date=_d("2026-03-02"), deliver_to_warehouse_id=wh_main.id,
-        from_warehouse_id=sup_wh_id,
-        supply_shipment_id=so4.id,
-        # 这条采购的是**另一种物资**（m2），是演示数据里唯一能体现 component 的样本
-        # （API 路径被 supply.py 的物资一致性校验挡住，只有 seed 能造出来）
-        procurement_mode="component",
-    )
-    db.add_all([po_a, po_b]); await db.flush()
-    pi_a.ordered_qty = Decimal("5"); pi_b.ordered_qty = Decimal("5")
+    db.add(po_a); await db.flush()
+    # v7：联动采购必须同物料，pi_b（另一种物资）不再造组件采购单
+    pi_a.ordered_qty = Decimal("5"); pi_b.ordered_qty = Decimal("0")
 
     # 10) 收付款 + 支付匹配
     db.add(models.SupplyCollection(contract_id=sc.id, collection_no="RC-001", amount=100000, collect_date=_d("2026-03-01"), payer="示例政企客户", method="电汇"))

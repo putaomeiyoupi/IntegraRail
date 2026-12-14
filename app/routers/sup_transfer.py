@@ -11,7 +11,7 @@ from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
-from .. import models, schemas, number_checks
+from .. import asset_service, models, schemas, number_checks, stock_reservation
 from ..doc_void import mark_voided, revert_accum
 from ..permissions import has_permission
 from ..contract_acl import make_contract_dep
@@ -117,6 +117,14 @@ async def create_transfer(
             {"q": payload.qty, "iid": item.id},
         )
     await db.flush()  # 取 t.id
+    # v7 P3：数量物料移交消耗该供货明细的 active 预留（一物一码由码绑定承担预留）
+    if item is not None:
+        mat = await db.get(models.Material, int(item.material_id))
+        if mat is not None and (mat.tracking_mode or "quantity") != "serial":
+            await stock_reservation.consume_for_transfer(
+                db, t, supply_item_id=int(item.id), material_id=int(item.material_id),
+                warehouse_id=int(payload.from_warehouse_id), qty=payload.qty,
+            )
     # 0108：移交与草稿仓库单据**同一事务**；目标决定生成出库单（客户地址）还是调拨单（我方仓）。
     # 与到货同理：自动化只消灭「漏记」，过账/发出仍由人核对后执行。
     await wh_service.create_movement_from_transfer(db, t, current_user.id)
@@ -181,6 +189,11 @@ async def void_transfer(
                 "该单据没有可冲销的已过账移动单（尚未生成或已作废），"
                 "库存与流水保持不变"
             )
+        else:
+            # 2026-12-13：库存回滚了，码台账也必须回滚（否则码已 delivered、库存却回来了）。
+            await asset_service.revert_assets_on_transfer_void(db, tr)
+            # v7 P3：库存回来了，数量预留恢复为 active（未冲销则保持 consumed）。
+            await stock_reservation.restore_for_transfer(db, int(tr.id))
 
     # 回退对象 = 关联到货单所属明细（create_transfer 累加的正是 ship.item_id）
     ship = await db.get(models.SupplyShipment, tr.shipment_id) if tr.shipment_id else None

@@ -18,7 +18,7 @@ from .master import (  # noqa: F401
 )
 
 from .stock import (  # noqa: F401
-    StockBalance, StockMove, StockOverlapReview,
+    StockBalance, StockMove, StockOverlapReview, StockReservation,
 )
 
 from .docs import (  # noqa: F401
@@ -44,6 +44,7 @@ __all__ = [
     "Warehouse",
     "WarehouseLocation",
     "StockBalance",
+    "StockReservation",
     "StockMove",
     "StockOverlapReview",
     "WhInboundOrder",

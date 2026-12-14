@@ -164,6 +164,35 @@ def build_supply_items_adjust_xlsx(contract, items, mats):
     return _to_bytes(wb)
 
 
+#: 采购明细导出列 = 批量调整模板 / 计价模板的**共同前缀**（模板 = 本列表 + 各自末列）。
+#: ⚠️ 三处必须逐列同名同序：`tests/api/test_pricing_apply_import.py::
+#:    test_purchase_template_equals_export_plus_qty_column` 钉着这条不变量 ——
+#:    增删列只改这里，不要在某个构造函数里单独加（2026-12-13 单位三列就是这么漂的）。
+PURCHASE_ITEM_EXPORT_HEADERS = [
+    "物资编码", "设备名称", "品牌", "型号规格", "单位",
+    "计划量", "单价(不含税)", "税率",
+    "已下单", "未下单", "已到货", "未到货",
+    "已计价数量", "未计价数量", "已付金额", "含税总价",
+]
+
+
+def _purchase_item_export_row(it, mats) -> list:
+    """一行采购明细的导出行（列序与 :data:`PURCHASE_ITEM_EXPORT_HEADERS` 严格对齐）。"""
+    m = mats.get(it.material_id, {})
+    return [
+        m.get("code"),
+        it.name,
+        m.get("brand"),
+        it.spec,
+        it.unit,                       # = 物料码库存单位（终局 A）
+        it.planned_qty, it.unit_price, it.tax_rate,
+        it.ordered_qty, (it.planned_qty or 0) - (it.ordered_qty or 0),
+        it.arrived_qty, (it.ordered_qty or 0) - (it.arrived_qty or 0),
+        it.priced_qty or 0, (it.planned_qty or 0) - (it.priced_qty or 0),
+        it.paid_amount, float(it.line_amount or 0),
+    ]
+
+
 def build_purchase_items_xlsx(contract, items, mats):
     """采购合同物资明细导出（已计价/未计价；以「已付金额」对应供货侧的「已移交/未移交」）。
 
@@ -173,21 +202,8 @@ def build_purchase_items_xlsx(contract, items, mats):
     wb = Workbook()
     ws = wb.active
     ws.title = "采购物资清单"
-    headers = ["物资编码", "设备名称", "品牌", "型号规格", "单位",
-               "计划量", "单价(不含税)", "税率", "已下单", "未下单", "已到货", "未到货", "已计价数量", "未计价数量", "已付金额", "含税总价"]
-    rows = [[
-        mats.get(it.material_id, {}).get("code"),
-        it.name,
-        mats.get(it.material_id, {}).get("brand"),
-        it.spec,
-        it.unit,
-        it.planned_qty, it.unit_price, it.tax_rate,
-        it.ordered_qty, (it.planned_qty or 0) - (it.ordered_qty or 0),
-        it.arrived_qty, (it.ordered_qty or 0) - (it.arrived_qty or 0),
-        it.priced_qty or 0, (it.planned_qty or 0) - (it.priced_qty or 0),
-        it.paid_amount, float(it.line_amount or 0),
-    ] for it in items]
-    _write_sheet(ws, headers, rows)
+    rows = [_purchase_item_export_row(it, mats) for it in items]
+    _write_sheet(ws, PURCHASE_ITEM_EXPORT_HEADERS, rows)
     return _to_bytes(wb)
 
 
@@ -195,25 +211,14 @@ def build_purchase_items_adjust_xlsx(contract, items, mats):
     """采购明细批量调整模板：在采购明细导出列基础上，末列追加「调整后数量」（预填当前计划量）。
 
     ⚠️ 与 build_purchase_items_xlsx 一致：采购已取消四级分类，不含任何分类列。
+    ⚠️ 前缀列必须与导出逐列一致（共享 :data:`PURCHASE_ITEM_EXPORT_HEADERS`）：回导按表头名
+       定位，前缀一旦漂移会出现「列在、值空」的静默错位。
     """
     wb = Workbook()
     ws = wb.active
     ws.title = "采购物资清单(批量调整)"
-    headers = ["物资编码", "设备名称", "品牌", "型号规格", "单位",
-               "计划量", "单价(不含税)", "税率", "已下单", "未下单", "已到货", "未到货", "已计价数量", "未计价数量", "已付金额", "含税总价", "调整后数量"]
-    rows = [[
-        mats.get(it.material_id, {}).get("code"),
-        it.name,
-        mats.get(it.material_id, {}).get("brand"),
-        it.spec,
-        it.unit,
-        it.planned_qty, it.unit_price, it.tax_rate,
-        it.ordered_qty, (it.planned_qty or 0) - (it.ordered_qty or 0),
-        it.arrived_qty, (it.ordered_qty or 0) - (it.arrived_qty or 0),
-        it.priced_qty or 0, (it.planned_qty or 0) - (it.priced_qty or 0),
-        it.paid_amount, float(it.line_amount or 0),
-        it.planned_qty,
-    ] for it in items]
+    headers = PURCHASE_ITEM_EXPORT_HEADERS + ["调整后数量"]
+    rows = [_purchase_item_export_row(it, mats) + [it.planned_qty] for it in items]
     _write_sheet(ws, headers, rows)
     return _to_bytes(wb)
 
@@ -281,21 +286,8 @@ def build_purchase_items_pricing_xlsx(contract, items, mats):
     wb = Workbook()
     ws = wb.active
     ws.title = "采购计价申请导入"
-    headers = ["物资编码", "设备名称", "品牌", "型号规格", "单位",
-               "计划量", "单价(不含税)", "税率", "已下单", "未下单", "已到货", "未到货", "已计价数量", "未计价数量", "已付金额", "含税总价", "本次申请数量"]
-    rows = [[
-        mats.get(it.material_id, {}).get("code"),
-        it.name,
-        mats.get(it.material_id, {}).get("brand"),
-        it.spec,
-        it.unit,
-        it.planned_qty, it.unit_price, it.tax_rate,
-        it.ordered_qty, (it.planned_qty or 0) - (it.ordered_qty or 0),
-        it.arrived_qty, (it.ordered_qty or 0) - (it.arrived_qty or 0),
-        it.priced_qty or 0, (it.planned_qty or 0) - (it.priced_qty or 0),
-        it.paid_amount, float(it.line_amount or 0),
-        _pricing_default_qty(it),
-    ] for it in items]
+    headers = PURCHASE_ITEM_EXPORT_HEADERS + ["本次申请数量"]
+    rows = [_purchase_item_export_row(it, mats) + [_pricing_default_qty(it)] for it in items]
     _write_sheet(ws, headers, rows)
     return _to_bytes(wb)
 

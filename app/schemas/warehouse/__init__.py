@@ -5,7 +5,7 @@
 """
 from .master import (  # noqa: F401
     WarehouseCreate, WarehouseUpdate, WarehouseOptionRead, WarehouseRead,
-    LocationCreate, LocationUpdate, LocationRead, StockBalanceRead,
+    LocationCreate, LocationUpdate, LocationRead, StockBalanceRead, StockReservationRead,
     StockMoveRead,
 )
 
@@ -40,6 +40,7 @@ from .asset import (  # noqa: F401
     OverlapReviewRead, OverlapCandidateRow, OverlapReviewIn, OverlapCandidateOut,
     AssemblyCreate, AssemblyLineRead, AssemblyRead, AssetCostChangeRead,
     AssetDetailRead, AssetDocRef, AssetPeerRef, AssetReprintLogRead,
+    AssetOwnershipParty, AssetOwnershipPreview, AssetOwnershipChange,
     AssemblyAvailability, AssemblyAvailabilityRow, AssemblyBottleneck,
 )
 
@@ -54,6 +55,8 @@ __all__ = [
     "LocationUpdate",
     "LocationRead",
     "StockBalanceRead",
+    "StockReservationRead",
+    "StockReservationRead",
     "StockMoveRead",
     "InboundItemIn",
     "InboundCreate",
@@ -121,6 +124,7 @@ __all__ = [
     "AssemblyRead",
     "AssetCostChangeRead",
     "AssetDetailRead",
+    "AssetOwnershipParty", "AssetOwnershipPreview", "AssetOwnershipChange",
     "AssetDocRef",
     "AssetPeerRef",
     "AssetReprintLogRead",

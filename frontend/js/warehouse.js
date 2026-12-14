@@ -981,6 +981,9 @@
 
   async function openInboundForm(pre) {
     pre = pre || {};
+    if (!S.whs || !S.whs.length) {
+      try { await ensureBase(); } catch (e) { S.whs = S.whs || []; }
+    }
     S.form = {
       kind: 'inbound',
       id: pre.id || null,          // 非空 = 编辑草稿
@@ -1400,6 +1403,12 @@
 
   async function openOutboundForm(pre) {
     pre = pre || {};
+    // ⚠️ 仓库列表必须已加载：空列表时 `initialWhId()` 返回 undefined，
+    //    随后 `stock/materials?warehouse_id=undefined` 会被后端判 422
+    //    「warehouse_id: 必须是整数」—— 用户看到的是一句字段名，而不是「还没有仓库」。
+    if (!S.whs || !S.whs.length) {
+      try { await ensureBase(); } catch (e) { S.whs = S.whs || []; }
+    }
     S.form = {
       kind: 'outbound',
       id: pre.id || null,
@@ -1420,8 +1429,16 @@
   }
 
   async function hydrateOutboundContext() {
-    const w = S.whs.find(x => Number(x.id) === Number(S.form.warehouse_id));
+    const w = (S.whs || []).find(x => Number(x.id) === Number(S.form.warehouse_id));
     S.form.locationEnabled = !!(w && w.location_enabled);
+    // 无仓库（空库或全部停用）：不发明细请求 —— 带 undefined 去请求只会得到
+    // 「warehouse_id: 必须是整数」这种用户读不懂的 422。
+    S.form.noWarehouse = !S.form.warehouse_id;
+    if (S.form.noWarehouse) {
+      S.form.avail = [];
+      S.form.locs = [];
+      return;
+    }
     // 出库排除有启用 BOM 的成品：成品无库存行，应走供货移交（设计 §12 / §14.3）
     S.form.avail = await api('/warehouse/stock/materials?warehouse_id=' + S.form.warehouse_id + '&limit=1000&exclude_kits=true');
     S.form.locs = S.form.locationEnabled
@@ -1429,6 +1446,10 @@
     // R-0263：客户候选（自有仓直发客户时用）。失败不阻断表单 —— 少个下拉不该让人开不了出库单
     if (!global.__whCusts) {
       try { global.__whCusts = await api('/warehouse/options/customers'); } catch (e) { global.__whCusts = []; }
+    }
+    // 销售出库 = 非合同销售：已选客户时预取其执行中合同，用于「合同货请走移交」的提示。
+    if (S.form.biz_type === 'sale_out' && S.form.to_customer_id) {
+      await ensureCustContracts(S.form.to_customer_id);
     }
     // 项目节点候选（仅「项目领用」用得到）。同样失败不阻断表单，但要把原因带进空态。
     if (!global.__whProjNodes) {
@@ -1463,10 +1484,16 @@
         || '项目树为空，请先到「调试管理 → 项目树」建节点';
       return '<option value="">（' + esc(why) + '）</option>';
     }
-    return '<option value="">— 选择项目节点 —</option>' + nodes.map(n =>
-      '<option value="' + n.id + '"' + (Number(sel) === Number(n.id) ? ' selected' : '') + '>' +
-      esc('　'.repeat(Math.max(0, (Number(n.level) || 1) - 1)) + (n.code ? n.code + ' · ' : '') + n.name) +
-      '</option>').join('');
+    // 2026-12-13：项目可以没有合同，但领用出库必须有（成本要按合同归集）。
+    // 无合同项目**保留在列表里但禁用** —— 直接隐藏会让「为什么我的项目不见了」无从回答。
+    return '<option value="">— 选择项目节点 —</option>' + nodes.map(n => {
+      const noContract = !n.contract_id;
+      return '<option value="' + n.id + '"' + (noContract ? ' disabled' : '') +
+        (Number(sel) === Number(n.id) ? ' selected' : '') + '>' +
+        esc('　'.repeat(Math.max(0, (Number(n.level) || 1) - 1)) + (n.code ? n.code + ' · ' : '') + n.name) +
+        (noContract ? '（未关联合同，不能领用）' : '') +
+        '</option>';
+    }).join('');
   }
 
   function availOpts(sel) {
@@ -1497,6 +1524,14 @@
 
   function renderOutboundForm() {
     const f = S.form;
+    if (f.noWarehouse) {
+      openModal('<div class="sec-title">新建出库单</div>' +
+        '<div class="muted u-para u-fs13">还没有可用仓库，无法做出库。<br>' +
+        '请先到「仓库设置」新建一个<b>自有仓</b>（并启用），再回来制单。</div>' +
+        '<div class="d-flex u-row-end u-gap10 u-mt14">' +
+        '<button class="ghost sm" data-act="closeModal">关闭</button></div>', '520px');
+      return;
+    }
     const dis = f.locked ? ' disabled' : '';
     // R-0281：供应商仓按「采购发出量」口径展示，与库存总览的取绝对值 + 标签保持一致
     const _obWh = S.whs.find(x => Number(x.id) === Number(f.warehouse_id));
@@ -1542,9 +1577,10 @@
         ? '<label class="d-flex u-g6 u-aic">项目节点 <select id="ob_node" class="u-w320">' + nodeOpts(f.project_node_id) + '</select></label>'
         : '') +
       '<label class="d-flex u-g6 u-aic">领用人 <input id="ob_rcpt" class="u-w160" value="' + escAttr(f.recipient) + '"></label>' +
-      '<label class="d-flex u-g6 u-aic">客户 <select id="ob_cust" class="u-w200">' + custOpts(f.to_customer_id) + '</select></label>' +
+      '<label class="d-flex u-g6 u-aic">客户 <select id="ob_cust" class="u-w200" data-ev="change" data-act="Warehouse.onObCustomerChange">' + custOpts(f.to_customer_id) + '</select></label>' +
       '<label class="d-flex u-g6 u-aic">收货地址 <input id="ob_addr" class="u-w220" value="' + escAttr(f.delivery_address) + '"></label>' +
       '</div>' +
+      _custContractHint(f) +
       '<div class="d-flex u-g10 u-aic u-mb10"><span class="fx1"></span>' +
       (f.locked ? '' : '<button class="sm ghost" data-act="Warehouse.addObRow">添加明细行</button>') + '</div>' +
       '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>' + (_obIsSup ? '物料（含采购发出量）' : '物料（含可用量）') + '</th><th class="u-w120">数量</th>' +
@@ -1556,6 +1592,39 @@
           '<br><b>选了客户</b> = 卖给/送给该客户：过账时货权转移，同时写客户仓入库（客户处库存与累计交付都会增加）；' +
           '<b>不选客户</b> = 内部领用 / 报废，只减我方库存。' +
           (_obIsSup ? '<br><b>本仓为供应商仓</b>：余额记录「采购发出量」（负数台账）；从本仓出库 = 继续向供应商发出，余额会继续变负，不会被库存不足拦截。' : '')) + '</div>', '1120px');
+  }
+
+  /** 该客户执行中的供货合同（缓存）：销售出库是**非合同销售**，合同货必须走移交。
+   *  只取合同号、不取金额/明细 —— 仓管通常没有 supply:read，提示不该变成数据出口。 */
+  function _custContracts(custId) {
+    return (global.__whCustContracts && global.__whCustContracts[custId]) || [];
+  }
+
+  function _custContractHint(f) {
+    if (f.biz_type !== 'sale_out' || !f.to_customer_id) return '';
+    const list = _custContracts(f.to_customer_id);
+    if (!list.length) return '';
+    const nos = list.map(x => esc(x.contract_no || ('#' + x.id))).join('、');
+    return '<div class="muted u-fs12 u-mb8">该客户有执行中供货合同：<b>' + nos + '</b>。' +
+      '合同货请走「供货合同 → 移交」；<b>销售出库（非合同）</b>不会累计供货移交量、也不进入计价。</div>';
+  }
+
+  async function ensureCustContracts(cid) {
+    if (!cid) return [];
+    if (!global.__whCustContracts) global.__whCustContracts = {};
+    if (!global.__whCustContracts[cid]) {
+      try {
+        global.__whCustContracts[cid] =
+          await api('/warehouse/options/customer-contracts?customer_id=' + cid);
+      } catch (e) { global.__whCustContracts[cid] = []; }
+    }
+    return global.__whCustContracts[cid];
+  }
+
+  async function onObCustomerChange() {
+    collectObRows();
+    await ensureCustContracts(S.form.to_customer_id);
+    renderOutboundForm();
   }
 
   function collectObRows() {
@@ -1666,12 +1735,24 @@
       material_id: r.material_id, qty: Number(r.qty), location_id: r.location_id, remark: r.remark || null,
       asset_ids: (r.asset_ids && r.asset_ids.length) ? r.asset_ids : null,
     }));
-    if (!S.form.warehouse_id) return _obErr('请选择仓库');
+    if (!S.form.warehouse_id) {
+      return _obErr((S.whs && S.whs.length)
+        ? '请选择仓库'
+        : '还没有仓库：请先到「仓库设置」新建一个自有仓（并启用），再做出入库');
+    }
     if (!items.length) return _obErr('至少填写一行明细');
     if (items.some(x => !(x.qty > 0))) return _obErr('明细数量必须大于 0');
     // R-0291 P3-B：项目领用必须选节点（服务端 400 兜底，这里先拦是为了给出可读的原因）
     if (S.form.biz_type === 'project_out' && !S.form.project_node_id) {
       return _obErr('「项目领用」必须选择项目节点 —— 节点带出所属合同与客户，否则货出了账无法归集');
+    }
+    // 合同 = 成本归集依据：项目可以无合同开工，但领用出库必须有（服务端 400 兜底）
+    if (S.form.biz_type === 'project_out' && S.form.project_node_id) {
+      const _node = (global.__whProjNodes || []).find(
+        n => Number(n.id) === Number(S.form.project_node_id));
+      if (_node && !_node.contract_id) {
+        return _obErr('该项目未关联供货合同，无法归集成本：请先到「调试 → 项目树」为项目根补挂合同');
+      }
     }
     // 一物一码行必须逐件指定（后端 _validate_asset_picks 同口径）；数量由选码派生，缺码必然被拒
     const _serialSet = new Set((S.form.avail || [])
@@ -1685,7 +1766,20 @@
     // R-0263：自有仓「销售出库」必须选客户（服务端同口径兜底；这里先拦是为了少一次往返）
     const w = S.whs.find(x => Number(x.id) === Number(S.form.warehouse_id));
     if (S.form.biz_type === 'sale_out' && !S.form.to_customer_id && w && (w.owner_type || 'self') === 'self') {
-      return _obErr('销售出库请选择客户；内部领用请把业务类型改成「项目领用」');
+      return _obErr('销售出库（非合同）请选择客户；内部领用请把业务类型改成「项目领用」');
+    }
+    // 合同货误走销售出库 = 供货移交量与计价永久漏记；这里给一次明确确认（不硬拦：
+    // 同一客户完全可能既买合同货、又买备件，硬拦会把正常业务挡死）。
+    if (S.form.biz_type === 'sale_out' && S.form.to_customer_id) {
+      const cid = S.form.to_customer_id;
+      const list = await ensureCustContracts(cid);
+      if (list.length) {
+        const ok = await confirmOverlay(
+          '该客户有执行中供货合同：' + list.map(x => x.contract_no || ('#' + x.id)).join('、') +
+          '。\n\n合同货请走「供货合同 → 移交」；走销售出库不会累计供货移交量、也不进入计价。\n\n' +
+          '确认按「非合同销售」继续出库？');
+        if (!ok) return;
+      }
     }
     _obErr('');
     try {
@@ -2752,7 +2846,7 @@
       '<td>' + esc(l.asset_code || '（数量）') + '</td>' +
       '<td class="u-tar">' + qn(l.qty) + '</td>' +
       '<td class="u-tar">' + qn(l.amount) + '</td></tr>').join('');
-    openModal('<div class="sec-title">' + esc(o.order_no) + ' · ' + AS_KIND[o.assembly_type] + '</div>' +
+    openModal('<div class="sec-title">' + esc(o.order_no) + ' · ' + esc(o.doc_title || AS_KIND[o.assembly_type]) + '</div>' +
       '<div class="muted u-mb8">' + esc(o.warehouse_name || '—') + ' · ' + esc(o.product_name || '') + ' × ' + qn(o.qty) +
       ' · 投入 ' + qn(o.total_cost) + ' · 差额 ' + qn(o.cost_diff_amount) + '</div>' +
       '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>方向</th><th>物资</th><th>实物码</th>' +
@@ -3209,7 +3303,7 @@
     openSupplierSummary, loadSupplierSummary,
     applyInboundFilter, openInboundForm, openInboundDetail, addIbRow, delIbRow, onIbWarehouseChange, saveInbound,
     editInbound, postInbound, voidInbound, delInbound,
-    applyOutboundFilter, openOutboundForm, openOutboundDetail, editOutbound, addObRow, delObRow, onObWarehouseChange, onObBizChange,
+    applyOutboundFilter, openOutboundForm, openOutboundDetail, editOutbound, addObRow, delObRow, onObWarehouseChange, onObBizChange, onObCustomerChange,
     onObMaterial, pickObAssets, confirmObAssets, cancelObAssets, saveOutbound,
     postOutbound, voidOutbound, delOutbound,
     applyTransferFilter, openTransferDetail, openTransit, openTransferForm, addTrRow, delTrRow,

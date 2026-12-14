@@ -45,9 +45,10 @@ from ..helpers import (
     paginate_rows,
     with_adjuster_name,
 )
-from ..rounding import reconcile_rounding, lock_contract_items, display_line_amount
+from ..rounding import _exact_total, reconcile_rounding, lock_contract_items, display_line_amount
 from ..system_trees import stage_contract_tree_and_leaf, contract_leaf
 from ..number_checks import supply_chain_guard
+from ..unit_consistency import unit_issue
 from ..numbering_alloc import allocate_no, release_no  # 编号分配/回收（S15 下沉；release_no 见 R-0229）
 from ..cate_levels import CATE_FIELDS, CATE_LABELS, cate_key, cate_values
 
@@ -181,11 +182,22 @@ async def create_supply_contract(
     # 尾差对账（A-1 形态 2）：flush 让 Computed line_amount 生成后，末行补差 ±0.01 并写审计
     await db.flush()
     await reconcile_rounding(db, "supply", contract.id, created_by=current.id)
+    # 初始签订金额基线：只在创建时写一次；之后的清单调整只改执行金额（读侧实时算）。
+    _signed_items = (await db.execute(
+        select(models.SupplyItem).where(
+            models.SupplyItem.contract_id == contract.id,
+            models.SupplyItem.deleted_at.is_(None),
+        )
+    )).scalars().all()
+    contract.signed_amount = _exact_total(_signed_items)
     # D-19：合同树同步——同事务暂存「合同/供货合同/{contract_no}」叶，随本 commit 一并提交。
     # ⚠️ 必须放在最终 commit 前且本函数内不提前 commit（allocate_no 行锁互斥约束），
     #     stage 版 flush 若撞唯一约束会把合同创建整个回滚（编号唯一，实际不会撞）。
     await stage_contract_tree_and_leaf(db, "供货合同", contract_no)
     await db.commit()
+    # 创建时还会补写签订金额（一次 UPDATE），必须回读后再出响应：
+    # 否则响应里的 updated_at 是内存值、库内是另一个值，乐观并发首次编辑就 409。
+    await db.refresh(contract)
     read = await build_supply_contract_read(db, contract)
     read.can_write = True  # 本端点要求 supply:write，创建者必然可写
     return read
@@ -446,8 +458,13 @@ async def add_supply_item(
     contract = await db.get(models.SupplyContract, cid)
     if not contract:
         raise HTTPException(status_code=404, detail="供货合同不存在")
-    if not await db.get(models.Material, payload.material_id):
+    mat = await db.get(models.Material, payload.material_id)
+    if not mat:
         raise HTTPException(status_code=400, detail="物资不存在")
+    # 单位口径（终局 A）：行单位必须 = 物料码库存单位（与采购同一判据）
+    issue = unit_issue(payload.unit, mat.unit, side="供货", code=mat.code)
+    if issue:
+        raise HTTPException(status_code=400, detail=issue)
     # 重复明细校验：添加前拦截（供货以『各级分类 + 物资编码』组合唯一判定）
     await _check_supply_item_duplicate(db, cid, payload)
     # 累计列（delivered_qty / arrived_qty 等）为只读，Create 不可指定，新明细恒以 0 出生；
@@ -532,6 +549,12 @@ async def update_supply_item(
             raise HTTPException(status_code=400, detail="物资不存在")
         new_cates = tuple(data.get(f, getattr(item, f)) for f in CATE_FIELDS)
         await _assert_supply_item_unique(db, item.contract_id, new_mid, new_cates)
+    # 单位口径（终局 A）：供货与采购同一判据 —— 写后最终单位必须 = 物料码单位
+    _mat = await db.get(models.Material, data.get("material_id", item.material_id))
+    issue = unit_issue(data.get("unit", item.unit), _mat.unit if _mat else None,
+                       side="供货", code=_mat.code if _mat else None)
+    if issue:
+        raise HTTPException(status_code=400, detail=issue)
     # 计划数量变更时自动记入调整日志
     if "planned_qty" in data and data["planned_qty"] != item.planned_qty:
         db.add(models.SupplyQtyAdjustment(

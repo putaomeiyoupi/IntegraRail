@@ -23,12 +23,12 @@ from decimal import Decimal
 from typing import Optional, Sequence
 
 from .domain_errors import InvalidError, NotFoundError
-from sqlalchemy import select, text
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .asset_code import format_asset_code
 from .models import AssetCodeSeq, InventoryAsset, Material, WhDocAsset
-from .constants import ASSET_IN_STOCK
+from .constants import ASSET_DELIVERED, ASSET_IN_STOCK, DOC_ASSET_DELIVER
 
 
 async def _reserve_seq(db: AsyncSession, n: int) -> int:
@@ -77,9 +77,18 @@ async def allocate_assets_for_inbound(
     doc_item_id: Optional[int] = None,
     inbound_at: Optional[datetime] = None,
     purchase_contract_id: Optional[int] = None,
+    supply_contract_id: Optional[int] = None,
+    customer_id: Optional[int] = None,
     vendor_serials: Optional[Sequence[str]] = None,
 ) -> list[InventoryAsset]:
-    """为一行入库生成 N 个资产；非 serial 物料返回 []。"""
+    """为一行入库生成 N 个资产；非 serial 物料返回 []。
+
+    合同归属（2026-12-13，使用者定调）：
+    - **采购合同**人人都有（`purchase_contract_id`）。
+    - **供货合同**只有「合同货」有：采购下单同时挂了供货下单（v6 联动）⇒ 建码时就写
+      `contract_id` 与 `customer_id`，之后这批码只能走「供货合同 → 移交」；
+      备库存货（无供货下单）留空 = 可自行分配。
+    """
     material = await db.get(Material, int(material_id))
     if material is None:
         raise NotFoundError(f"物料不存在：{material_id}")
@@ -108,7 +117,7 @@ async def allocate_assets_for_inbound(
         )).scalars().all()
         if dup:
             raise InvalidError(
-                "序列号已被其它实物占用：" + "、".join(sorted(set(dup)))
+                "序列号已被其它实物占用：" + "、".join(sorted({x for x in dup if x}))
                 + "（同一物料下序列号必须唯一，请核对是否重复入库）"
             )
 
@@ -133,6 +142,10 @@ async def allocate_assets_for_inbound(
             inbound_doc_id=int(doc_id),
             inbound_at=at,
             inbound_purchase_contract_id=purchase_contract_id,
+            contract_id=supply_contract_id,
+            # 入库时的绑定快照：移交改的是 `contract_id`（当前归属），作废时要按这个还原。
+            allocated_supply_contract_id=supply_contract_id,
+            customer_id=customer_id,
         )
         db.add(a)
         assets.append(a)
@@ -220,7 +233,7 @@ async def sync_vendor_serials_for_doc(
         )).scalars().all()
         if taken:
             raise InvalidError(
-                "序列号已被其它实物占用：" + "、".join(sorted(set(taken)))
+                "序列号已被其它实物占用：" + "、".join(sorted({x for x in taken if x}))
                 + "（同一物料下序列号必须唯一）"
             )
         for a, s in zip(assets, clean):
@@ -281,8 +294,30 @@ async def serial_material_ids(db: AsyncSession, material_ids: set[int]) -> set[i
     return {int(x) for x in rows}
 
 
+async def assert_asset_has_supply_arrival(db: AsyncSession, asset: InventoryAsset) -> None:
+    """v7 不变量：绑了供货合同的码，必须能查到一条供货到货关联。
+
+    历史数据（v7 前建码即绑定）可能没有这条关联；制单/移交时直接拒绝，逼出盘点与补录，
+    避免“码说属于合同、供货台账却没到货”的悬浮。
+    """
+    if asset.contract_id is None:
+        return
+    hit = await db.scalar(
+        select(WhDocAsset.id).where(
+            WhDocAsset.asset_id == int(asset.id),
+            WhDocAsset.doc_type == "supply_arrival",
+        ).limit(1)
+    )
+    if hit is None:
+        raise InvalidError(
+            f"实物码 {asset.asset_code} 已归属供货合同 #{asset.contract_id}，"
+            "但查不到供货到货记录（历史数据）；请先补确认到货或解除归属后再操作"
+        )
+
+
 async def pick_assets_fifo(
     db: AsyncSession, *, material_id: int, warehouse_id: int, qty,
+    contract_id: Optional[int] = None, asset_ids: Optional[Sequence[int]] = None,
 ) -> list[InventoryAsset]:
     """内部转移按 **FIFO** 选件（R-0291 P3）。
 
@@ -297,6 +332,12 @@ async def pick_assets_fifo(
             InventoryAsset.material_id == int(material_id),
             InventoryAsset.warehouse_id == int(warehouse_id),
             InventoryAsset.status == ASSET_IN_STOCK,
+            # 指定合同时：只能选「未分配」或「本合同的」件 —— 别把别人合同的货发走
+            *([or_(InventoryAsset.contract_id.is_(None),
+                   InventoryAsset.contract_id == int(contract_id))]
+              if contract_id is not None else []),
+            *([InventoryAsset.id.in_([int(x) for x in asset_ids])]
+              if asset_ids else []),
         )
         .order_by(InventoryAsset.inbound_at, InventoryAsset.id)
         .limit(n)
@@ -339,3 +380,114 @@ async def assets_of_doc_item(
     if status:
         stmt = stmt.where(InventoryAsset.status == status)
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def advance_assets_on_transfer(
+    db: AsyncSession,
+    transfer,
+    *,
+    material_id: int,
+    from_warehouse_id: int,
+    to_warehouse_id: int,
+    contract_id: int,
+    customer_id: Optional[int],
+) -> int:
+    """移交（供货 → 客户仓）时同步实物码台账（2026-12-13）。
+
+    此前移交只写移交记录表（`transfer_records`）与库存移动单，实物码仍显示
+    「在库（`in_stock`）」、所在仓还是发货仓 —— 数量账对了、码台账没跟上。
+
+    选件规则：
+    - 移交单带序列号（`serial_numbers`）⇒ 按厂商序列号精确匹配（必须全部命中）；
+    - 未带序列号 ⇒ 按入库先后 FIFO 代选（内部/整批移交没有「为什么是这台」的语义，
+      与一步式调拨同口径，见 `pick_assets_fifo`）。
+
+    合同货与备库存货都适用：`contract_id` 写成移交所属供货合同；
+    作废时按 `allocated_supply_contract_id`（入库绑定快照）还原，不会把备库存货永久绑死。
+    """
+    material = await db.get(Material, int(material_id))
+    if material is None or (material.tracking_mode or "quantity") != "serial":
+        return 0
+
+    n = int(transfer.qty)
+    serials = [s.strip() for s in (transfer.serial_numbers or "").splitlines() if s.strip()]
+    if serials:
+        rows = list((await db.execute(
+            select(InventoryAsset)
+            .where(
+                InventoryAsset.material_id == int(material_id),
+                InventoryAsset.warehouse_id == int(from_warehouse_id),
+                InventoryAsset.status == ASSET_IN_STOCK,
+                InventoryAsset.vendor_serial.in_(serials),
+                or_(InventoryAsset.contract_id.is_(None),
+                    InventoryAsset.contract_id == int(contract_id)),
+            )
+            .with_for_update()
+        )).scalars().all())
+        if len(rows) != n or len({a.vendor_serial for a in rows}) != len(serials):
+            raise InvalidError(
+                f"移交序列号与源仓实物不匹配：需 {n} 件、填了 {len(serials)} 个序列号，"
+                f"源仓命中 {len(rows)} 件（请核对是否已入库、是否填错序列号，"
+                "或该码归属了另一份供货合同）"
+            )
+    else:
+        rows = await pick_assets_fifo(
+            db, material_id=int(material_id), warehouse_id=int(from_warehouse_id), qty=n,
+            contract_id=int(contract_id),
+        )
+
+    # v7 不变量：合同货必须有供货到货记录；历史“绑而无到货”的码在这里被拦住
+    for a in rows:
+        await assert_asset_has_supply_arrival(db, a)
+
+    now = datetime.now(timezone.utc)
+    for a in rows:
+        a.status = ASSET_DELIVERED
+        a.warehouse_id = int(to_warehouse_id)
+        a.location_id = None
+        a.customer_id = customer_id
+        a.contract_id = int(contract_id)
+        a.outbound_doc_type = "transfer_record"
+        a.outbound_doc_id = int(transfer.id)
+        a.outbound_at = now
+        db.add(WhDocAsset(
+            doc_type="transfer_record", doc_id=int(transfer.id), doc_item_id=None,
+            asset_id=int(a.id), role=DOC_ASSET_DELIVER,
+        ))
+    await db.flush()
+    return len(rows)
+
+
+async def revert_assets_on_transfer_void(db: AsyncSession, transfer) -> int:
+    """作废移交且**已冲销库存**时，把实物码还原到发货前（2026-12-13）。
+
+    只还原由本移交单交付的码；`contract_id` 回退到入库绑定快照
+    （`allocated_supply_contract_id`），备库存货因此重新变为「可分配」。
+    """
+    rows = list((await db.execute(
+        select(InventoryAsset)
+        .where(
+            InventoryAsset.outbound_doc_type == "transfer_record",
+            InventoryAsset.outbound_doc_id == int(transfer.id),
+        )
+        .with_for_update()
+    )).scalars().all())
+    for a in rows:
+        a.status = ASSET_IN_STOCK
+        a.warehouse_id = int(transfer.from_warehouse_id)
+        a.location_id = None
+        a.customer_id = None
+        a.contract_id = a.allocated_supply_contract_id
+        a.outbound_doc_type = None
+        a.outbound_doc_id = None
+        a.outbound_at = None
+    if rows:
+        await db.execute(
+            delete(WhDocAsset).where(
+                WhDocAsset.doc_type == "transfer_record",
+                WhDocAsset.doc_id == int(transfer.id),
+                WhDocAsset.role == DOC_ASSET_DELIVER,
+            )
+        )
+    await db.flush()
+    return len(rows)

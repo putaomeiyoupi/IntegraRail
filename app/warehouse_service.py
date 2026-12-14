@@ -25,7 +25,7 @@ from .domain_errors import InvalidError, NotFoundError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import models
+from . import asset_service, models
 from .constants import TRANSFER_VOID
 from . import warehouse_bom as bom
 from . import warehouse_links as links
@@ -240,6 +240,7 @@ async def create_movement_from_purchase_arrival(
     if not from_wh_id:
         from_wh_id = await _supplier_warehouse(db, supplier_id)
 
+    # 数量 = 物料码库存单位（终局 A：行单位已强制 = 物料单位，无第二套折算口径）。
     qty = _q4(arrival.qty)
     # 到货录入的厂商序列号（选填，行数必须 = qty，由 pur_arrival 的 validate_serials 保证）。
     # 一路传到建码处写入 InventoryAsset.vendor_serial —— 不落移动单，避免第三套真源。
@@ -545,36 +546,6 @@ async def _material_of_transfer(db: AsyncSession, tr: models.TransferRecord) -> 
     return int(s_item.material_id) if s_item is not None else None
 
 
-async def _should_assemble_for_transfer(db, ship, material_id: int) -> bool:
-    """v6：移交是否走「组装」分支，判据是**入库形态**，不是「成品有没有 BOM」。
-
-    - 有自动反推来源（`supply_arrival_sources`）且关联采购模式 = `component`
-      ⇒ 采购到货入的是散件/组件，成品没有单独入库 ⇒ 必须递归耗用组件组装出成品。
-    - 有来源但 `whole`（整件采购成品）⇒ 成品本身已随采购到货入库 ⇒ 走普通
-      delivery。**不能**因为成品有 BOM 就组装，否则组件库存被凭空重复耗用
-      （v5 §7.5 点名的成本链断点）。
-    - 无来源（纯供货手工录入 / 库存销售）⇒ 没有采购形态可判，沿用
-      `material_has_bom` 的旧口径，保持兼容。
-    """
-    if ship is None:
-        return await bom.material_has_bom(db, material_id)
-    src = await db.scalar(
-        select(models.SupplyArrivalSource.id).where(
-            models.SupplyArrivalSource.supply_shipment_id == ship.id
-        ).limit(1)
-    )
-    if src is None:
-        return await bom.material_has_bom(db, material_id)
-    order_ship_id = ship.parent_shipment_id or ship.id
-    modes = (await db.execute(
-        select(models.PurchaseOrder.procurement_mode).where(
-            models.PurchaseOrder.supply_shipment_id == order_ship_id,
-            models.PurchaseOrder.voided_at.is_(None),
-        ).distinct()
-    )).scalars().all()
-    return any(m == "component" for m in modes)
-
-
 async def _assert_product_stock_for_transfer(
     db: AsyncSession, *, warehouse_id: int, material_id: int, qty,
 ) -> None:
@@ -650,17 +621,6 @@ async def create_movement_from_transfer(
     await assert_supply_customer_warehouse(db, contract, tw)
 
     qty = _q4(tr.qty)
-    if await _should_assemble_for_transfer(db, ship, int(material_id)):
-        # 🔴 2026-12-03（R-0291 P4，用户定调）：**废弃移交时现场组装**。
-        #   原逻辑：成品不落库存 → 递归耗用组件 → 现场组装出 A → 直接发客户。
-        #   问题：a 从未以实物存在于库存，因此没有码、不能盘点、无法回答「这台用了哪些零件」。
-        #   新规则：成品必须先组装（有码/有数量），移交直接发库存。
-        #   ⚠️ 但**库存里已有成品时必须放行** —— 否则组出来的成品永远发不出去
-        #   （2026-12-03 e2e 抓到：无条件 raise 会把正常路径也拦死）。
-        await _assert_product_stock_for_transfer(
-            db, warehouse_id=int(tr.from_warehouse_id),
-            material_id=int(material_id), qty=qty,
-        )
     # 统一走普通 delivery：从库存发（有成品就发成品，没有成品已在上面拒绝）
     mv = await movement.create_movement(
         db, movement_type="delivery", mode="one_step",
@@ -672,6 +632,13 @@ async def create_movement_from_transfer(
     )
     await movement.link_source(
         db, mv, links.SOURCE_TRANSFER_RECORD, tr.id, tr.transfer_no
+    )
+    # 2026-12-13：码台账必须与库存同事务跟进 —— 只减库存不改码，码会一直显示在库/在发货仓。
+    await asset_service.advance_assets_on_transfer(
+        db, tr,
+        material_id=int(material_id), from_warehouse_id=int(tr.from_warehouse_id),
+        to_warehouse_id=int(tr.to_warehouse_id), contract_id=int(tr.contract_id),
+        customer_id=(contract.customer_id if contract is not None else None),
     )
     # P2d-2：匹配表已删，移交后不再回填匹配计数
     await db.flush()

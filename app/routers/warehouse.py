@@ -30,7 +30,7 @@ from fastapi import APIRouter, HTTPException
 from sqlalchemy import delete as sa_delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import models
+from .. import asset_service, models
 from ..constants import ASSET_DELIVERED, ASSET_IN_STOCK, ASSET_SCRAPPED, DOC_DRAFT
 # 出入库计价原语的**唯一实现**在 warehouse_movement：本文件以前各有一份等价副本
 # （`_apply_out` / `_apply_out_supplier` / `_avg_cost` / `_apply_in`），改一处漏一处，
@@ -90,7 +90,10 @@ def _assert_movement_type(value: Optional[str]) -> None:
 
 _WAREHOUSE_TYPE_LABELS = (("main", "主仓"), ("project", "项目仓"), ("temp", "临时仓"))
 _INBOUND_LABELS = (("purchase_in", "采购入库"), ("return_in", "退货入库"), ("other_in", "其他入库"))
-_OUTBOUND_LABELS = (("project_out", "项目领用"), ("sale_out", "销售出库"), ("scrap_out", "报废出库"), ("other_out", "其他出库"))
+# 销售出库 = **非合同销售**（2026-12-13）：合同交付必须走「供货合同 → 移交」，
+# 否则供货移交量与计价会漏（详见 docs/contracts/warehouse-asset.md §10）。
+_OUTBOUND_LABELS = (("project_out", "项目领用"), ("sale_out", "销售出库（非合同）"),
+                     ("scrap_out", "报废出库"), ("other_out", "其他出库"))
 _DOC_STATUS_LABELS = (("draft", "草稿"), ("posted", "已过账"), ("void", "已作废"))
 _TRANSFER_STATUS_LABELS = (("draft", "草稿"), ("shipped", "在途"), ("received", "已接收"), ("void", "已作废"))
 _STOCKTAKE_STATUS_LABELS = (
@@ -577,7 +580,8 @@ async def _apply_outbound_asset_states(
             models.Material.id.in_({int(i.material_id) for i in items}))
     )).scalars().all()}
     node = await db.get(models.ProjectNode, int(order.project_node_id)) if order.project_node_id else None
-    contract = await db.get(models.SupplyContract, int(node.contract_id)) if node else None
+    contract = (await db.get(models.SupplyContract, int(node.contract_id))
+                if node is not None and node.contract_id else None)
     cwh_id = None
     if order.biz_type == "sale_out" and order.to_customer_id:
         cwh = await _customer_default_warehouse(db, int(order.to_customer_id))
@@ -608,6 +612,8 @@ async def _apply_outbound_asset_states(
                 raise HTTPException(409, f"资产 {a.asset_code} 当前状态为 {a.status}，不能出库")
             if a.warehouse_id is None or int(a.warehouse_id) != int(order.warehouse_id):
                 raise HTTPException(409, f"资产 {a.asset_code} 不在本仓，不能过账")
+            # v7 不变量：已绑合同的码必须有供货到货记录（历史“绑而无到货”在出库/领用前拦住）
+            await asset_service.assert_asset_has_supply_arrival(db, a)
             a.outbound_doc_type = "outbound"
             a.outbound_doc_id = int(order.id)
             a.outbound_at = _now()
@@ -623,6 +629,8 @@ async def _apply_outbound_asset_states(
                 elif order.biz_type == "project_out":
                     a.project_node_id = order.project_node_id
                     if node is not None:
+                        # 无合同项目（内部研发/改造/维保）只落项目节点：客户与合同快照留空，
+                        # 这是事实而非缺数据（2026-12-13 解耦）。
                         a.contract_id = node.contract_id
                         a.customer_id = contract.customer_id if contract else None
                     a.warehouse_id = None

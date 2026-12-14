@@ -31,8 +31,10 @@ from sqlalchemy import delete, func, select, text
 from . import models
 from .arrival_reverse import plan_reverse
 from .arrival_reverse import _d as _dec
+from .constants import ASSET_IN_STOCK, DOC_ASSET_DELIVER
 from .doc_void import mark_voided
 from .numbering_alloc import allocate_no
+from . import stock_reservation, warehouse_movement
 from .warehouse_bom import active_edges
 
 _ZERO = Decimal("0")
@@ -147,6 +149,17 @@ async def auto_reverse_supply_arrival(db, purchase_arrival_id: int, user_id: int
             qty_pieces=Decimal(str(s["qty_pieces"])),
             qty_per_snapshot=Decimal(str(s["qty_per_snapshot"])),
         ))
+    # v7：自动到货同样要“绑定 + 挂码”——从来源采购到货的移动单里挑同物料、在库、
+    # 未分配的实物码，绑定到本合同，并挂到这张供货到货单上。
+    await _bind_assets_to_arrival(db, new_ship, s_item, plan, delta)
+    mat = await db.get(models.Material, int(s_item.material_id))
+    if mat is not None and (mat.tracking_mode or "quantity") != "serial":
+        # 数量物料没有码：到货即占用可用量（一物一码由码绑定承担预留）
+        await stock_reservation.reserve(
+            db, material_id=int(s_item.material_id), warehouse_id=int(arr.warehouse_id),
+            supply_item_id=int(s_item.id), supply_shipment_id=int(new_ship.id),
+            qty=delta, user_id=user_id,
+        )
 
     # 完整切换后本函数就是唯一的到货写入点，数量链由这里累加。
     # ⚠️ 在人工入口下线之前不要接线：supply_arrive_guard 会按单据表把额度算满。
@@ -156,6 +169,50 @@ async def auto_reverse_supply_arrival(db, purchase_arrival_id: int, user_id: int
         {"q": delta, "iid": int(s_item.id)},
     )
     return new_ship
+
+
+async def _bind_assets_to_arrival(db, ship, s_item, plan, qty) -> int:
+    """把自动供货到货绑到具体实物码（一物一码）；数量物料没有码则跳过。"""
+    want = int(qty)
+    if want <= 0:
+        return 0
+    taken: set[int] = set()
+    bound = 0
+    cust = await db.get(models.SupplyContract, int(ship.contract_id))
+    customer_id = int(cust.customer_id) if cust is not None else None
+    for s in plan.get("sources", []):
+        if bound >= want:
+            break
+        mv = await warehouse_movement.movement_of_source(
+            db, "purchase_arrival", int(s["purchase_arrival_id"])
+        )
+        if mv is None:
+            continue
+        rows = (await db.execute(
+            select(models.InventoryAsset)
+            .join(models.WhDocAsset, models.WhDocAsset.asset_id == models.InventoryAsset.id)
+            .where(
+                models.WhDocAsset.doc_type == "movement",
+                models.WhDocAsset.doc_id == int(mv.id),
+                models.InventoryAsset.material_id == int(s_item.material_id),
+                models.InventoryAsset.status == ASSET_IN_STOCK,
+                models.InventoryAsset.contract_id.is_(None),
+            )
+            .order_by(models.InventoryAsset.id)
+            .with_for_update()
+        )).scalars().all()
+        for a in rows:
+            if bound >= want or int(a.id) in taken:
+                break
+            a.contract_id = int(ship.contract_id)
+            a.customer_id = customer_id
+            a.allocated_supply_contract_id = int(ship.contract_id)
+            db.add(models.WhDocAsset(
+                doc_type="supply_arrival", doc_id=int(ship.id), doc_item_id=None,
+                asset_id=int(a.id), role=DOC_ASSET_DELIVER,
+            ))
+            taken.add(int(a.id)); bound += 1
+    return bound
 
 
 async def release_sources_for_shipment(db, supply_shipment_id: int) -> int:
@@ -231,6 +288,7 @@ async def rollback_reverse_for_purchase_arrival(
                  "round(CAST(arrived_qty - :q AS NUMERIC), 4) WHERE id = :iid"),
             {"q": ship.qty, "iid": int(ship.item_id)},
         )
+        await stock_reservation.release_shipment(db, int(ship.id))
         await mark_voided(
             db, ship, ship.shipment_no,
             reason=f"来源采购到货作废：{reason}"[:200], actor_id=user_id,

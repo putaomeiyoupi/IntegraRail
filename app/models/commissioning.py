@@ -40,12 +40,15 @@ class ProjectNode(Base):
         default=None, index=True,
     )
     code: Mapped[Optional[str]] = mapped_column(String(50), default=None)  # 外部项目编码（可空）
-    # R-0291 P3-B：所属供货合同（**必填**）。业务前提：有合同才有项目；
-    #   一个项目可对应多个客户（联合体），但只对应一份合同。
-    #   用途：项目领用出库时由节点带出合同 → 合同带出客户 → 资产记快照。
-    contract_id: Mapped[int] = mapped_column(
+    # 所属供货合同（**可选**，2026-12-13 订正）。
+    # ⚠️ 原 R-0291 P3-B 定为 NOT NULL +「有合同才有项目」，但调试对象比合同宽：
+    #   内部研发 / 改造 / 维保 / 框架外试点本来就没有供货合同；强挂会污染合同侧归属与
+    #   客户快照，并让「按项目绑定实物码」在无合同项目上不可用。
+    #   用途不变：项目领用出库时，**有合同**才由节点带出合同 → 客户 → 资产快照；
+    #   无合同只落 `asset.project_node_id`（客户/合同快照留空，这是事实不是缺数据）。
+    contract_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("supply_contracts.id", name="fk_pn_contract", ondelete="RESTRICT"),
-        nullable=False,
+        nullable=True, default=None,
     )
     name: Mapped[str] = mapped_column(String(200), index=True)
     node_type: Mapped[Optional[str]] = mapped_column(String(50), default=None)  # 类型标记(站点/车站…)，自由文本

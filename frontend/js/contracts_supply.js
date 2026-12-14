@@ -114,7 +114,7 @@ function _supRowsHtml(list){
   list.forEach(c=>{
     const canW = (typeof c.can_write === "boolean") ? c.can_write : gw;
     const writeBtns = canW
-      ? `${c.status==="draft"?`<button class="ghost sm" data-act="ContractSupply.editSupplyContract" data-write data-args="${escA(JSON.stringify([(c.id)]))}">编辑</button> `:""}<button class="ghost sm" data-act="ContractSupply.adjustSupplyStatus" data-write data-args="${escA(JSON.stringify([(c.id), ('' + (c.status))]))}">改状态</button> <button class="sm u-btn-bad" data-act="ContractSupply.delSupply" data-write data-args="${escA(JSON.stringify([(c.id)]))}">删除</button>`
+      ? `${c.status==="draft"?`<button class="ghost sm" data-act="ContractSupply.editSupplyContract" data-write data-args="${escA(JSON.stringify([(c.id)]))}">编辑</button> `:""}<button class="ghost sm" data-act="ContractSupply.openSkuConversion" data-write data-args="${escA(JSON.stringify([(c.id)]))}">SKU 转换</button> <button class="ghost sm" data-act="ContractSupply.openSkuConversions" data-args="${escA(JSON.stringify([(c.id)]))}">转换记录</button> <button class="ghost sm" data-act="ContractSupply.adjustSupplyStatus" data-write data-args="${escA(JSON.stringify([(c.id), ('' + (c.status))]))}">改状态</button> <button class="sm u-btn-bad" data-act="ContractSupply.delSupply" data-write data-args="${escA(JSON.stringify([(c.id)]))}">删除</button>`
       : "";
     h+=`<tr><td>${esc(c.contract_no)}</td><td>${esc(c.external_no)||"—"}</td><td>${esc(c.customer_name)}</td><td>${esc(c.sign_date)}</td>
     <td>${statusPill(c.status)}</td><td>${fmtMoney(c.total_amount)}</td>
@@ -531,7 +531,8 @@ async function supplyDetail(id){
       <b>客户</b><span>${esc(c.customer_name)}</span>
       <b>签约日期</b><span>${esc(c.sign_date)}</span>
       <b>状态</b><span>${statusPill(c.status)}</span>
-      <b>合同金额</b><span class="a" id="supTotalAmount">${fmtMoney(c.total_amount)}</span>
+      <b>签订金额</b><span class="a" id="supSignedAmount">${fmtMoney(c.signed_amount)}</span>
+      <b>执行金额</b><span class="a" id="supTotalAmount">${fmtMoney(c.total_amount)}</span>
       <b>合同税率</b><span class="a">${(c.tax_rate*100).toFixed(2)}%</span>
       <b>已下单金额</b><span class="a" id="supOrderedAmount">${fmtMoney(c.ordered_amount)}</span>
       <b>已计价金额</b><span class="a" id="supPricedAmount">${fmtMoney(c.priced_amount)}</span>
@@ -1008,6 +1009,7 @@ function _applySupSummary(c){
   if(!c) return;
   _curSupplyData = c;
   const set=(id,v)=>{const el=document.getElementById(id); if(el) el.textContent=v;};
+  set('supSignedAmount', fmtMoney(c.signed_amount));
   set('supTotalAmount', fmtMoney(c.total_amount));
   set('supOrderedAmount', fmtMoney(c.ordered_amount));
   set('supPricedAmount', fmtMoney(c.priced_amount));
@@ -1097,7 +1099,7 @@ async function supSub(kind,id){
         }
         return '';
       }).join('');
-      h+=`<tr>${tds}<td>${s.voided_at?'':'<button class="ghost sm" data-act="ContractSupply.voidShipment" data-write data-args="'+escA(JSON.stringify([(id), (s.id), 'order']))+'">作废</button> '}<button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['supply', 'order', (id), (s.id)]))}">打印</button> <button class="ghost sm" data-act="ContractSupply.editShipment" data-write data-args="${escA(JSON.stringify([(s.id)]))}">编辑</button> <button class="ghost sm" data-act="ContractSupply.deleteShipment" data-write data-args="${escA(JSON.stringify([(s.id)]))}">删除</button></td></tr>`;
+      h+=`<tr>${tds}<td>${s.voided_at?'':'<button class="ghost sm" data-act="ContractSupply.voidShipment" data-write data-args="'+escA(JSON.stringify([(id), (s.id), 'order']))+'">作废</button> '}${(!s.voided_at && (s.fulfillment_plan==="pending"||s.fulfillment_plan==="stock"))?`<button class="ghost sm" data-act="ContractSupply.openStockArrival" data-write data-args="${escA(JSON.stringify([(id), (s.id)]))}">从库存到货</button> `:''}<button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['supply', 'order', (id), (s.id)]))}">打印</button> <button class="ghost sm" data-act="ContractSupply.editShipment" data-write data-args="${escA(JSON.stringify([(s.id)]))}">编辑</button> <button class="ghost sm" data-act="ContractSupply.deleteShipment" data-write data-args="${escA(JSON.stringify([(s.id)]))}">删除</button></td></tr>`;
     });
     box.innerHTML=h+`</tbody></table></div><div id="sup_pg_orders"></div>`;
     _supPgRender("orders", id, orders.length);
@@ -1549,16 +1551,8 @@ async function newShipment(id, kind){
   ${isArrive?"":`<input id="s_remain_order" type="hidden">
   <div id="s_item_remain_hint" class="muted u-sub-note u-mt4var" ></div>
   <div id="s_remain_order_warn" class="err u-dn"></div>`}
-  ${isArrive?"":`<label for="s_fulfillment">履约方式</label><select id="s_fulfillment" data-act="ContractSupply.onFulfillmentChange" data-ev="change"><option value="purchase">采购供货（需匹配供应商）</option><option value="stock">库存销售（货来自历史采购）</option></select>`}
-  ${isArrive?"":`<div id="s_mode_box" class="u-dn">
-  <label for="s_mode">采购模式</label>
-  <select id="s_mode" data-act="ContractSupply.onModeChange" data-ev="change">
-    <option value="whole">整件采购（按成品下单）</option>
-    <option value="component">按组件采购（按 BOM 拆件）</option>
-  </select>
-  <div class="muted u-sub-note">该成品在物资档案维护了启用的「套装组成」时可选；组件数量由系统按 BOM 用量换算。</div>
-  </div>
-  <div class="field-label">对应采购明细（可多选，支持跨合同）</div>
+  ${isArrive?"":`<label for="s_fulfillment">履约方式</label><select id="s_fulfillment" data-act="ContractSupply.onFulfillmentChange" data-ev="change"><option value="purchase">采购同物料（联动采购下单）</option><option value="pending">待定（先承诺，后定履约）</option><option value="stock">库存销售（从现有库存出）</option></select>`}
+  ${isArrive?"":`<div class="field-label">对应采购明细（同物料，可多选、支持跨合同）</div>
   <div id="s_pitem_list" class="pitem-list u-col-gap"><div class="muted u-sub-note">— 请先选择物资 —</div></div>
   <div id="s_pitem_total" class="muted u-sub-note u-dn"></div>
   <div id="s_pitem_hint" class="muted u-sub-note u-mt4var" ></div>
@@ -1694,31 +1688,27 @@ async function loadPurchaseCandidates(supplyItemId, list, contractId){
   const box=$("#s_pitem_list"); if(!box) return;
   const it=(list||[]).find(x=>x.id==supplyItemId);
   const mat=it?it.material:null;
-  const mode=($("#s_mode")&&$("#s_mode").value)||"whole";
+  const mode="whole";  // v7 P1b：组件换算下线，联动采购只允许同物料
   const empty=(txt)=>{ box.innerHTML=`<div class="muted u-sub-note">${txt}</div>`; };
   if(!mat){ empty("— 该物资未关联物资库（仅供货下单）—"); onPItemToggle(); return; }
   empty("— 加载中… —");
   try{
-    const _modeQ = mode==="component" ? "&mode=component" : "";
-    const arr=await api(`/purchase-contracts/candidate-items?material_id=${mat}&supply_contract_id=${contractId}${_modeQ}&limit=500`);
+    const arr=await api(`/purchase-contracts/candidate-items?material_id=${mat}&supply_contract_id=${contractId}&limit=500`);
     if((arr||[]).length){
       box.innerHTML = arr.map(x=>{
         const uwt = Number(x.unit_price_with_tax||0);
         const cps = Number(x.converted_per_set||0);
-        const extra = mode==="component"
-          ? ` · 1套=${fmt4(x.qty_per)} · 折算 ¥${_fmt2(cps)}/套` : "";
+        const extra = "";
         return `<label class="libtag-ck u-wauto">`+
           `<input type="checkbox" value="${x.purchase_item_id}" data-rem="${x.remaining_qty}"`+
-          ` data-qp="${mode==="component"?x.qty_per:''}" data-mode="${mode}"`+
+          ` data-qp="" data-mode="whole"`+
           ` data-uwt="${uwt}" data-cps="${cps}"`+
           ` data-act="ContractSupply.onPItemToggle" data-ev="change">`+
           `<span>${esc(x.contract_no)} | ${esc(x.name)} | 未下单 ${fmt(x.remaining_qty)}`+
           ` | 含税 ¥${_fmt2(uwt)}/${esc(x.unit||'件')}${extra}</span></label>`;
       }).join("");
     }else{
-      empty(mode==="component"
-        ? "— 无可选组件明细（需先在采购合同维护该组件的明细且未下满）—"
-        : "— 无可选采购明细（已下满或已被匹配）—");
+      empty("— 无可选采购明细（同物料且未下满）—");
     }
   }catch(e){ empty("— 加载失败（仅供货下单）—"); }
   onPItemToggle();
@@ -1736,20 +1726,11 @@ function applyModeBox(){
   box.classList.toggle("u-dn", !show);
   if(!show) sel.value="whole";
 }
-async function syncBomMode(mid){
-  window.__shipBom={mid:+mid||0, children:[]};
-  if(!mid){ applyModeBox(); return; }
-  try{
-    const r=await api(`/materials/${mid}/bom`);
-    // v6/C3：取全部启用后代（含孙件）；采购模式框只关心「有没有后代」，
-    // 候选与每套用量由后端 /candidate-items?mode=component 统一给出。
-    window.__shipBom.children=((r&&r.rows)||[])
-      .filter(x=>Number(x.depth)>=1 && x.is_active!==false && Number(x.qty_per)>0);
-  }catch(e){ console.warn("读取套装组成失败（按整件下单）", e); }
-  const paint=()=>{ applyModeBox(); updateComponentPreview(); };
-  paint();
-  // 弹窗 DOM 可能在本函数返回后才挂载（实测存在）⇒ 下一拍再刷一次
-  if(!$("#s_mode_box")) setTimeout(paint, 0);
+async function syncBomMode(){
+  // v7 P1b：采购模式与 BOM 换算已下线 —— 联动采购只能同物料，不再读 BOM。
+  window.__shipBom={mid:0, children:[]};
+  const box=$("#s_mode_box"); if(box) box.classList.add("u-dn");
+  updateComponentPreview();
 }
 // 切换采购模式：重拉候选（component 走 mode=component）+ 刷新换算预览
 async function onModeChange(){
@@ -1926,11 +1907,7 @@ async function submitShipment(id, kind){
     if(hit){
       $("#s_err").textContent=`本次数量(${q})超过采购明细 #${hit.id} 的未下单数量(${hit.rem})，无法下单`; return;
     }
-    if(!ids.length){
-      // 未选任何采购明细 → 二次确认。
-      // 用 confirmOverlay 而非 confirmDialog：后者会 openModal 覆盖 #modalBody、销毁本表单。
-      if(!(await confirmOverlay("未选择对应的采购合同，确定不选择对应的采购合同下单吗？"))) return;
-    }
+    // 未选采购明细的确认已上移到履约方式（fplan）分支：选「待定」即可，不再重复弹。
   }
   const qv = parseFloat($("#s_qty").value);
   if (!(qv > 0)) { $("#s_err").textContent = "数量必须大于 0"; return; }
@@ -1955,8 +1932,17 @@ async function submitShipment(id, kind){
   //    在该块之后执行。此前写成块内 const，导致选「对应采购合同」下单时抛
   //    `fulfill is not defined`（2026-11-08 核对发现，联动下单整条路径不可用）。
   let fulfill = "purchase";
+  let fplan = "pending";
   if(!isArrive){
-    fulfill = ($("#s_fulfillment")&&$("#s_fulfillment").value)||"purchase";
+    fplan = ($("#s_fulfillment")&&$("#s_fulfillment").value)||"purchase";
+    // 选了采购明细却停在「待定」→ 按采购履约；选了「采购同物料」但没选明细 → 退回待定
+    if(fplan==="pending" && ids.length) fplan = "purchase";
+    if(fplan==="purchase" && !ids.length){
+      if(!(await confirmOverlay("未选择对应的采购合同：将保存为「待定」，之后可再定履约方式。继续吗？"))) return;
+      fplan = "pending";
+    }
+    fulfill = fplan === "stock" ? "stock" : "purchase";
+    body.fulfillment_plan = fplan;
     const toWh = +($("#s_wh")&&$("#s_wh").value||0);
     // 库存销售：目的仓缺省 = 该客户的仓，服务端在客户无仓时补建虚拟仓
     // （2026-11-28 自愈）；采购供货仍需显式选择（我方仓/客户仓是两种不同货权，不能猜）。
@@ -2595,7 +2581,7 @@ let _curCats = [];        // 当前合同的分类树全量（含 parent_id，�
 let _catAddFor = null;    // 分类页「添加子级」当前定位的父节点 {id, level}；id=0 表示顶级
 function openImportSupplyItems(cid){
   openModal(`<div class="sec-title">导入供货明细（Excel）</div>
-    <div class="muted u-fs12 u-mv6-10" >必须包含列：<b>设备名称</b>、<b>型号规格</b>、<b>单位</b>、<b>计划量</b>、<b>单价(不含税)</b>、<b>税率(%)</b>、<b>备注</b>。可选列（位于表格最左侧）：<b>一级分类</b>~<b>${CATE_LEVELS}级分类</b>（填写后随导入同步到该合同的「分类」主数据，仅新增不存在的项；超出 ${CATE_LEVELS} 级的分类列会被<b>直接拒绝并报错</b>，不会静默忽略）。<b>无需填写物资编码</b>——系统会按「设备名称 + 型号规格」自动匹配物资库已有物资并填码。<b>只有全部行都能匹配到唯一物资时才导入</b>；若有未匹配 / 匹配不唯一 / 数值非法，将生成「未匹配物资清单」供补全到物资库后重新导入。<b>同合同下「同一物资 + 同一各级分类组合」视为重复而跳过，分类组合不同的同一物资将作为独立明细导入。</b></div>
+    <div class="muted u-fs12 u-mv6-10" >必须包含列：<b>设备名称</b>、<b>型号规格</b>、<b>单位</b>、<b>计划量</b>、<b>单价(不含税)</b>、<b>税率(%)</b>、<b>备注</b>。<b>「单位」必须与物料码的库存单位一致</b>（采购 / 供货 / 仓储同一口径；不一致的行会被拒绝并提示）。可选列（位于表格最左侧）：<b>一级分类</b>~<b>${CATE_LEVELS}级分类</b>（填写后随导入同步到该合同的「分类」主数据，仅新增不存在的项；超出 ${CATE_LEVELS} 级的分类列会被<b>直接拒绝并报错</b>，不会静默忽略）。<b>无需填写物资编码</b>——系统会按「设备名称 + 型号规格」自动匹配物资库已有物资并填码。<b>只有全部行都能匹配到唯一物资时才导入</b>；若有未匹配 / 匹配不唯一 / 数值非法，将生成「未匹配物资清单」供补全到物资库后重新导入。<b>同合同下「同一物资 + 同一各级分类组合」视为重复而跳过，分类组合不同的同一物资将作为独立明细导入。</b></div>
     <div class="d-flex u-row-mb u-mb10var" >
       <button class="sm" data-act="Common.exportXlsx" data-args="[&quot;/export/supply-items-template&quot;, &quot;供货明细导入模板.xlsx&quot;]">下载导入模板</button>
       <span class="muted u-fs12">（按模板填写后上传）</span>
@@ -2827,8 +2813,212 @@ function editSupItem(itemId){
 }
 
 
+  // ---------------------- v7：从库存确认到货 ----------------------
+  async function openStockArrival(cid, orderId) {
+    let info;
+    try { info = await api(`/supply-contracts/${cid}/stock-arrival-info?order_id=${orderId}`); }
+    catch (e) { return toast(e.message); }
+    window._stkInfo = info;
+    window._stkMode = (info.tracking_mode === "serial") ? "serial" : "quantity";
+    const today = new Date().toISOString().slice(0, 10);
+    if (window._stkMode === "quantity") {
+      const whs = (info.warehouses || []).filter(w => Number(w.available) > 0);
+      if (!whs.length) return toast("没有可用库存：该物料在自有仓无余额或全部被供货预留", false);
+      const opts = whs.map(w => `<option value="${w.warehouse_id}">${esc(w.warehouse_name || ("仓#" + w.warehouse_id))}（可用 ${fmt(w.available)}）</option>`).join("");
+      openModal(`<div class="sec-title">从库存确认到货（数量）</div>
+        <div class="muted u-fs12 u-mb8">该物料按数量记账：确认后占用可用量（库存预留），库存不移动。剩余未到货 ${fmt(info.remaining)}。</div>
+        <label>仓库</label><select id="stk_wh">${opts}</select>
+        <label>到货数量</label><input id="stk_qty" type="number" step="0.0001" min="0" value="${Math.min(Number(info.remaining), Number(whs[0].available))}">
+        <label>到货日期</label><input id="stk_date" type="date" value="${today}">
+        <label>备注</label><input id="stk_remark" maxlength="200" placeholder="选填">
+        <div id="stk_err" class="err"></div>
+        <div class="d-flex u-g10 u-mt14"><span class="fx1"></span>
+          <button class="ghost sm" data-act="Common.closeModal">取消</button>
+          <button class="sm" data-act="ContractSupply.submitStockArrival" data-write
+            data-args="${escA(JSON.stringify([(cid), (orderId)]))}">确认到货</button></div>`, "620px");
+      return;
+    }
+    let cands;
+    try { cands = await api(`/supply-contracts/${cid}/stock-arrival-candidates?order_id=${orderId}`); }
+    catch (e) { return toast(e.message); }
+    if (!cands.length) return toast("没有可选的实物码：需同物料、在库、且供货合同为空", false);
+    window._stkCands = cands;
+    const whs = [...new Map(cands.map(a => [a.warehouse_id, a.warehouse_name || ("仓#" + a.warehouse_id)])).entries()];
+    const whOpts = whs.map(([wid, name]) =>
+      `<option value="${wid}">${esc(name)}（${cands.filter(a => a.warehouse_id === wid).length} 台可选）</option>`).join("");
+    openModal(`<div class="sec-title">从库存确认到货</div>
+      <div class="muted u-fs12 u-mb8">只选「同物料、在库、供货合同为空」的实物码；确认后码绑定本合同，库存不移动。</div>
+      <label>仓库</label><select id="stk_wh" data-act="ContractSupply.renderStockAssets" data-ev="change">${whOpts}</select>
+      <div id="stk_assets" class="u-mt8"></div>
+      <label>到货日期</label><input id="stk_date" type="date" value="${today}">
+      <label>备注</label><input id="stk_remark" maxlength="200" placeholder="选填">
+      <div id="stk_err" class="err"></div>
+      <div class="d-flex u-g10 u-mt14"><span class="fx1"></span>
+        <button class="ghost sm" data-act="Common.closeModal">取消</button>
+        <button class="sm" data-act="ContractSupply.submitStockArrival" data-write
+          data-args="${escA(JSON.stringify([(cid), (orderId)]))}">确认到货</button></div>`, "640px");
+    renderStockAssets();
+  }
+
+  function renderStockAssets() {
+    const box = $("#stk_assets"), sel = $("#stk_wh");
+    if (!box || !sel) return;
+    const wid = Number(sel.value);
+    const rows = (window._stkCands || []).filter(a => Number(a.warehouse_id) === wid);
+    box.innerHTML = `<div class="tbl-scroll"><table class="wide"><thead><tr>
+      <th><input type="checkbox" data-act="ContractSupply.toggleStockAll" data-ev="change"></th>
+      <th>实物码</th><th>厂商序列号</th><th>入库时间</th><th>成本</th></tr></thead><tbody>` +
+      rows.map(a => `<tr><td><input type="checkbox"  value="${a.id}"></td>
+        <td>${esc(a.asset_code)}</td><td>${esc(a.vendor_serial || "—")}</td>
+        <td>${esc(fmtDt(a.inbound_at))}</td><td>${fmtMoney(a.unit_cost)}</td></tr>`).join("") +
+      `</tbody></table></div><div class="muted u-fs12 u-mt4">当前仓可选 ${rows.length} 台。</div>`;
+  }
+
+  function toggleStockAll(ev) {
+    document.querySelectorAll("#stk_assets input[type=checkbox]").forEach(x => { x.checked = ev.target.checked; });
+  }
+
+  async function submitStockArrival(cid, orderId) {
+    const err = $("#stk_err");
+    const wid = Number($("#stk_wh").value);
+    const d = $("#stk_date").value;
+    if (!d) { err.textContent = "请选择到货日期"; return; }
+    let body;
+    if (window._stkMode === "quantity") {
+      const qty = Number($("#stk_qty").value);
+      if (!(qty > 0)) { err.textContent = "请填写到货数量"; return; }
+      body = { order_id: orderId, qty: qty, warehouse_id: wid, arrival_date: d,
+        remark: ($("#stk_remark").value || "").trim() || null };
+    } else {
+      const ids = [...document.querySelectorAll("#stk_assets input[type=checkbox]:checked")].map(x => Number(x.value));
+      if (!ids.length) { err.textContent = "请至少选择一个实物码"; return; }
+      body = { order_id: orderId, asset_ids: ids, warehouse_id: wid, arrival_date: d,
+        remark: ($("#stk_remark").value || "").trim() || null };
+    }
+    try {
+      await api(`/supply-contracts/${cid}/stock-arrivals`, { method: "POST", body: JSON.stringify(body) });
+      toast(window._stkMode === "quantity" ? "已确认到货并占用库存" : "已确认到货并绑定实物码", true);
+      closeModal();
+      supSub("arrivals", cid);
+    } catch (e) { err.textContent = e.message; }
+  }
+
+  // ---------------------- v7 P4：同合同 SKU 转换 ----------------------
+  async function openSkuConversion(cid) {
+    let c;
+    try { c = await api('/supply-contracts/' + cid); } catch (e) { return toast(e.message); }
+    window._skuC = c;
+    const opts = (c.items || []).map(i => `<option value="${i.id}">${esc(i.name || '')} · ${esc(i.spec || '')}（计划 ${fmt(i.planned_qty)} / 已到 ${fmt(i.arrived_qty)}）</option>`).join("");
+    openModal(`<div class="sec-title">同合同 SKU 转换</div>
+      <div class="muted u-fs12 u-mb8">只允许同一份供货合同内：子件已到货 → 仓库组装 → 成品到货；不调签订金额。</div>
+      <label>子件明细（已到货）</label><select id="sku_from" data-act="ContractSupply.loadSkuAssets" data-ev="change">${opts}</select>
+      <label>成品明细（BOM 上层）</label><select id="sku_to" data-act="ContractSupply.loadSkuAssets" data-ev="change">${opts}</select>
+      <label>转换套数</label><input id="sku_qty" type="number" min="1" step="1" value="1" data-act="ContractSupply.loadSkuAssets" data-ev="input">
+      <div id="sku_preview" class="u-mt8 u-fs12"></div>
+      <div id="sku_assets" class="u-mt8"></div>
+      <label>备注</label><input id="sku_remark" maxlength="200" placeholder="选填">
+      <div id="sku_err" class="err"></div>
+      <div class="d-flex u-g10 u-mt14"><span class="fx1"></span>
+        <button class="ghost sm" data-act="Common.closeModal">取消</button>
+        <button class="sm" data-act="ContractSupply.submitSkuConversion" data-write
+          data-args="${escA(JSON.stringify([(cid)]))}">确认转换</button></div>`, "620px");
+    await loadSkuAssets();
+  }
+
+  async function loadSkuAssets() {
+    const box = $('#sku_assets'); if (!box) return;
+    const fromId = Number($('#sku_from').value);
+    const it = (window._skuC.items || []).find(x => Number(x.id) === fromId);
+    if (!it) { box.innerHTML = '<span class="muted">请选择子件</span>'; return; }
+    await previewSkuConversion();
+    box.innerHTML = '<span class="muted">加载中…</span>';
+    try {
+      const assets = await api(`/warehouse/assets?material_id=${it.material_id}&status=in_stock`);
+      const mine = (assets || []).filter(a => Number(a.contract_id) === Number(window._skuC.id));
+      if (!mine.length) { box.innerHTML = '<span class="muted">该子件在本合同下没有在库实物码（需先到货）</span>'; return; }
+      box.innerHTML = `<div class="tbl-scroll"><table class="wide"><thead><tr><th>选</th><th>实物码</th><th>序列号</th><th>仓库</th></tr></thead><tbody>` +
+        mine.map(a => `<tr><td><input type="checkbox"  value="${a.id}"></td>
+          <td>${esc(a.asset_code)}</td><td>${esc(a.vendor_serial || '—')}</td><td>${esc(a.warehouse_name || ('仓#' + a.warehouse_id))}</td></tr>`).join("") +
+        `</tbody></table></div><div class="muted u-fs12 u-mt4">需选数量 = 套数 × BOM 用量（后端校验）。</div>`;
+    } catch (e) { box.innerHTML = '<span class="err">' + esc(e.message) + '</span>'; }
+  }
+
+  async function previewSkuConversion() {
+    const box = $('#sku_preview'); if (!box) return;
+    const cid = window._skuC ? window._skuC.id : 0;
+    const fromId = Number($('#sku_from').value), toId = Number($('#sku_to').value);
+    const qty = Number($('#sku_qty').value);
+    if (!fromId || !toId || !(qty > 0)) { box.innerHTML = ''; window._skuCan = false; return; }
+    box.innerHTML = '<span class="muted">校验中…</span>';
+    try {
+      const p = await api(`/supply-contracts/${cid}/sku-conversions/preview?from_item_id=${fromId}&to_item_id=${toId}&qty=${qty}`);
+      window._skuCan = !!p.can_convert;
+      box.innerHTML = p.can_convert
+        ? `<span class="ok">可转换：需 ${p.required_assets} 个子件实物码</span>`
+        : `<span class="err">不可转换：${esc(p.reason || '')}</span>`;
+    } catch (e) {
+      window._skuCan = false;
+      box.innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+    }
+  }
+
+  async function submitSkuConversion(cid) {
+    const err = $('#sku_err');
+    await previewSkuConversion();
+    if (!window._skuCan) { err.textContent = '请先满足预检条件（同合同/BOM/到货/下单）'; return; }
+    const ids = [...document.querySelectorAll('#sku_assets input[type=checkbox]:checked')].map(x => Number(x.value));
+    if (!ids.length) { err.textContent = '请选择子件实物码'; return; }
+    const first = (await api(`/warehouse/assets/${ids[0]}`)).asset || {};
+    try {
+      await api(`/supply-contracts/${cid}/sku-conversions`, { method: 'POST', body: JSON.stringify({
+        from_item_id: Number($('#sku_from').value), to_item_id: Number($('#sku_to').value),
+        qty: Number($('#sku_qty').value), asset_ids: ids,
+        warehouse_id: Number(first.warehouse_id), arrival_date: new Date().toISOString().slice(0, 10),
+        remark: ($('#sku_remark').value || '').trim() || null,
+      })});
+      toast('同合同转换完成', true);
+      closeModal();
+      supSub('arrivals', cid);
+    } catch (e) { err.textContent = e.message; }
+  }
+
+  async function openSkuConversions(cid) {
+    let rows = [], c;
+    try { [rows, c] = await Promise.all([api(`/supply-contracts/${cid}/sku-conversions`), api('/supply-contracts/' + cid)]); }
+    catch (e) { return toast(e.message); }
+    const names = Object.fromEntries((c.items || []).map(i => [i.id, (i.name || '') + ' ' + (i.spec || '')]));
+    const body = (rows || []).map(r => `<tr>
+      <td>${r.id}</td>
+      <td>${esc(names[r.from_item_id] || ('#' + r.from_item_id))} → ${esc(names[r.to_item_id] || ('#' + r.to_item_id))}</td>
+      <td>${fmt(r.from_qty)} → ${fmt(r.to_qty)}</td>
+      <td>${r.status === 'voided' ? '已作废' : '已完成'}</td>
+      <td>${r.voided_at ? esc(fmtDt(r.voided_at)) : `<input id="sku_vr_${r.id}" maxlength="200" placeholder="作废原因" class="u-w120"> <button class="ghost sm" data-act="ContractSupply.voidSkuConversion" data-write data-args="${escA(JSON.stringify([(cid), r.id]))}">作废</button>`}</td>
+    </tr>`).join('');
+    openModal(`<div class="sec-title">转换记录</div>
+      <div class="tbl-scroll"><table class="wide"><thead><tr><th>#</th><th>子件 → 成品</th><th>数量</th><th>状态</th><th>操作</th></tr></thead><tbody>
+      ${body || '<tr><td colspan="5" class="muted">暂无转换记录</td></tr>'}</tbody></table></div>
+      <div class="d-flex u-mt14"><span class="fx1"></span><button class="ghost sm" data-act="Common.closeModal">关闭</button></div>`, '760px');
+  }
+
+  async function voidSkuConversion(cid, rid) {
+    const el = document.getElementById('sku_vr_' + rid);
+    const reason = (el && el.value || '').trim();
+    if (reason.length < 2) return toast('请填写作废原因（至少 2 个字）', false);
+    try {
+      await api(`/supply-contracts/${cid}/sku-conversions/${rid}/void`, {
+        method: 'POST', body: JSON.stringify({ reason }),
+      });
+      toast('转换已作废（成品出、子件回）', true);
+      await openSkuConversions(cid);
+      supSub('arrivals', cid);
+    } catch (e) { toast(e.message); }
+  }
+
     global.ContractSupply = {
     voidShipment,
+    openSkuConversion, loadSkuAssets, submitSkuConversion, previewSkuConversion,
+    openSkuConversions, voidSkuConversion,
+    openStockArrival, renderStockAssets, toggleStockAll, submitStockArrival,
     openArrivalSources,
     voidTransfer,
     voidCollection,

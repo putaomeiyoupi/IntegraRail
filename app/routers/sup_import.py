@@ -21,6 +21,7 @@ from ..rounding import reconcile_rounding, lock_contract_items
 from ..export_xlsx import build_supply_items_template_xlsx
 from ..number_checks import check_import_numbers, EPS, _r
 from ..cate_levels import MAX_CATE_LEVEL, CATE_FIELDS, CATE_LABELS, cate_values, normalize_cate
+from ..unit_consistency import unit_issue
 
 from .supply import (
     _COL_ALIASES, _OVERFLOW_CATE_ALIASES, _cate_key, _cell,
@@ -149,6 +150,12 @@ async def import_supply_items(cid: int, file_obj: UploadFile = File(..., alias="
             bad = check_import_numbers(qty, price, tax)
             if bad:
                 kind, reason = "bad_value", bad
+        # 单位口径（终局 A）：单位必须 = 物料码库存单位（与采购同一判据）
+        if kind == "valid":
+            assert mat is not None
+            issue = unit_issue(unit, mat.unit, side="供货", code=mat.code)
+            if issue:
+                kind, reason = "bad_value", issue
 
         records.append({
             "ri": ri, "code": code, "name": name, "spec": spec, "unit": unit,

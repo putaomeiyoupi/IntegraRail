@@ -283,7 +283,7 @@ function closePurColFilterPop(){ return _cf.close(); }
 /* ---------- 采购明细 Excel 导入（对齐供货导入） ---------- */
 function openImportPurchaseItems(cid){
   openModal(`<div class="sec-title">导入采购明细（Excel）</div>
-    <div class="muted u-fs12 u-mv6-10" >必须包含列：<b>设备名称</b>、<b>型号规格</b>、<b>单位</b>、<b>计划量</b>、<b>单价(不含税)</b>、<b>税率(%)</b>、<b>备注</b>。系统按「设备名称 + 型号规格」自动匹配物资库并填码；<b>只有全部行都能匹配到唯一物资时才导入</b>；若存在未匹配 / 匹配不唯一 / 数值非法，将生成「未匹配物资清单」供补全后重新导入。<b>同合同下同一物资视为重复而跳过。</b></div>
+    <div class="muted u-fs12 u-mv6-10" >必须包含列：<b>设备名称</b>、<b>型号规格</b>、<b>单位</b>、<b>计划量</b>、<b>单价(不含税)</b>、<b>税率(%)</b>、<b>备注</b>。<b>「单位」必须与物料码的库存单位一致</b>（单位由物料码决定；按箱/托采购请先在物料主数据用整件或 BOM 表达包装），不一致的行会被拒绝。系统按「设备名称 + 型号规格」自动匹配物资库并填码；<b>只有全部行都能匹配到唯一物资时才导入</b>；若存在未匹配 / 匹配不唯一 / 数值非法，将生成「未匹配物资清单」供补全后重新导入。<b>同合同下同一物资视为重复而跳过。</b></div>
     <div class="d-flex u-row-mb u-mb10var" >
       <button class="sm" data-act="Common.exportXlsx" data-args="[&quot;/export/purchase-items-template&quot;, &quot;采购明细导入模板.xlsx&quot;]">下载导入模板</button>
       <span class="muted u-fs12">（按模板填写后上传）</span>
@@ -444,8 +444,9 @@ async function addPurchaseItem(cid, taxRate, itemId){
     <div id="pi_mat_hint" class="combo-hint"></div>
     <label>设备名称</label><input id="pi_name" readonly class="u-fill-muted">
     <label>型号规格</label><input id="pi_spec" readonly class="u-fill-muted">
-    <label>单位</label><input id="pi_unit" readonly class="u-fill-muted">
-    <label>计划量</label><input id="pi_qty" type="number" min="0" step="1" value="${it?it.planned_qty:1}">
+    <label>单位</label><input id="pi_unit" readonly class="u-fill-muted" value="${it?escA(it.unit||""):""}">
+    <div class="muted u-fs12">单位由物料码决定（采购 / 供货 / 仓储同一口径）；如按箱/托采购，请在物料主数据用整件或 BOM 表达包装。</div>
+    <label>计划量</label><input id="pi_qty" type="number" min="0" step="any" value="${it?it.planned_qty:1}">
     <label>不含税单价</label><input id="pi_price" type="number" min="0" step="0.01" value="${it?it.unit_price:0}">
     <label>税率(%)</label><input id="pi_tax" type="number" min="0" step="0.01" value="${it?(it.tax_rate*100).toFixed(2):(taxRate*100).toFixed(2)}">
     <label>备注</label><input id="pi_remark" value="${it?escA(it.remark||""):""}">
@@ -509,7 +510,9 @@ function fillPurFromMat(){
   if(!m) return;
   $("#pi_name").value=m.name||"";
   $("#pi_spec").value=m.spec||"";
-  $("#pi_unit").value=m.unit||"";
+  // 单位 = 物料码库存单位（终局 A）：换物资即换单位，只读展示，不参与提交前的自由编辑
+  const _unitInput=$("#pi_unit");
+  if(_unitInput) _unitInput.value=m.unit||"件";
 }
 async function savePurchaseItem(cid, itemId){
   const it = itemId ? ((_curPurData&&_curPurData.items)||[]).find(x=>x.id===itemId) : null;
@@ -529,7 +532,7 @@ async function savePurchaseItem(cid, itemId){
     material_id:mid,
     name:$("#pi_name").value.trim(),
     spec:$("#pi_spec").value.trim()||null,
-    unit:$("#pi_unit").value.trim()||"件",
+    unit:($("#pi_unit").value.trim())||(m?m.unit:"件"),
     planned_qty:(+$("#pi_qty").value)||0,
     unit_price:(+$("#pi_price").value)||0,
     tax_rate:(+$("#pi_tax").value||0)/100,
@@ -877,7 +880,8 @@ async function purchaseDetail(id){
     <div class="kv-cols u-mt8"><b>合同外部编号</b><span>${esc(c.external_no)||"—"}</span>
       <b>供应商</b><span>${esc(c.supplier_name)}</span>
       <b>签约日期</b><span>${esc(c.sign_date)}</span><b>状态</b><span>${statusPill(c.status)}</span>
-      <b>合同金额</b><span class="a" id="purTotalAmount">${fmtMoney(c.total_amount)}</span>
+      <b>签订金额</b><span class="a" id="purSignedAmount">${fmtMoney(c.signed_amount)}</span>
+      <b>执行金额</b><span class="a" id="purTotalAmount">${fmtMoney(c.total_amount)}</span>
       <b>合同税率</b><span class="a">${(c.tax_rate*100).toFixed(2)}%</span>
       <b>已下单金额</b><span class="a" id="purOrderedAmount">${fmtMoney(c.ordered_amount)}</span>
       <b>已计价金额</b><span class="a" id="purPricedAmount">${fmtMoney(c.priced_amount)}</span>
@@ -931,6 +935,7 @@ function _applyPurSummary(c){
   if(!c) return;
   _curPurData = c;
   const set=(id,v)=>{const el=document.getElementById(id); if(el) el.textContent=v;};
+  set('purSignedAmount', fmtMoney(c.signed_amount));
   set('purTotalAmount', fmtMoney(c.total_amount));
   set('purOrderedAmount', fmtMoney(c.ordered_amount));
   set('purPricedAmount', fmtMoney(c.priced_amount));
@@ -991,7 +996,7 @@ async function purSub(kind,id){
     window._purArrivals=list;  // 缓存供「序列号 查看/编辑」弹窗读取；保持全量
     const pageRows=_purPgSlice("arrivals", list).rows;
     let h=`<button class="sm" data-act="ContractPurchase.newArrival" data-write data-args="${escA(JSON.stringify([(id)]))}">+ 到货</button><table><thead><tr><th>单号</th><th>对应下单单号</th><th>物资编码</th><th>设备名称</th><th>品牌</th><th>规格</th><th>数量</th><th>日期</th><th>供货合同编号</th><th>仓库</th><th>序列号</th><th>仓库单号</th><th>附件</th></tr></thead><tbody>`;
-    pageRows.forEach(a=>{h+=`<tr><td>${esc(a.arrival_no)}${voidTag(a)}</td><td>${esc(a.order_no||'—')}</td><td>${esc(a.material_code||'')}</td><td>${esc((pim[a.item_id]||{}).name||'')}</td><td>${esc((pim[a.item_id]||{}).material_brand||'')}</td><td>${esc((pim[a.item_id]||{}).spec||'')}</td><td>${fmt(a.qty)}</td><td>${esc(a.arrival_date)}</td><td>${esc(a.supply_contract_no||'')}</td><td>${esc(a.warehouse_name||'—')}</td><td>${a.serial_numbers?`<span class="muted u-fs12">已录入</span>`:'<span class="muted u-fs12">—</span>'}<button class="ghost sm u-ml6"  data-act="ContractSupply.editSerials" data-args="${escA(JSON.stringify(['arrival', (id), (a.id)]))}">查看/编辑</button></td><td>${a.voided_at?'':(a.wh_doc_no
+    pageRows.forEach(a=>{h+=`<tr><td>${esc(a.arrival_no)}${voidTag(a)}</td><td>${esc(a.order_no||'—')}</td><td>${esc(a.material_code||'')}</td><td>${esc((pim[a.item_id]||{}).name||'')}</td><td>${esc((pim[a.item_id]||{}).material_brand||'')}</td><td>${esc((pim[a.item_id]||{}).spec||'')}</td><td>${fmt(a.qty)} ${esc(a.unit||'')}</td><td>${esc(a.arrival_date)}</td><td>${esc(a.supply_contract_no||'')}</td><td>${esc(a.warehouse_name||'—')}</td><td>${a.serial_numbers?`<span class="muted u-fs12">已录入</span>`:'<span class="muted u-fs12">—</span>'}<button class="ghost sm u-ml6"  data-act="ContractSupply.editSerials" data-args="${escA(JSON.stringify(['arrival', (id), (a.id)]))}">查看/编辑</button></td><td>${a.voided_at?'':(a.wh_doc_no
           ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', a.wh_doc_id]))}">${esc(a.wh_doc_no)} · ${a.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
           : '<span class="muted u-fs12">—</span> ')
           + `<button class="ghost sm" data-act="ContractPurchase.voidArrival" data-write data-args="${escA(JSON.stringify([(id), (a.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['purchase_arrival', (a.id)]))}">查看/编辑</button></td></tr>`;});
@@ -1279,13 +1284,13 @@ async function newArrival(id){
   // ⚠️ 选定物资后的「下单单号」下拉用的是**按单** remaining
   // （purchase.py::list_orders：order.qty − Σ本单未作废到货），
   // 与 purchase_arrival_guard 的按单校验同口径；两者不要混为一级。
-  const list=(c.items||[]).map(i=>({id:i.id, code:i.material_code||'', name:i.name, spec:i.spec||'',
+  const list=(c.items||[]).map(i=>({id:i.id, code:i.material_code||'', name:i.name, spec:i.spec||'', unit:i.unit||'',
     unarrive: Math.round((Number(i.ordered_qty||0)-Number(i.arrived_qty||0))*10000)/10000}))
     .filter(i=>i.unarrive>1e-9);
   openModal(`<div class="sec-title">采购到货</div>
   <label for="ar_item">物资（按物资编码选择）</label><div class="combo"><input id="ar_item" class="combo-input" autocomplete="off" ${list.length?"":"disabled"}><div id="ar_item_box" class="combo-list"></div></div>
   <label for="ar_order_no">对应下单单号（必选）</label><select id="ar_order_no" data-act="ContractPurchase.onArrOrderChange" data-ev="change" disabled><option>请先选择物资</option></select>
-  <label for="ar_qty">数量</label><input id="ar_qty" type="number" step="0.01">
+  <label for="ar_qty">数量（物料单位）</label><input id="ar_qty" type="number" step="any">
   <label for="ar_date">日期</label>${dateInputHtml({id:"ar_date"})}
   <label for="ar_from_wh">供应商发货仓（源仓，选填）</label><select id="ar_from_wh"><option value="">加载中…</option></select>
   <label for="ar_wh">实际到仓（目的仓，必选）</label><select id="ar_wh"><option value="">加载中…</option></select>
@@ -1302,9 +1307,9 @@ async function newArrival(id){
       ? whOptionsHtml(_sl, whDefaultId(_sl))
       : '<option value="">— 该供应商暂无仓库，保存时自动创建虚拟仓 —</option>'; }
   window.__arrPendingAdd=[];
-  bindEntityCombo("ar_item","ar_item_box",list,"输入物资编码或名称搜索…", (selId)=>{ loadPurchaseArriveOrders(id, selId); }, (m)=>`${esc(m.code||'')} | ${esc(m.name||'')}${m.spec?(' | '+esc(m.spec)):''} | 未到货 ${fmt(m.unarrive)}`);
+  bindEntityCombo("ar_item","ar_item_box",list,"输入物资编码或名称搜索…", (selId)=>{ loadPurchaseArriveOrders(id, selId); }, (m)=>`${esc(m.code||'')} | ${esc(m.name||'')}${m.spec?(' | '+esc(m.spec)):''} | 未到货 ${fmt(m.unarrive)} ${esc(m.unit||'')}`);
   const arItem=$("#ar_item");
-  if(list.length){ const f=list[0]; arItem.value=`${f.code} | ${f.name}${f.spec?(' | '+f.spec):''} | 未到货 ${fmt(f.unarrive)}`; arItem.setAttribute("data-sel", f.id); loadPurchaseArriveOrders(id, f.id); }
+  if(list.length){ const f=list[0]; arItem.value=`${f.code} | ${f.name}${f.spec?(' | '+f.spec):''} | 未到货 ${fmt(f.unarrive)} ${f.unit}`; arItem.setAttribute("data-sel", f.id); loadPurchaseArriveOrders(id, f.id); }
   else { arItem.placeholder = (c.items||[]).length ? "（没有未到货的物资，可能已全部到账）" : "（该合同暂无物资明细）"; }
   // 日期默认填当前日期（按本地时区取，避免 UTC 跨天偏差）
   const _n=new Date();
@@ -1361,7 +1366,7 @@ async function submitArrival(id){const orderNo=$("#ar_order_no")?$("#ar_order_no
   const aOpt=aSel&&aSel.selectedOptions&&aSel.selectedOptions[0];
   const arem=aOpt?parseFloat(aOpt.getAttribute("data-rem")):NaN;
   if(!isNaN(arem)&&!isNaN(qty)&&qty>arem+1e-9){ $("#ar_err").textContent=`本次到货数量(${qty})已超过该下单单号剩余未到货数量(${arem})，无法到货`; return; }
-  // 序列号：选填；填写时非空行数须与到货数量一致，且不得重复
+  // 序列号：选填；填写时非空行数须与到货数量一致（数量即物料单位），且不得重复
   const serEl=$("#ar_serials");
   const serialRaw=serEl?serEl.value.trim():"";
   let serialNumbers="";

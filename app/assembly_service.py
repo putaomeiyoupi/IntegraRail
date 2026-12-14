@@ -25,7 +25,7 @@ from .domain_errors import DomainError, InvalidError, NotFoundError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import asset_service, models, warehouse_bom
+from . import asset_service, models, stock_reservation, warehouse_bom
 from .constants import (
     ASSEMBLY_DRAFT, ASSEMBLY_POSTED,
     ASSET_CONSUMED, ASSET_DISASSEMBLED, ASSET_IN_STOCK,
@@ -54,11 +54,45 @@ async def _direct_components(db: AsyncSession, product_id: int) -> list[tuple[in
     return list(edges.get(int(product_id), []))
 
 
+def _ownership_of(
+    assets: Sequence[models.InventoryAsset], *, action: str,
+    allow_contract: bool = False, contract_id: Optional[int] = None,
+) -> tuple[Optional[int], Optional[int]]:
+    """取一组实物码的归属 (供货合同, 客户)，并要求完全一致（2026-12-14）。
+
+    归属 = 当前 `contract_id` + `customer_id`。不同归属的件**不能**组合装配：
+    一台成品只能有一个最终客户；混装会让交付时无法判断该走哪份合同。
+    拆解同理：拆出来的件只能继承整机的归属。
+    """
+    keys = {(a.contract_id, a.customer_id) for a in assets}
+    if len(keys) > 1:
+        detail = "、".join(
+            f"{a.asset_code}（合同 {a.contract_id or '无'} / 客户 {a.customer_id or '无'}）"
+            for a in assets
+        )
+        raise InvalidError(
+            f"{action}的实物归属不一致，不能混在一起：{detail}。"
+            "请先把归属调整到同一份供货合同（或都为未分配）再操作"
+        )
+    sc_id, cust_id = keys.pop() if keys else (None, None)
+    # v7 B：合同货是已承诺给客户的交付物，普通组装/拆解禁止；同合同 SKU 转换显式放行。
+    if sc_id is not None and not allow_contract:
+        raise InvalidError(
+            f"{action}的实物已归属供货合同 #{sc_id}，合同货不能普通组装/拆解；"
+            "如确需转换，请走同合同 SKU 转换"
+        )
+    if allow_contract and (contract_id is None or sc_id != int(contract_id)):
+        raise InvalidError("同合同转换要求所有实物都属于同一份目标供货合同")
+    return sc_id, cust_id
+
+
 async def assemble(
     db: AsyncSession, *,
     warehouse_id: int, product_material_id: int, qty, user_id: Optional[int],
     remark: Optional[str] = None,
     labor_cost=_ZERO, labor_note: Optional[str] = None,
+    allow_contract: bool = False, contract_id: Optional[int] = None,
+    asset_ids: Optional[Sequence[int]] = None, is_conversion: bool = False,
 ) -> models.AssemblyOrder:
     """组装：消耗组件 → 产出整机（每个产出一枚新码）。"""
     qty = _q4(qty)
@@ -82,6 +116,7 @@ async def assemble(
         assembly_type="assemble", warehouse_id=int(warehouse_id),
         product_material_id=int(product_material_id), qty=qty,
         status=ASSEMBLY_DRAFT, remark=remark,
+        is_conversion=bool(is_conversion),
         labor_cost=_q2(Decimal(str(labor_cost or 0))), labor_note=labor_note,
     )
     db.add(order)
@@ -97,6 +132,12 @@ async def assemble(
         if mat is None:
             raise NotFoundError(f"组件物料不存在：{comp_id}")
         serial = (mat.tracking_mode or "quantity") == "serial"
+        if not serial:
+            avail = await stock_reservation.available_qty(db, int(comp_id), int(warehouse_id))
+            if avail + Decimal("0.0001") < need:
+                raise InvalidError(
+                    f"组件「{mat.name}」可用库存不足：需 {need}，扣除供货预留后仅 {avail}"
+                )
         if serial:
             if need != int(need):
                 raise InvalidError(f"组件「{mat.name}」是一物一码，用量必须是整数（当前 {need}）")
@@ -104,6 +145,7 @@ async def assemble(
             # 此前只把码置 consumed，余额不动 ⇒ 总览/可用量/流水全线失真）。
             picked, amount = await wmv.consume_serial_assets(
                 db, warehouse_id=int(warehouse_id), material_id=int(comp_id), qty=need,
+                asset_ids=asset_ids,
                 doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
                 user_id=user_id, remark=f"组装 {order.order_no} 耗用",
             )
@@ -137,6 +179,10 @@ async def assemble(
             ))
         total_cost += amount
 
+    # 2026-12-14：子件归属必须一致，成品继承该归属（合同 + 客户）。
+    sc_id, cust_id = _ownership_of(
+        consumed_assets, action="组合装配", allow_contract=allow_contract, contract_id=contract_id,
+    )
     # R-0329：成品成本 = Σ组件成本 + 加工费。
     #   加工费按**整单一次**计入，再按产出数量摊到每台 —— 装 2 台花 100 元，每台 +50。
     labor = _q2(Decimal(str(getattr(order, "labor_cost", 0) or 0)))
@@ -157,6 +203,7 @@ async def assemble(
             db, material_id=int(product_material_id), warehouse_id=int(warehouse_id),
             location_id=None, qty=qty, unit_cost=unit_cost_a,
             doc_type="assembly", doc_id=int(order.id), doc_item_id=None,
+            supply_contract_id=sc_id, customer_id=cust_id,
         )
         if not produced:
             raise DomainError("一物一码成品应产出实物码，但未生成——请检查asset_service", 500)
@@ -266,6 +313,8 @@ async def disassemble(
     db.add(order)
     await db.flush()
 
+    # 2026-12-14：多台整机一起拆时归属也必须一致（子件要继承同一个归属）
+    sc_id, cust_id = _ownership_of(assets, action="拆解")
     if serial_product:
         a_cost = _q2(sum((Decimal(str(a.unit_cost)) for a in assets), _ZERO))
     else:
@@ -346,6 +395,10 @@ async def disassemble(
                 ch.parent_asset_id = None
                 ch.warehouse_id = int(warehouse_id)
                 ch.location_id = None
+                # 拆出来的子件继承整机归属；入库绑定快照同步，避免作废/再移交时回退到旧合同
+                ch.contract_id = sc_id
+                ch.customer_id = cust_id
+                ch.allocated_supply_contract_id = sc_id
                 ch.unit_cost = new_cost   # 按当前均价重估，差额进 cost_diff
                 db.add(models.AssemblyLine(
                     order_id=order.id, direction="in", material_id=int(comp_id),
@@ -357,6 +410,7 @@ async def disassemble(
                     db, material_id=int(comp_id), warehouse_id=int(warehouse_id),
                     location_id=None, qty=Decimal(remain), unit_cost=Decimal(str(unit)),
                     doc_type="assembly", doc_id=int(order.id), doc_item_id=None,
+                    supply_contract_id=sc_id, customer_id=cust_id,
                 )
                 for c in created:
                     db.add(models.AssemblyLine(

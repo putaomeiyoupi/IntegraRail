@@ -26,6 +26,7 @@ from ..helpers import (
 )
 from ..rounding import reconcile_rounding, lock_contract_items
 from ..number_checks import purchase_chain_guard
+from ..unit_consistency import unit_issue
 from .supply import _is_dedup_violation, _constraint_name, ITEM_DEDUP_CONSTRAINT_NAMES
 # ⚠️ 刻意**不再**引入 _cate_key / _sync_import_categories：采购已取消四级分类，
 #    导入去重口径收紧为「仅 material_id」，也不再同步分类主数据。
@@ -53,8 +54,13 @@ async def add_purchase_item(
     contract = await db.get(models.PurchaseContract, cid)
     if not contract:
         raise HTTPException(status_code=404, detail="采购合同不存在")
-    if not await db.get(models.Material, payload.material_id):
+    mat = await db.get(models.Material, payload.material_id)
+    if not mat:
         raise HTTPException(status_code=400, detail="物资不存在")
+    # 单位口径（终局 A）：行单位必须 = 物料码库存单位
+    issue = unit_issue(payload.unit, mat.unit, side="采购", code=mat.code)
+    if issue:
+        raise HTTPException(status_code=400, detail=issue)
     # 重复明细校验：添加前拦截（采购仅以『物资编码』唯一判定）
     await _check_purchase_item_duplicate(db, cid, payload)
     item = models.PurchaseItem(contract_id=cid, created_by=current_user.id, **payload.model_dump())
@@ -113,6 +119,14 @@ async def update_purchase_item(
         if not await db.get(models.Material, data["material_id"]):
             raise HTTPException(status_code=400, detail="物资不存在")
         await _assert_purchase_item_unique(db, item.contract_id, data["material_id"])
+    # 单位口径（终局 A）：按**写后最终值**判（可能同时换了物资与单位）
+    _mat = await db.get(models.Material, data.get("material_id", item.material_id))
+    issue = unit_issue(
+        data.get("unit", item.unit), _mat.unit if _mat is not None else None,
+        side="采购", code=_mat.code if _mat is not None else None,
+    )
+    if issue:
+        raise HTTPException(status_code=400, detail=issue)
     # 计划数量变更时自动记入调整日志
     if "planned_qty" in data and data["planned_qty"] != item.planned_qty:
         db.add(models.PurchaseQtyAdjustment(
@@ -199,6 +213,7 @@ async def adjust_purchase_qty(
     await reconcile_rounding(db, "purchase", item.contract_id, created_by=current.id)
     await db.commit()
     await db.refresh(item)
+    _mat = await db.get(models.Material, item.material_id)
     ret = purchase_item_read(item)
     assert ret is not None, "purchase_item_read 对刚 refresh 的明细不会返回 None"
     # 编辑边界：调整端点不改该状态（本端点是 flowed 明细改数量/税率的合法通道）。

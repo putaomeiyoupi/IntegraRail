@@ -8,7 +8,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
-from ..constants import DOC_DRAFT, TRANSFER_SHIPPED
+from ..constants import CONTRACT_ACTIVE, CONTRACT_DRAFT, DOC_DRAFT, TRANSFER_SHIPPED
 from ..database import get_db
 from ..deps import get_current_user
 from ..money import _d
@@ -81,6 +81,29 @@ async def customer_options(q: Optional[str] = Query(None), db: AsyncSession = De
         stmt = stmt.where(or_(models.Customer.code.ilike(kw, escape=_LIKE_ESCAPE), models.Customer.name.ilike(kw, escape=_LIKE_ESCAPE)))
     rows = (await db.execute(stmt)).scalars().all()
     return [{"id": c.id, "code": c.code, "name": c.name} for c in rows]
+
+
+@router.get("/options/customer-contracts", dependencies=[Depends(_READ)])
+async def customer_contract_options(customer_id: int, db: AsyncSession = Depends(get_db)):
+    """该客户**执行中**（draft/active）的供货合同号 —— 给「销售出库 = 非合同销售」做防错提示。
+
+    销售出库不挂合同（合同交付必须走「供货合同 → 移交」，否则供货移交量与计价会漏）。
+    但仓管在仓库页看不到合同，选错客户就走完出库的情况很常见；这里只回单号，够前端
+    弹一句「该客户有执行中合同 SC-xxx，合同货请走移交」，不返回金额/明细（最小暴露）。
+
+    ⚠️ 权限用 `warehouse:read`：提示属于仓库作业的一部分，不要求 `supply:read`
+       （仓管岗位通常没有合同域权限）。
+    """
+    rows = (await db.execute(
+        select(models.SupplyContract.id, models.SupplyContract.contract_no)
+        .where(
+            models.SupplyContract.customer_id == int(customer_id),
+            models.SupplyContract.status.in_((CONTRACT_DRAFT, CONTRACT_ACTIVE)),
+        )
+        .order_by(models.SupplyContract.contract_no.desc())
+        .limit(50)
+    )).all()
+    return [{"id": int(i), "contract_no": no} for i, no in rows]
 
 
 @router.get("/options/suppliers", dependencies=[Depends(_READ)])

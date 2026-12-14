@@ -342,6 +342,9 @@
         escAttr(JSON.stringify([a.id])) + '">打标签</button>' +
       '<button class="sm ghost" data-act="Asset.reprintAsset" data-args="' +
         escAttr(JSON.stringify([a.id])) + '">补打</button>' +
+      ((hasPerm('warehouse:post') || isAdminUser()) && a.status === STATUS.ASSET.IN_STOCK
+        ? '<button class="sm ghost" data-act="Asset.openOwnership" data-args="' +
+          escAttr(JSON.stringify([a.id])) + '">调整归属</button>' : '') +
       '<button class="sm" data-act="Common.closeModal">关闭</button>' +
       '</div>';
     return html;
@@ -353,6 +356,71 @@
     try { d = await api('/warehouse/assets/' + aid); }
     catch (e) { toast(e.message); return; }
     openModal(_detailHtml(d), '760px');
+  }
+
+  // ---------------------- 归属调整（改供货合同） ----------------------
+  /** v7：归属=到货。未分配码在这里选目标合同 → 生成供货到货并绑定；
+   *  已归属码不允许直接改（需先作废对应到货）。 */
+  async function openOwnership(aid) {
+    let d, opts;
+    try {
+      d = await api('/warehouse/assets/' + aid);
+      opts = await api('/warehouse/assets/ownership-options');
+    } catch (e) { return toast(e.message); }
+    const a = d.asset || {};
+    const cur = opts.find(o => Number(o.contract_id) === Number(a.contract_id));
+    const list = opts.filter(o => Number(o.contract_id) !== Number(a.contract_id));
+    const copts = '<option value="">请选择目标合同（需有未到货的待定/库存销售下单）</option>' + list.map(o =>
+      '<option value="' + o.contract_id + '">' + esc(o.contract_no) + ' · ' +
+      esc(o.customer_name || '') + ' · 签订 ' + fmtMoney(o.signed_amount) +
+      ' / 执行 ' + fmtMoney(o.execution_amount) + '</option>').join('');
+    openModal('<div class="sec-title">确认到货并绑定 · ' + esc(a.asset_code || '') + '</div>' +
+      '<div class="muted u-fs12 u-mb8">当前：' +
+        (cur ? esc(cur.contract_no) + ' · ' + esc(cur.customer_name || '') : '未分配') +
+        '；确认后生成一张供货到货并把码绑定到目标合同，库存不移动。</div>' +
+      '<label>目标合同</label><select id="ow_target" data-ev="change" data-act="Asset.previewOwnership" ' +
+        'data-args="' + escAttr(JSON.stringify([aid])) + '">' + copts + '</select>' +
+      '<label>备注</label><input id="ow_reason" maxlength="200" placeholder="如：确认交付客户 / 到货备注">' +
+      '<div id="ow_preview" class="u-mt8 u-fs12 muted"></div>' +
+      '<div id="ow_err" class="err"></div>' +
+      '<div class="d-flex u-g10 u-mt14"><span class="fx1"></span>' +
+        '<button class="ghost sm" data-act="Common.closeModal">取消</button>' +
+        '<button class="sm" data-act="Asset.submitOwnership" data-write ' +
+          'data-args="' + escAttr(JSON.stringify([aid])) + '">确认到货</button></div>', '620px');
+    await previewOwnership(aid);
+  }
+
+  async function previewOwnership(aid) {
+    const box = $('#ow_preview'); if (!box) return;
+    const cid = $('#ow_target').value ? +$('#ow_target').value : null;
+    box.innerHTML = '<span class="muted">计算中…</span>';
+    let p;
+    try { p = await api('/warehouse/assets/' + aid + '/ownership-preview?contract_id=' +
+      (cid == null ? '' : cid)); }
+    catch (e) { box.innerHTML = '<span class="err">' + esc(e.message) + '</span>'; return; }
+    const tgt = p.target;
+    let h = '<div>目标：' + (tgt ? esc(tgt.contract_no) + ' · ' + esc(tgt.customer_name || '') : '未选择') + '</div>';
+    h += '<div class="u-mt4">' + esc(p.amount_note) + '</div>';
+    if (p.blocked_reason) h += '<div class="err u-mt6">' + esc(p.blocked_reason) + '</div>';
+    box.innerHTML = h;
+  }
+
+  async function submitOwnership(aid) {
+    const err = $('#ow_err'), reason = ($('#ow_reason').value || '').trim();
+    const cid = $('#ow_target').value ? +$('#ow_target').value : null;
+    if (cid == null) { err.textContent = '请选择目标合同'; return; }
+    if (reason.length < 2) { err.textContent = '请填写备注（至少 2 个字）'; return; }
+    const pv = await api('/warehouse/assets/' + aid + '/ownership-preview?contract_id=' +
+      (cid == null ? '' : cid));
+    if (!pv.can_change) { err.textContent = pv.blocked_reason || '当前不可调整'; return; }
+    try {
+      await api('/warehouse/assets/' + aid + '/ownership', {
+        method: 'POST', body: JSON.stringify({ contract_id: cid, reason: reason }),
+      });
+      toast('已确认到货并绑定实物码', true);
+      closeModal();
+      await openAsset(aid);
+    } catch (e) { err.textContent = e.message; }
   }
 
   // ------------------------------ 标签打印 ------------------------------
@@ -443,5 +511,6 @@
   global.Asset = {
     render, loadAssets, toggleAll, onQueryKey, clearFilters,
     openAsset, printAssetLabels, reprintAsset,
+    openOwnership, previewOwnership, submitOwnership,
   };
 })(window);

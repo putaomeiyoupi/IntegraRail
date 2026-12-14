@@ -19,6 +19,7 @@ from ..money import r2
 from ..rounding import reconcile_rounding, lock_contract_items
 from ..export_xlsx import build_supply_items_template_xlsx
 from ..number_checks import check_import_numbers, EPS, _r
+from ..unit_consistency import unit_issue
 from .supply import _COL_ALIASES, _norm_match, _col_index, _cell, _to_float
 # ⚠️ 刻意**不再**引入 _cate_key / _sync_import_categories：采购已取消四级分类，
 #    导入去重口径收紧为「仅 material_id」，也不再同步分类主数据。
@@ -115,6 +116,12 @@ async def import_purchase_items(cid: int, file_obj: UploadFile = File(..., alias
             bad = check_import_numbers(qty, price, tax)
             if bad:
                 kind, reason = "bad_value", bad
+        # 单位口径（终局 A）：单位必须 = 物料码库存单位（与供货同一判据）
+        if kind == "valid":
+            assert mat is not None
+            issue = unit_issue(unit, mat.unit, side="采购", code=mat.code)
+            if issue:
+                kind, reason = "bad_value", issue
 
         records.append({
             "ri": ri, "code": code, "name": name, "spec": spec, "unit": unit,

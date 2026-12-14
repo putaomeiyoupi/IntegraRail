@@ -73,6 +73,26 @@ async def _material_has_stock(db: AsyncSession, mid: int) -> bool:
     ), {"m": mid}))
 
 
+async def _material_has_contract_refs(db: AsyncSession, mid: int) -> bool:
+    """是否被未软删的合同明细引用（供货或采购任一侧）。
+
+    用于禁止改「库存单位」：`materials.unit` 是仓储 / BOM / 库存流水 / 资产建码的唯一记账单位，
+    一旦已经被合同行引用，改单位等于把**在途与历史**悄悄换算成另一套量纲，
+    而单据上的 `unit` 文字还是旧的 —— 事后无法从数据看出差异（2026-12-13，R-0305 收尾）。
+    """
+    if await db.scalar(select(models.SupplyItem.id).where(
+        models.SupplyItem.material_id == mid,
+        models.SupplyItem.deleted_at.is_(None),
+    ).limit(1)):
+        return True
+    if await db.scalar(select(models.PurchaseItem.id).where(
+        models.PurchaseItem.material_id == mid,
+        models.PurchaseItem.deleted_at.is_(None),
+    ).limit(1)):
+        return True
+    return False
+
+
 async def _fill_attachments(db: AsyncSession, mats: list) -> list:
     """批量加载 attachments 并填充进 MaterialRead（避免列表接口 N+1）。"""
     if not mats:
@@ -373,6 +393,16 @@ async def update_material(mid: int, payload: schemas.MaterialUpdate, db: AsyncSe
             raise HTTPException(400, "该物资仍有非零库存，不能切为「一物一码」；请先清零或走盘点核销")
         if new["tracking_mode"] == "quantity" and await _material_has_assets(db, mid, unclosed_only=True):
             raise HTTPException(400, "该物资仍有未结实物资产，不能退回「数量记账」")
+
+    # 库存单位 = 仓储 / BOM / 流水的唯一记账单位（2026-12-13）：已被合同引用就不许改，
+    # 否则同一码下「历史按旧单位、新单据按新单位」，两套量纲都能自圆其说。
+    if "unit" in new and (new["unit"] or "").strip() != (m.unit or "").strip():
+        if await _material_has_contract_refs(db, mid):
+            raise HTTPException(
+                400,
+                "该物资已被合同明细引用，不能修改库存单位（会让在途与历史变成两套量纲）；"
+                "请停用后按新单位复制新建，并用「替代」指向本物资",
+            )
 
     # 编辑查重（命中 400）：四元组，口径同新建
     dup = await _find_dup_material(

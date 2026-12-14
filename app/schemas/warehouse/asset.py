@@ -234,6 +234,8 @@ class AssemblyLineRead(ORMModel):
 
 
 class AssemblyRead(ORMModel):
+    is_conversion: Optional[bool] = None
+    doc_title: Optional[str] = None
     id: int
     order_no: str
     assembly_type: str
@@ -357,3 +359,40 @@ class AssetDetailRead(BaseModel):
     children: List[AssetPeerRef] = []
     cost_changes: List[AssetCostChangeRead] = []
     reprints: List[AssetReprintLogRead] = []
+
+
+class AssetOwnershipParty(BaseModel):
+    """归属一侧的合同信息（预览与调整结果共用）。"""
+    contract_id: int
+    contract_no: str
+    customer_id: int
+    customer_name: Optional[str] = None
+    signed_amount: float = 0.0     # 初始签订金额（只读，不随本操作变）
+    execution_amount: float = 0.0  # 执行金额（按当前清单实时算）
+
+
+class AssetOwnershipPreview(BaseModel):
+    """归属调整预览：改什么、成本怎么挪、清单怎么动、能不能改。"""
+    asset_id: int
+    asset_code: str
+    status: str
+    unit_cost: float
+    can_change: bool
+    blocked_reason: Optional[str] = None
+    current: Optional[AssetOwnershipParty] = None      # None = 当前未分配
+    target: Optional[AssetOwnershipParty] = None       # None = 收回未分配
+    current_asset_cost_total: float = 0.0              # 原合同名下实物码成本合计
+    target_asset_cost_total: float = 0.0               # 目标合同名下实物码成本合计
+    old_item_planned_qty: Optional[float] = None
+    old_item_reducible: Optional[float] = None
+    new_item_planned_qty: Optional[float] = None
+    # 固定提示，前端直接展示，避免各处自己编措辞
+    amount_note: str = (
+        "合同签订金额不变；本次只移动成本归集与清单数量："
+        "原合同计划量 −1、目标合同计划量 +1（执行金额随之变化）。"
+    )
+
+
+class AssetOwnershipChange(BaseModel):
+    contract_id: Optional[int] = None  # None = 收回未分配
+    reason: str = Field(min_length=2, max_length=200)

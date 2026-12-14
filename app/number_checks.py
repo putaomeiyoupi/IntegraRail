@@ -82,7 +82,7 @@ def split_serial_lines(serial_numbers: Optional[str]) -> list[str]:
     return [ln.strip() for ln in raw.splitlines() if ln.strip()]
 
 
-def validate_serials(serial_numbers: Optional[str], qty) -> Optional[str]:
+def validate_serials(serial_numbers: Optional[str], qty, *, qty_label: str = "到货数量") -> Optional[str]:
     """校验序列号文本：选填，填写时按行拆分后不得重复、行数须与数量一致。
 
     供货到货 / 采购到货 / 移交共用同一口径（前端 chips 实时校验只是体验，服务端必须兜底）：
@@ -90,6 +90,9 @@ def validate_serials(serial_numbers: Optional[str], qty) -> Optional[str]:
       - 有重复行 → 返回错误信息；
       - 非空行数 != qty → 返回错误信息；
       - 通过 → 返回 None。
+
+    ``qty_label`` 只改报错文案（采购到货传的是**折合库存单位数量**，不是采购数量，
+    文案里再写「到货数量」会让用户拿采购数量去核对，越对越错）。
     """
     lines = split_serial_lines(serial_numbers)
     if not lines:
@@ -97,7 +100,7 @@ def validate_serials(serial_numbers: Optional[str], qty) -> Optional[str]:
     if len(set(lines)) != len(lines):
         return "序列号存在重复，请修正后再保存"
     if abs(float(qty) - len(lines)) > 1e-9:
-        return f"设备序列号数量({len(lines)})与到货数量({qty})不一致，请每行填写一个序列号"
+        return f"设备序列号数量({len(lines)})与{qty_label}({qty})不一致，请每行填写一个序列号"
     return None
 
 

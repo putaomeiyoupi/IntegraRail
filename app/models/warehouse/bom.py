@@ -179,6 +179,10 @@ class AssemblyOrder(Base):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="draft", server_default=text("'draft'")
     )
+    # v7 P4：同合同 SKU 转换复用组装单（AS-），打印/列表显示“转换单”
+    is_conversion: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     total_cost: Mapped[Decimal] = mapped_column(
         NUMERIC(14, 4, asdecimal=True), nullable=False, default=Decimal("0"), server_default=text("0")
     )
