@@ -1232,7 +1232,11 @@ function upRender(){
   edSync("up");
 }
 
-/** 左栏用户列表（窄栏 → 3 列；整行可点，避免每行一个按钮）。 */
+/** 左栏用户列表（窄栏 → 3 列；整行可点，避免每行一个按钮）。
+ *  ⚠️ 2026-12-15 使用者要求「加宽左栏 + 信息尽量不换行」：
+ *     `.um-wrap` 左轨 300→380px，并且这里给 `.tbl-scroll` 挂 `wsnp`（`white-space:nowrap`
+ *     可继承到 td / `.pill`），列宽不够时由 `.tbl-scroll` 横向滚动兜底，不再把
+ *     「系统管理员 / 演示账号 1 / 启用」挤成多行。 */
 function upTableHtml(){
   const list = filteredUsers();
   if(!list.length) return `<div class="muted u-fs12 u-p12">没有符合条件的用户</div>`;
@@ -1245,7 +1249,7 @@ function upTableHtml(){
       <td>${u.is_active?`<span class="pill ok">启用</span>`:`<span class="pill bad">停用</span>`}</td>
     </tr>`;
   }).join("");
-  return `<div class="tbl-scroll"><table><thead><tr><th>用户名</th><th>姓名</th><th>状态</th></tr></thead>
+  return `<div class="tbl-scroll wsnp"><table><thead><tr><th>用户名</th><th>姓名</th><th>状态</th></tr></thead>
     <tbody>${rows}</tbody></table></div>`;
 }
 

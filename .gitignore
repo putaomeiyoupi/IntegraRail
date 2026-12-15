@@ -66,6 +66,10 @@ nul*
 
 # ===== 测试运行产物（每次跑 pytest 都会重写，不入库）=====
 .pytest_cache/
+# 2026-12-15：mypy/ruff 缓存目录默认靠各自内嵌 .gitignore(`*`) 忽略；cleanup_caches.py
+# 按文件年龄清理时会把旧的内嵌 .gitignore 一并删掉 ⇒ 需在根忽略，避免工作区冒出 ?? 目录
+.mypy_cache/
+.ruff_cache/
 # browser fixture 写入的实际达成级别（L1/L2/L3）
 .e2e_level
 # scripts/run_tests_detached.py 的输出

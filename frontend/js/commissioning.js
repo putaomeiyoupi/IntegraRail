@@ -3036,11 +3036,13 @@
       '<span class="muted">前置' + presN + '项</span>/调试' + list.length + '项</td>';
   }
 
-  /** 列表「名称」格：`u-minw280` 撑住长模板名不换行 + `title` 兜住超长名（悬停看全名）。
-   *  ⚠️ 2026-10-20 使用者要求「名称列留宽点，长名也不换行」。
+  /** 列表「名称」格：`u-minw300` 撑住长模板名不换行 + `title` 兜住超长名（悬停看全名）。
+   *  ⚠️ 2026-10-20 使用者要求「名称列留宽点，长名也不换行」；2026-12-15 从 `u-minw280`
+   *     提到 `u-minw300`：e2e 实测 minw280 在 1440 视口下名称列仅 295px，低于用例的
+   *     ≥300px 判据（v1.17.0 tag CI 因此卡住镜像发布）。
    *  ⚠️ **为什么给 `min-width` 而不是 `width`**：`.tbl` 走全局 `table-layout:auto`，
-   *     列宽 = 内容 max-content 与容器剩余空间的分配结果。写 `width:280px` 会**顶死**，
-   *     名称短时也占 280px、把其它列挤掉；`min-width` 才是「至少这么宽，短名不浪费」。
+   *     列宽 = 内容 max-content 与容器剩余空间的分配结果。写 `width:300px` 会**顶死**，
+   *     名称短时也占 300px、把其它列挤掉；`min-width` 才是「至少这么宽，短名不浪费」。
    *  ⚠️ 模板名**可以很长**（「常规机电设备 · 给排水与消防 / 清水泵」这种），超过 min-width
    *     仍会换行 —— 此时 `title` 保证信息不丢（`u-ellip` 未加：换行可读性优于省略号，
    *     且 `.tbl` 是 auto 布局，强行 `nowrap`+省略号会让长名整段看不见）。 */
@@ -3060,7 +3062,7 @@
   }
 
   function tplNameCell(t) {
-    return '<td class="u-minw280" title="' + escAttr(t.name || '') + '">' + esc(t.name) + '</td>';
+    return '<td class="u-minw300" title="' + escAttr(t.name || '') + '">' + esc(t.name) + '</td>';
   }
 
   async function tplListHtml() {

@@ -1410,8 +1410,9 @@ td.is-warn       { color:var(--warn) }
    （§5.3：树行是「缩进+名称」、卡片是「自由高度」；这里是「固定列的数据行」）。
    颜色一律走 :root 变量（§5.6）；零内联样式（§4.6 CSP）。 */
 
-/* 左用户列表 + 右两个权限层的两栏骨架 */
-.um-wrap{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:12px;align-items:start}
+/* 左用户列表 + 右两个权限层的两栏骨架（2026-12-15：左栏 300→380px，避免用户列表
+   「系统管理员 / 演示账号 1 / 启用」在 256px 内容宽里折成两行；右栏仍为自适应 1fr） */
+.um-wrap{display:grid;grid-template-columns:minmax(0,380px) minmax(0,1fr);gap:12px;align-items:start}
 /* 层标题行（序号 + 标题 + 计数） */
 .um-layer{display:flex;align-items:center;gap:8px;margin:0 0 6px}
 .um-num{flex:0 0 auto;width:20px;height:20px;border-radius:50%;background:var(--brand);color:var(--on-accent);
@@ -2240,6 +2241,7 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-minw160      { min-width:160px }
 .u-minw220      { min-width:220px }
 .u-minw280      { min-width:280px }
+.u-minw300      { min-width:300px }
 .u-fdc          { flex-direction:column }
 .u-op45         { opacity:.45 }
 .u-m6-0-2var    { --m:6px 0 2px }
