@@ -35,8 +35,8 @@ from ..permissions import has_permission, require_any
 
 from ..commissioning_asset_views import (
     _asset_map, _build_candidate_items, _candidate_maps, _candidate_pool,
-    _commissioning_segments_out, _material_map, _resolve_exact_asset,
-    _user_name_map,
+    _commissioning_segments_out, _filter_contract_q, _material_map,
+    _resolve_exact_asset, _user_name_map,
 )
 from ..commissioning_candidates import (
     _asset_blockers, _material_match_set, _subtree_node_ids,
@@ -201,6 +201,10 @@ async def list_asset_candidates(
     q: Optional[str] = Query(None, description="片段搜索（人找码，不做绑定判据）"),
     exact: int = Query(0, ge=0, le=1, description="1 = 按 code 取单条（不存在 404）"),
     material_only: bool = Query(False, description="只看命中模板适用物料的件（默认不过滤）"),
+    contract_q: Optional[str] = Query(
+        None,
+        description="按合同信息模糊筛选候选（合同号/外部编号/甲方名称，忽略大小写片段匹配；仅列表过滤、不是归属判据）",
+    ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
@@ -211,7 +215,12 @@ async def list_asset_candidates(
     - **硬约束**：同项目根（H1）、或移交件按合同兜底（H1b）、状态已交付（H2）、未被占用（H3）；
     - **初筛只剩物料一维**：命中模板清单（含替代链）的排前打标，默认**不过滤** ——
       硬拦会把非自采 / 临时替代 / 规格变更的设备挡死（L1「模板物料非必选」）；
-    - **合同不参与筛选**：只做 H1b 兜底认定与行内一致性标注（`contract_same`）；
+    - **合同不参与筛选/判断**：只做 H1b 兜底认定；行内仅**展示**资产自身合同（合同号/外部编号/甲方名称）。
+      2026-12-16 删除 `contract_same`（「合同一致/不一致」）：项目根可不挂合同、一项目可多合同，
+      该比较无可靠语义（根无合同时恒 False ⇒ 误报「不一致」）；无合同的三字段为 None；
+    - **合同信息模糊筛 `contract_q`**（2026-12-16 使用者：候选表右上角加合同筛选）：可选，
+      按行内展示的合同号/外部编号/甲方名称做**忽略大小写片段匹配**；同 `material_only` 只是
+      过滤展示列表（不改归属/能否装判据），空/缺省不过滤；
     - **ACL 逐行收窄**（§8.4）：项目 ACL 的授权粒度是子树，同项目兄弟子树的资产不得出现。
     """
     dev = await _get_device(db, device_id)
@@ -248,23 +257,26 @@ async def list_asset_candidates(
     # 减的是通过项目归属筛之后的 `pool`；精确扫码场景只看一件，不适用（置 0）。
     out_of_project = 0 if code else max(int(delivered_total) - len(pool), 0)
 
-    occ, occ_devs, mmap, nmap = await _candidate_maps(db, display_rows)
+    occ, occ_devs, mmap, nmap, cmap = await _candidate_maps(db, display_rows)
     items, out_of_acl = _build_candidate_items(
         display_rows=display_rows, ctx=ctx, user=user, match_set=match_set,
         root_contract_id=root_contract_id, root_node=root_node, subtree=subtree,
-        nmap=nmap, mmap=mmap, occ=occ, occ_devs=occ_devs,
+        nmap=nmap, mmap=mmap, occ=occ, occ_devs=occ_devs, cmap=cmap,
     )
 
     # 排序：物料命中优先（只是排序，不是过滤），其余按码稳定排序
     items.sort(key=lambda it: (0 if it.material_match else 1, it.asset_code))
     if material_only:
         items = [it for it in items if it.material_match]
+    # 合同信息模糊筛（2026-12-16 使用者：候选表右上角合同筛选，规则在 views 单点）
+    items = _filter_contract_q(items, contract_q)
 
+    # 统计基于完整 items（含占用件）：occupied / excluded.other_device 是
+    # 「我的码去哪了」的唯一诊断计数，即使列表不列占用件也不能丢。
     stats = schemas.AssetCandidateStats(
         project_total=int(project_total or 0),
         candidate=sum(1 for it in items if not it.blockers),
         occupied=sum(1 for it in items if it.installed_device_id is not None),
-        contract_same=sum(1 for it in items if it.contract_same),
         material_match=sum(1 for it in items if it.material_match),
         excluded=schemas.AssetCandidateExcluded(
             other_device=sum(1 for it in items if it.installed_device_id is not None),
@@ -273,9 +285,12 @@ async def list_asset_candidates(
             out_of_acl=out_of_acl,
         ),
     )
-    # 精确扫码：命中就只回一条（哪怕它被占用 / 状态不对 —— 让前端能说清为什么绑不了）
-    total = len(items)
-    page = items[offset: offset + limit]
+    # 列表 = 可选项：已装到其它设备的件不列出（一件实物码只能装一台设备）。
+    # ⚠️ 精确扫码（code=）是诊断路径，跳过此过滤：_candidate_pool 的 code 分支本就
+    #    跳过占用预筛，必须让它带 blockers 回来才能解释「已装在设备 XXX」。
+    selectable = items if code else [it for it in items if it.installed_device_id is None]
+    total = len(selectable)
+    page = selectable[offset: offset + limit]
     if exact and total == 0:
         # 码存在但被 ACL 剔除 ⇒ 同样报「未找到」，不泄露「存在但不给你看」（§8.4）
         raise HTTPException(404, "未找到该实物码")

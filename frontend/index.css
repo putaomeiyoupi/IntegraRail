@@ -398,7 +398,10 @@
     background:var(--surface-2);color:var(--muted);font-size:var(--fs-xs);line-height:16px;
     vertical-align:middle;white-space:nowrap;cursor:help}
   .combo-hint{margin-top:2px;font-size:var(--fs-xs);color:var(--muted);line-height:1.5}
-  .hover-card{position:fixed;z-index:99999;pointer-events:none;background:var(--panel);color:var(--ink);
+  /* ⚠️ 2026-12-16：`.hover-card` 带 `popover` 进 top layer（否则被 `<dialog>` 弹窗压住看不见）。
+     UA 对 popover 有 `inset:0;margin:auto`（会把人拉到屏幕中央）⇒ 必须 `inset:auto;margin:0`，
+     定位仍由 JS 写 left/top（同 toast 注释 2026-12-10）。 */
+  .hover-card{position:fixed;inset:auto;margin:0;z-index:99999;pointer-events:none;background:var(--panel);color:var(--ink);
     border:1px solid var(--tip-line);border-radius:var(--r-md);padding:6px 10px;
     font-size:var(--fs-xs);line-height:1.55;max-width:360px;box-shadow:var(--shadow-3);
     white-space:pre-line;overflow:hidden;text-overflow:ellipsis}
@@ -1521,10 +1524,30 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 /* 按装配段打印（独立入口，2026-12-15 §7.6 要点 8）：左侧「项目/系统/设备」选择器整块收起
    —— 打印范围由调用方给定（一件实物 × 一个阶段），留着它只会让人以为还能改范围。 */
 .cp-wrap-seg{grid-template-columns:minmax(0,1fr) 308px}
-/* 模板弹窗「适用物料」多选行（2026-12-15 §7.1）：一行一物料，方框与文字同一基线；
-   停用物料只用 `.muted` 灰字 + 角标（配置期不隐藏、照常可勾）。 */
-.cs-tmat-row{display:flex;align-items:center;gap:8px;padding:2px 0;cursor:pointer}
-.cs-tmat-txt{font-size:var(--fs-xs)}
+/* 模板弹窗「适用物料」多选（2026-12-15 §7.1，改为表格式，照调试提交实物码候选版式）：
+   `.tbl` 表格行整行可点切换选中；选中行用 ⑭ 同款 `--chip` 底色 + 「已选」pill；
+   已选 chip 聚合在上方（「、」分隔、× 移除）。停用/数量物料带 `.pill` 角标说明。 */
+.cs-tmat-row{cursor:pointer}
+.cs-tmat-row:hover td{background:var(--surface-2)}
+.cs-tmat-row.on td{background:var(--chip)}
+.cs-tmat-row .cs-tmat-on{display:none}
+.cs-tmat-row.on .cs-tmat-on{display:inline-block}
+.cs-tmat-row.on .cs-tmat-off{display:none}
+/* 🔴 列零位移（2026-12-16 使用者：选/不选列会左右跳）：`.tbl` 是 auto 布局，状态列内容从
+   「未选」文字(24px) 换成「已选」pill(42px) 会让整表重算列宽。给两者统一 min-width:42px，
+   状态列宽恒定，前三列不再左移。 */
+.cs-tmat-row .cs-tmat-on,
+.cs-tmat-row .cs-tmat-off{min-width:42px;text-align:center}
+.cs-tmat-row .cs-tmat-off{display:inline-block}
+/* 🔴 零位移（2026-12-16 使用者：选与不选下方元素跳 6px）：chip 行（29px + 上下 2px margin
+   = 33px）必须与「未选（不参与初筛）」空态同高。flex + min-height:33px 让空态/有 chip 恒
+   33px；若改 chip 高度，同步改这里。 */
+.cs-tmat-sel{display:flex;flex-wrap:wrap;align-items:center;min-height:33px;line-height:1.4}
+/* 提交调试弹窗候选表 · 合同号（悬停浮窗显示合同号/外部编号/甲方；2026-12-16） */
+.cs-contract-hover{cursor:help}
+/* 提交调试弹窗 · 候选表右上角「合同筛选」输入（2026-12-16）：贴右 + 定宽（全局 input{width:100%}
+   会撑满整行，须显式定宽；同一行左侧是「仅看模板适用物料」+ 统计） */
+.cs-cand-contract{margin:0 0 0 auto;flex:0 0 260px;width:260px;padding:4px 8px;font-size:var(--fs-sm)}
 
 @media (max-width:1240px){.cp-wrap-seg{grid-template-columns:1fr}}
 .cp-side,.cp-panel{position:sticky;top:76px;max-height:calc(100vh - 120px);overflow:auto;

@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ..common import ORMModel
 
@@ -75,6 +75,20 @@ class RecordCreateIn(BaseModel):
     asset_code: Optional[str] = Field(default=None, max_length=32)
     external: bool = False
     override_reason: Optional[str] = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def _asset_code_and_external_are_exclusive(self):
+        """2026-12-15（用户拍板）：实物码 / 非自采**严格二选一**，不许同时给。
+
+        前端提交曾写成 `if (code) ... else if (ext) ...` ⇒ 勾了外部又填码时
+        **静默丢弃外部勾选**、把件装上，用户以为标了非自采却装了码。校验放 schema
+        可同时挡住 UI 与直接调 API 的绕过（前端提示不是约束）。
+        ⚠️ 「都不给」**不在 schema 判**：有在装段的设备提交本就不带这两项（写当前段），
+        只有在路由层按 `open_seg_id` 判机位空着时才拒。
+        """
+        if self.asset_code and self.external:
+            raise ValueError("实物码与「非本公司采购（无实物码）」只能二选一")
+        return self
 
 
 class RecordUpdateIn(BaseModel):

@@ -340,12 +340,18 @@
   // 与 matching.js::showCateHover 同款结构（单例 + 越界翻转 + 锚点 isConnected 失效即隐藏 +
   // mousemove 兜底），但**不复用它的 DOM**：那个带分类专用 id/文本，且其内容由 matching 独占。
   // ⚠️ 位置只写 `el.style.left/top/display`（属性赋值），**不写** `style="..."` / `cssText`（CSP 红线）。
+  // 🔴 2026-12-16（使用者截图：提交调试弹窗里 hover 合同号什么都看不见）：主弹窗是
+  //    `<dialog>.showModal()`（top layer），body 下普通 div 的 z-index 再高也压不过它
+  //    （同 2026-12-10 toast 的坑）。给悬浮卡加 `popover="manual"` + `showPopover()` 进 top layer；
+  //    不支持 popover 的浏览器 `showPopover` 不存在 ⇒ 退化为原 z-index 行为（与 toast 同款兼容）。
+  //    `.hover-card` 已补 `inset:auto;margin:0` 抵消 popover UA 默认居中（见 index.css）。
   let __hoverCardEl = null, __hoverCardTimer = null;
   function _hoverCardNode(){
     if (__hoverCardEl && __hoverCardEl.isConnected) return __hoverCardEl;
     const el = document.createElement("div");
     el.id = "ssr_hover_card";
     el.className = "hover-card";
+    el.setAttribute("popover", "manual");
     el.style.display = "none";
     document.body.appendChild(el);
     __hoverCardEl = el;
@@ -356,6 +362,7 @@
     const el = _hoverCardNode();
     el.innerHTML = html || "";
     el.style.display = "block";
+    try { if (el.showPopover && !el.matches(":popover-open")) el.showPopover(); } catch (e) {}
     el.__anchor = (anchor && anchor.isConnected) ? anchor : null;
     // 先放到左上角再量尺寸：避免上一帧的 left/top 影响越界判断
     el.style.left = "0px"; el.style.top = "0px";
@@ -380,6 +387,7 @@
     const el = __hoverCardEl;
     if (!el) return;
     el.style.display = "none";
+    try { if (el.hidePopover && el.matches(":popover-open")) el.hidePopover(); } catch (e) {}
     el.__anchor = null;
   }
   function _bomSummaryHtml(payload){

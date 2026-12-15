@@ -1510,7 +1510,7 @@ function tplTableHtml(){
     const n = Array.isArray(t.permissions) ? t.permissions.length : 0;
     const on = !global._tplNew && String(t.id)===String(global._tplSelId);
     return `<tr class="u-cp ${on?"u-sel":""}" data-act="Users.tplSelect" data-args="${escA(JSON.stringify([(t.id)]))}">
-      <td><b>${esc(t.name)}</b>${t.is_system?` <span class="pill ok u-fs11">内置</span>`:""}</td>
+      <td class="u-nowrap"><b>${esc(t.name)}</b>${t.is_system?` <span class="pill ok u-fs11">内置</span>`:""}</td>
       <td class="muted u-fs12">${esc(t.description||"—")}</td>
       <td class="tac">${fmt(n)}</td>
     </tr>`;

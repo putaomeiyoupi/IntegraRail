@@ -106,8 +106,43 @@ async def _candidate_pool(
     return pool, display_rows
 
 
+def _filter_contract_q(items: List[schemas.AssetCandidateItem],
+                       contract_q: Optional[str]) -> List[schemas.AssetCandidateItem]:
+    """合同信息模糊筛（2026-12-16 使用者：候选表右上角合同筛选）。
+
+    按行内展示的合同号/外部编号/甲方名称做忽略大小写片段匹配；空/缺省原样返回。
+    只过滤展示列表（同 `material_only`），**不是**归属判据，也不改 `blockers`。
+    """
+    cq = (contract_q or "").strip().lower()
+    if not cq:
+        return items
+    return [it for it in items
+            if cq in " ".join(filter(None, (
+                it.contract_no, it.contract_external_no, it.contract_customer_name,
+            ))).lower()]
+
+
+async def _contract_map(db: AsyncSession, contract_ids: Set[int]
+                        ) -> Dict[int, Tuple[str, Optional[str], Optional[str]]]:
+    """候选行展示用：合同 id → (合同号, 外部编号, 甲方名称)（2026-12-16 新增，纯展示）。
+
+    与 `contract_same` 无关 —— 合同不参与候选筛选/能否装（H1b 移交件兜底仍在 `_asset_in_project`）。
+    只给有合同的资产展示「合同号 + 外部编号 + 甲方」，无合同（备库/无合同领用）三字段为 None。
+    """
+    ids = [i for i in contract_ids if i]
+    if not ids:
+        return {}
+    rows = (await db.execute(
+        select(models.SupplyContract.id, models.SupplyContract.contract_no,
+               models.SupplyContract.external_no, models.Customer.name)
+        .join(models.Customer, models.Customer.id == models.SupplyContract.customer_id)
+        .where(models.SupplyContract.id.in_(ids))
+    )).all()
+    return {cid: (no, ext, cust) for cid, no, ext, cust in rows}
+
+
 async def _candidate_maps(db: AsyncSession, display_rows: List[models.InventoryAsset]):
-    """候选行的占用 / 物料 / 节点名一次批量取数（避免逐行 N+1）。"""
+    """候选行的占用 / 物料 / 节点名 / 合同信息一次批量取数（避免逐行 N+1）。"""
     occ = await _occupancy_map(db, [a.id for a in display_rows])
     occ_dev_ids = {s.device_id for s in occ.values()}
     occ_devs: Dict[int, models.Device] = {}
@@ -123,7 +158,8 @@ async def _candidate_maps(db: AsyncSession, display_rows: List[models.InventoryA
             select(models.ProjectNode.id, models.ProjectNode.name).where(
                 models.ProjectNode.id.in_(list(node_ids)))
         )).all()}
-    return occ, occ_devs, mmap, nmap
+    cmap = await _contract_map(db, {a.contract_id for a in display_rows if a.contract_id})
+    return occ, occ_devs, mmap, nmap, cmap
 
 
 def _build_candidate_items(
@@ -132,6 +168,7 @@ def _build_candidate_items(
     root_node: Optional[models.ProjectNode], subtree: Set[int],
     nmap: Dict[int, str], mmap: Dict[int, models.Material],
     occ: Dict[int, models.CommissioningDeviceAsset], occ_devs: Dict[int, models.Device],
+    cmap: Dict[int, Tuple[str, Optional[str], Optional[str]]],
 ) -> Tuple[List[schemas.AssetCandidateItem], int]:
     """逐行装配候选（含行级 ACL 剔除计数 `out_of_acl`）。"""
     items: List[schemas.AssetCandidateItem] = []
@@ -146,6 +183,8 @@ def _build_candidate_items(
         occ_dev = occ_devs.get(seg.device_id) if seg is not None else None
         m = mmap.get(a.material_id)
         in_project = _asset_in_project(a, subtree, root_contract_id)
+        # 2026-12-16：展示资产**自己的**当前归属合同（合同号/外部编号/甲方），不做一致判断。
+        cinfo = cmap.get(a.contract_id) if a.contract_id else None
         items.append(schemas.AssetCandidateItem(
             asset_id=a.id,
             asset_code=a.asset_code,
@@ -158,7 +197,9 @@ def _build_candidate_items(
             status=a.status,
             installed_device_id=occ_dev.id if occ_dev else (seg.device_id if seg else None),
             installed_device_code=occ_dev.code if occ_dev else None,
-            contract_same=(root_contract_id is not None and a.contract_id == root_contract_id),
+            contract_no=cinfo[0] if cinfo else None,
+            contract_external_no=cinfo[1] if cinfo else None,
+            contract_customer_name=cinfo[2] if cinfo else None,
             material_match=(a.material_id in match_set),
             material_mismatch_reason=(
                 None if a.material_id in match_set else

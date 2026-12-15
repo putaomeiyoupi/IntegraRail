@@ -122,7 +122,12 @@ class AssetCandidateItem(BaseModel):
     status: str
     installed_device_id: Optional[int] = None
     installed_device_code: Optional[str] = None
-    contract_same: bool = False       # 仅用于行内标注「归属合同与本项目一致/不一致」，**不过滤**
+    # 2026-12-16：删 `contract_same`（「合同一致/不一致」）—— 项目根可不挂合同、一项目可多合同，
+    #    比较没有可靠语义（项目根没合同时恒 False 误报「不一致」）。改为**纯展示**资产自身的
+    #    当前归属合同信息（`contract_id` → 合同号/外部编号/甲方名称），不做任何判断；无合同为 None。
+    contract_no: Optional[str] = None
+    contract_external_no: Optional[str] = None
+    contract_customer_name: Optional[str] = None
     material_match: bool = False      # ∈ 模板适用物料的替代链闭包（仅排序 + 打标）
     material_mismatch_reason: Optional[str] = None   # 「该码属于物料 PMP-001，本模板适用 PMP-002」
     source: Literal["project_out", "transfer"] = "project_out"  # transfer = H1b 兜底（按合同归属）
@@ -141,7 +146,6 @@ class AssetCandidateStats(BaseModel):
     project_total: int = 0     # 领用去向在本项目内的资产总数（含未交付）——「项目内共 N 件」
     candidate: int = 0         # 本次可装（未被占用、有读权）——「可装 M 件」
     occupied: int = 0          # 已被其它设备占用 ——「已被其它设备占用 K 件」
-    contract_same: int = 0     # 归属合同与本项目一致的件数（仅计数，不参与过滤）
     material_match: int = 0    # 物料命中模板适用清单的件数
     excluded: AssetCandidateExcluded = Field(default_factory=AssetCandidateExcluded)
 

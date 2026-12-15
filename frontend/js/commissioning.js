@@ -1442,15 +1442,29 @@
       : '<div class="u-para"><b>实物码</b>　' +
         '<input id="cs_rec_asset" autocomplete="off" placeholder="扫码或输入实物码后回车" ' +
           'data-act="Commissioning.recAssetSearch" data-ev="input" data-args="[&quot;$value&quot;]" />' +
-        '<label class="u-ml10"><input type="checkbox" id="cs_rec_ext" class="libtag-ck u-wauto" /> ' +
+        '<label><input type="checkbox" id="cs_rec_ext" class="libtag-ck u-wauto" ' +
+          'data-act="Commissioning.recAssetExtToggle" data-ev="change" /> ' +
           '非本公司采购（无实物码）</label>' +
-        '<div class="muted u-fs12 u-m6hvar"><b>选填</b>：扫我方实物码（提交时同事务装配），或勾「非本公司采购」；' +
-          '都不选也能提交 —— 记录不归属任何实物码（设备可能不是本公司的）。</div>' +
-        '<div class="u-mt6"><label><input type="checkbox" id="cs_cand_only" class="libtag-ck u-wauto" ' +
+        '<div class="muted u-fs12 u-m6hvar"><b>二选一</b>：扫我方实物码（提交时同事务装配），或勾「非本公司采购」；' +
+          '机位空着时必须选一项 —— 勾选后另一项自动禁用。</div>' +
+        // 🔴 2026-12-16 使用者：「这列的文本、元素排列很乱」→ 分层：
+        //    ① 左块：仅看模板适用物料（行 1）+ 统计独立小字行（行 2），包进一个 div；
+        //    ② 右：合同筛选输入（合同号/外部编号/甲方 模糊筛）。
+        //    ⚠️ 2026-12-16 使用者：「合同筛选框稍微下移点处于左边两列的中间高度」——
+        //       外层 `d-flex u-aic` 让输入框对齐**左侧两行整体**的垂直中心（不再只贴第 1 行）。
+        //    ⚠️ 复选框不再加 u-ml10：与标题/说明/统计统一左对齐（x=段落左缘）。
+        '<div class="u-mt6 d-flex u-aic"><div>' +
+          // ⚠️ `u-m0`：全局 `label{margin-top:8px}` 会给左列顶上垫 8px 死空 ⇒ 输入框看似还偏上 4px
+          '<label class="u-m0"><input type="checkbox" id="cs_cand_only" class="libtag-ck u-wauto" ' +
           'data-act="Commissioning.recAssetSearch" data-ev="change" data-args="[&quot;&quot;]" /> ' +
           '仅看模板适用物料</label>' +
-          '<span class="muted u-fs12 u-ml10" id="cs_cand_stats"></span></div>' +
-        '<div class="u-scroll u-mxh230" id="cs_cand_list"></div></div>';
+          '<div class="muted u-fs12 u-mt4" id="cs_cand_stats"></div>' +
+        '</div>' +
+          '<input id="cs_cand_contract" class="cs-cand-contract" autocomplete="off" ' +
+            'aria-label="按合同信息筛选候选" title="按合同信息筛选候选（合同号 / 外部编号 / 甲方名称）" ' +
+            'placeholder="合同筛选：合同号 / 外部编号 / 甲方" ' +
+            'data-act="Commissioning.recContractSearch" data-ev="input" /></div>' +
+        '<div class="u-scroll u-mxh230 u-mt6" id="cs_cand_list"></div></div>';
     const canAsm = !cur;
     const canDet = !!cur;
     const btn = (label, act, on, tip) =>
@@ -1465,17 +1479,26 @@
       '</div></div>';
   }
 
-  /** 候选列表（§6.2）：默认**不过滤**，物料匹配项置顶打标；一个开关「仅看模板适用物料」。
+  /** 候选列表（§6.2）：默认**不过滤**，物料匹配项置顶打标；一个开关「仅看模板适用物料」，
+   *  以及 2026-12-16 使用者要求的合同筛选（`contract_q`，按合同号/外部编号/甲方名模糊筛）。
    *  全部纯展示 —— 能不能装由后端 `blockers` 说清，前端不重算规则。 */
   async function recAssetSearch(v) {
     const did = S._recDid;
     const box = document.getElementById('cs_cand_list');
     if (!box || !did) return;
     const q = String(v || '').trim();
+    // 二选一联动：用户开始输入/扫码 ⇒ 视为选「有实物码」，自动取消外部勾选并恢复候选表
+    if (q) {
+      const ext = document.getElementById('cs_rec_ext');
+      if (ext && ext.checked) { ext.checked = false; _recExtUi(false); }
+    }
     const only = (document.getElementById('cs_cand_only') || {}).checked;
+    // 合同筛选框（右上角）：值交给后端 `contract_q` 过滤（前端只筛当前 20 条会漏）
+    const cq = String((document.getElementById('cs_cand_contract') || {}).value || '').trim();
     try {
       const r = await api('/commissioning/devices/' + did + '/asset-candidates?limit=20' +
-        (q ? '&q=' + encodeURIComponent(q) : '') + (only ? '&material_only=1' : ''));
+        (q ? '&q=' + encodeURIComponent(q) : '') + (only ? '&material_only=1' : '') +
+        (cq ? '&contract_q=' + encodeURIComponent(cq) : ''));
       const st = r.stats || {};
       const stats = document.getElementById('cs_cand_stats');
       if (stats) {
@@ -1493,14 +1516,67 @@
                 (it.material_match ? ' <span class="pill ok">模板适用</span>' : '') + '</td>' +
               '<td>' + esc([it.material_code, it.material_name].filter(Boolean).join(' ')) + '</td>' +
               '<td class="u-fs12">' + esc(it.source === 'transfer' ? '移交' : '项目领用') +
-                ' · 合同' + (it.contract_same ? '一致' : '不一致') + '</td>' +
+                (it.contract_no
+                  ? ' · <span data-act="Commissioning.hideContractHover" data-ev="mouseout">' +
+                    '<span class="cs-contract-hover" data-contract-no="' + escAttr(it.contract_no) +
+                    '" data-contract-ext="' + escAttr(it.contract_external_no || '') +
+                    '" data-contract-cust="' + escAttr(it.contract_customer_name || '') +
+                    '" data-act="Commissioning.showContractHover" data-ev="mouseover" ' +
+                    'data-args="[&quot;$el&quot;,&quot;$event&quot;]">合同 ' + esc(it.contract_no) +
+                    '</span></span>'
+                  : '') + '</td>' +
               '<td class="u-fs12">' + (ok ? '<span class="pill ok">可装</span>'
                 : esc((it.blockers || []).join('；'))) + '</td></tr>';
           }).join('') + '</tbody></table>'
-        : '<div class="muted u-fs12">没有匹配的实物码（可清空关键词，或勾「仅看模板适用物料」再试）</div>';
+        : '<div class="muted u-fs12">没有可装的实物码（可清空关键词、合同筛选、取消「仅看模板适用物料」再试；已被占用的件见上方统计，扫码可查占用原因）</div>';
     } catch (e) {
       box.innerHTML = '<div class="muted u-fs12">候选取数失败：' + esc(e.message || e) + '</div>';
     }
+  }
+
+  /** 合同筛选框输入（2026-12-16 使用者：候选表右上角合同筛选）——
+   *  以**当前主搜索词**（`#cs_rec_asset`）重查，`recAssetSearch` 内部会带上 `contract_q`。 */
+  function recContractSearch() {
+    const qEl = document.getElementById('cs_rec_asset');
+    recAssetSearch(qEl ? qEl.value : '');
+  }
+
+  /** 合同号悬停浮窗（2026-12-16）：展示「合同号 + 外部编号 + 甲方名称」。
+   *  ⚠️ 候选表每次 `recAssetSearch` 整块 `innerHTML` 重写 ⇒ 用 `data-act` 事件委托
+   *     （inline_events 支持 mouseover/mouseout 冒泡），不在行上逐个挂 listener。
+   *     `data-contract-ext/cust` 为空串时浮窗显示「—」。 */
+  function showContractHover(el, ev) {
+    const no = el.getAttribute('data-contract-no') || '';
+    const ext = el.getAttribute('data-contract-ext') || '—';
+    const cust = el.getAttribute('data-contract-cust') || '—';
+    window.showHoverCard(el, '<b>合同</b> ' + esc(no) + '\n外部编号：' + esc(ext) +
+      '\n甲方：' + esc(cust), ev);
+  }
+
+  function hideContractHover() { window.hideHoverCard(); }
+
+  /** 二选一联动（2026-12-15 用户拍板）：勾「非本公司采购」⇒ 码输入框与候选表整体禁用并清空，
+   *  反之恢复。界面上不可能再出现「勾了无实物码却还填着码」的矛盾态。 */
+  function _recExtUi(on) {
+    const codeEl = document.getElementById('cs_rec_asset');
+    const onlyEl = document.getElementById('cs_cand_only');
+    const contractEl = document.getElementById('cs_cand_contract');
+    const listEl = document.getElementById('cs_cand_list');
+    const statsEl = document.getElementById('cs_cand_stats');
+    if (codeEl) { codeEl.disabled = !!on; if (on) codeEl.value = ''; }
+    if (onlyEl) onlyEl.disabled = !!on;
+    if (contractEl) contractEl.disabled = !!on;
+    if (on) {
+      if (listEl) listEl.innerHTML = '<div class="muted u-fs12">已标记「非本公司采购」，无需选实物码</div>';
+      if (statsEl) statsEl.textContent = '';
+    }
+  }
+
+  function recAssetExtToggle() {
+    const extEl = document.getElementById('cs_rec_ext');
+    const on = !!(extEl && extEl.checked);
+    _recExtUi(on);
+    if (!on) recAssetSearch('');
   }
 
   /** 点候选行 ⇒ 只是把码填进输入框（选不选由用户最后按「装配实物」决定）。 */
@@ -1840,7 +1916,9 @@
       // 🔴 2026-10-23：「打开调试指南」—— 与「取消」同行、**最左**（用户指定位置）。
       //    行尾两颗按钮靠 `fx1` 撑开保持右对齐；本按钮**初始置灰**，
       //    由 `_loadGuideBtn` 拉到指南后再解禁（无指南 ⇒ 保持置灰 + tooltip 说明去哪儿补传）。
-      '<div class="d-flex u-gap10 u-aic">' +
+      // ⚠️ 2026-12-16：`u-gap10` 只设 `--gap` 变量，只有 `.u-row*` 等类消费它；纯 `.d-flex` 上
+      //    必须用 `u-g10`（直接 `gap:10px`）—— 否则 gap=0，「取消」与「提交本轮调试」紧贴。
+      '<div class="d-flex u-g10 u-aic">' +
       '<button class="sm ghost" id="cs_guide_btn" disabled data-act="Commissioning.openGuide" data-args="' + escAttr(JSON.stringify([did])) + '">打开调试指南</button>' +
       '<span class="fx1"></span>' +
       '<button class="ghost sm" data-act="closeModal">取消</button>' +
@@ -2062,15 +2140,20 @@
     //    这里只发「配合调试单位/人员」，多个单位/人员必须用 `/` 分隔（后端 422 兜底校验）。
     const pname = $('#cs_rec_name').value.trim();
     if (pname) body.performer_name = pname;
-    // 2026-12-15（用户拍板）：机位空着时实物码是**选填**（设备可能不是本公司的）——
-    //    扫了码 ⇒ 同事务装配并归属新段；只勾「非本公司采购」⇒ 标外部、记录不归属段；
-    //    **都不选** ⇒ 照常提交，记录不归属任何段（后端不再 400）。机位有件时**不发**
-    //    （后端走「跳过、写入当前段」那一行，发同码幂等、发异码是 400）。
+    // 2026-12-15（用户二次拍板，推翻当天早些时候的 v1.6.2「选填」）：**严格二选一** ——
+    //    机位空着时必须扫我方实物码（同事务装配并归属新段）或勾「非本公司采购」（标外部）；
+    //    **都不选 / 都选**都在前端显式拦下，不再静默取舍（后端 schema 与路由另有兜底）。
+    //    机位有件时这两个控件根本不渲染 ⇒ 一个字段都不发（后端写当前段）。
     const asmEl = $('#cs_rec_asset');
-    const asmCode = asmEl && asmEl.value ? String(asmEl.value).trim() : '';
     const extEl = $('#cs_rec_ext');
-    if (asmCode) body.asset_code = asmCode;
-    else if (extEl && extEl.checked) body.external = true;
+    if (asmEl) {
+      const asmCode = asmEl.value ? String(asmEl.value).trim() : '';
+      const ext = !!(extEl && extEl.checked);
+      if (asmCode && ext) { toast('实物码与「非本公司采购」只能二选一'); return; }
+      if (!asmCode && !ext) { toast('请扫实物码，或勾选「非本公司采购（无实物码）」'); return; }
+      if (asmCode) body.asset_code = asmCode;
+      else body.external = true;
+    }
     try {
       await api('/commissioning/devices/' + did + '/records', { method: 'POST', body: JSON.stringify(body) });
       toast('调试记录已提交', true);
@@ -3021,7 +3104,7 @@
    *     整屏宽 ⇒ 表格 `table-layout:auto` 把其余列挤扁 ⇒ **操作列按钮被压成两行**
    *     （截图里「迁移/编辑/共享/删除」竖排），看起来像"按钮样式变了"。
    *     ⇒ 列表只需回答「有几个」；要看内容点「编辑」进弹窗（那里是完整矩阵表）。
-   *  ⚠️ **文案恒定同字数**（`前置N项/调试N项`，含 0）：两段都是「数字 + 项」，
+   *  ⚠️ **文案恒定同字数**（`前置N项 / 调试N项`，含 0）：两段都是「数字 + 项」，
    *     0 也照样出现 ⇒ 该列 max-content 只随**数字位数**变（1→2 位），不随「有无前置」跳变
    *     ⇒ 满足 §4.3 / `R-0159`「列宽与状态无关」。⚠️ 别改回「有前置才显示」——
    *     那会让 0↔非0 时整表横向重排（本仓已吃过一次，见 `tplListHtml` 状态列的长注释）。
@@ -3032,8 +3115,8 @@
     const presN = (t.preconditions || []).filter(Boolean).length;
     const full = list.map((it, i) => (i + 1) + '. ' + (it.name || '')).join('\n') +
       (presN ? '\n前置条件：' + (t.preconditions || []).filter(Boolean).map(p => p.name || '').join('、') : '');
-    return '<td title="' + escAttr(full || '（无调试项）') + '">' +
-      '<span class="muted">前置' + presN + '项</span>/调试' + list.length + '项</td>';
+    return '<td class="u-nowrap" title="' + escAttr(full || '（无调试项）') + '">' +
+      '<span class="muted">前置' + presN + '项</span> / 调试' + list.length + '项</td>';
   }
 
   /** 列表「名称」格：`u-minw300` 撑住长模板名不换行 + `title` 兜住超长名（悬停看全名）。
@@ -3046,19 +3129,20 @@
    *  ⚠️ 模板名**可以很长**（「常规机电设备 · 给排水与消防 / 清水泵」这种），超过 min-width
    *     仍会换行 —— 此时 `title` 保证信息不丢（`u-ellip` 未加：换行可读性优于省略号，
    *     且 `.tbl` 是 auto 布局，强行 `nowrap`+省略号会让长名整段看不见）。 */
-  /** 列表「适用物料」格（§7.1）：优先显示前 2 个物料名 + 「等 N 个」，名字未缓存时退化为
-   *  「适用物料 N」—— ⚠️ **不要**在这里逐行请求物料（100 行 = 100 次查询）；物料清单只在
-   *  打开编辑弹窗时取一次并缓存到 `S._matName`。 */
+  /** 列表「适用物料」格（§7.1）：**只报数量**（「适用物料 N」），完整清单进 `title` 悬停可见。
+   *  🔴 2026-12-16（使用者：物料多后列高撑高、按钮和状态被挤成两行）：与 `tplItemsCell` 同款取舍 ——
+   *     原写法显示「前 2 个物料名 + 等 N 个」，名字一长（「M004 Codex单码测试设备、M005 演示编码器
+   *     等 4 个」）在 `.tbl` 的 `table-layout:auto` 下把「状态」「操作」两列挤扁：状态 pill 折成
+   *     2 行、操作按钮折成 2 行、整行 47px→69px（1440 视口实测）。列表只回答「有几个」；
+   *     要看谁是「编辑」进弹窗的完整表格。⚠️ 名称是否已缓存都出**同一文案**（避免加载前后列宽跳）。
+   *  ⚠️ **不要**在这里逐行请求物料（100 行 = 100 次查询）；清单只在打开编辑弹窗时取一次缓存到 `S._matName`。 */
   function tplMatCell(t) {
     const ids = t.material_ids || [];
-    if (!ids.length) return '<td class="muted u-fs12" title="未设适用物料：候选不按物料初筛/排序">未设</td>';
+    if (!ids.length) return '<td class="muted u-fs12 u-nowrap" title="未设适用物料：候选不按物料初筛/排序">未设</td>';
     const m = S._matName || {};
     const named = ids.map(id => m[id]).filter(Boolean);
-    const txt = named.length
-      ? (named.slice(0, 2).join('、') + (ids.length > 2 ? ' 等 ' + ids.length + ' 个' : ''))
-      : ('适用物料 ' + ids.length);
-    return '<td class="u-fs12" title="' + escAttr('共 ' + ids.length + ' 个：' + (named.join('、') || '（名称未加载）')) +
-      '">' + esc(txt) + '</td>';
+    const tip = '共 ' + ids.length + ' 个：' + (named.join('、') || '（名称未加载）');
+    return '<td class="u-fs12 u-nowrap" title="' + escAttr(tip) + '">适用物料 ' + ids.length + '</td>';
   }
 
   function tplNameCell(t) {
@@ -3095,11 +3179,13 @@
         // ⚠️ 所以两枚角标**必须同字数 + 同 `.pill` 基类**（`.pill.ok` 只改颜色、不动几何）。
         //    改文案（如「启用」→「已启用」）就会让这条不变量失效 ⇒ 守卫
         //    `tests/e2e/test_commissioning_shared_library.py::test_status_toggle_does_not_reflow_the_table`
-        '<td>' + (t.is_active ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>') + '</td>' +
+        // 🔴 2026-12-16：状态列与操作列加 `u-nowrap` —— 防 `table-layout:auto` 在其它列内容变长时
+        //    把这两列挤窄（pill/按钮文字折成两行、行高被撑高；使用者报「按钮和状态应该和单行一样」）。
+        '<td class="u-nowrap">' + (t.is_active ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>') + '</td>' +
         // ⚠️ 操作列的多枚按钮**必须包一层带 `gap` 的 flex**（2026-09-27 使用者报「按钮紧贴」）：
         //    按钮直接串在 `<td>` 里是**行内相邻**、彼此 0 间距，`ghost` 还各带 1px 边框 ⇒ 视觉上
         //    两枚按钮的边框贴在一起像一枚。零新增类 —— `u-g8` 是既有工具类（§4.5：先 grep 复用）。
-        '<td class="u-minw190"><div class="d-flex u-g8">' + ops + '</div></td></tr>';
+        '<td class="u-minw190 u-nowrap"><div class="d-flex u-g8">' + ops + '</div></td></tr>';
     }).join('');
     const headLeft =
       '<span class="sec-title u-fs13 u-m0">模板（分类：' + esc(catPath(cat.id)) + '）</span>' +
@@ -3187,9 +3273,9 @@
         tplItemsCell(t) +
         // 同 `tplListHtml`：状态列**两态都出角标** + 两枚**同字数/同 `.pill` 基类** ——
         // 理由（列宽不变量）与实测读数见那里的长注释，别只挑一处改。
-        '<td>' + (t.is_active ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>') + '</td>' +
+        '<td class="u-nowrap">' + (t.is_active ? '<span class="pill ok">启用</span>' : '<span class="pill">停用</span>') + '</td>' +
         // ⚠️ 同 `tplListHtml`：操作列多按钮必须包带 `gap` 的 flex，否则按钮紧贴（使用者 2026-09-27 报）。
-        '<td class="u-minw190"><div class="d-flex u-g8">' + ops + '</div></td></tr>';
+        '<td class="u-minw190 u-nowrap"><div class="d-flex u-g8">' + ops + '</div></td></tr>';
     }).join('');
     return '<div class="d-flex u-aic u-g10 u-mb4 u-fww">' +
       '<span class="sec-title u-fs13 u-m0">共享模板库（跨项目）</span>' +
@@ -3723,64 +3809,121 @@
       '<button class="sm ghost" data-act="Commissioning.tplPreDel" data-args="[&quot;$el&quot;]">✕</button></div>').join('');
   }
   // ---------------- 模板「适用物料」（§7.1，v1.6.1） ----------------
-  /** 串号物料候选（**只列** `tracking_mode='serial'`）。
+  /** 串号物料候选（**新建时只列** `tracking_mode='serial'`）。
    *
    *  ⚠️ **含停用**：配置期不隐藏、只加灰标 —— 与「阶段停用仍列出」同族理由，
    *     隐藏会让使用者以为物料没了、或以为已选中的归属被系统悄悄改掉。
-   *  ⚠️ 数量物料**不列**：它永远筛不出实物码，列进来只是噪音（这就是「只按串号」的依据）。
+   *  ⚠️ 数量物料**不作为新建候选**：它永远筛不出实物码，列进来只是噪音 —— 但
+   *     **已被本模板绑定的 quantity 物料仍要在弹窗里列出**（`_tplMatBlock` 从
+   *     `S._allMats` 补入、标「数量物料」灰标），否则存量归属不可见、且保存被静默删。
    *  ⚠️ 物料清单**非必选**（L1）：留空 = 候选不按物料初筛/排序，不是错误。
-   *  一次取全量后缓存（`S._serialMats`）—— 不要按行懒加载，否则列表 100 行就是 100 次查询。 */
+   *  一次取全量后缓存（`S._serialMats` / `S._allMats`）—— 不要按行懒加载，否则列表 100 行就是 100 次查询。 */
   async function _serialMats() {
     if (S._serialMats) return S._serialMats;
     let all = [];
     try { all = await api('/materials?limit=1000'); } catch (e) { all = []; }
-    S._serialMats = (all || []).filter(m => m && m.tracking_mode === 'serial');
+    // 🔴 2026-12-15：全量物料也缓存（`S._allMats`）—— 弹窗要把「已绑但非串号」的物料
+    //    补一行（灰标「数量物料」），否则存量里 quantity 物料绑在模板上时，UI 看不到、
+    //    却在「保存」时被全量替换静默删掉（列表显示 2、弹窗只显示 1 的根因）。
+    // `_matName` 也改从**全量**建索引（原来只索引 serial）：存量绑了数量物料时列表格能显示
+    //    其名字，而不是退化成「适用物料 N」只数不名。
+    S._allMats = all || [];
+    S._serialMats = S._allMats.filter(m => m && m.tracking_mode === 'serial');
     S._matName = {};
-    S._serialMats.forEach(m => { S._matName[m.id] = (m.code || '') + ' ' + (m.name || ''); });
+    S._allMats.forEach(m => { S._matName[m.id] = (m.code || '') + ' ' + (m.name || ''); });
     return S._serialMats;
   }
 
-  /** 「适用物料」多选块：可搜、可清空、非必选。选中态存在 DOM 的 `checked` 上（同模板项阶段列
-   *  的取舍：勾选是配置值，不另建一份 JS 状态，省掉一处会忘记同步的地方）。 */
+  /** 「适用物料」多选块（2026-12-15 重做交互）：搜索框输入即模糊初筛候选，点候选行切换选中，
+   *  已选物料在上方以 chip 聚合展示（「、」分隔、× 逐个移除。选中态仍只存 DOM 的 `checked`
+   *  上——真源唯一，`submitTpl` 与 chip 区都读它，省掉一处会忘同步的 JS 状态。 */
   function _tplMatBlock(selIds, mats) {
     const sel = new Set(selIds || []);
-    if (!mats.length) {
+    // 🔴 候选 = 串号物料 ∪ 「本模板已绑的非串号物料」。存量 quantity 物料绑过就保留，
+    //    否则那条归属 UI 不可达、保存即被全量替换静默删（同契约 ⑭「停用≠归属非法」）。
+    const extra = (S._allMats || []).filter(m => m &&
+      m.tracking_mode !== 'serial' && sel.has(m.id) && !mats.some(s => s.id === m.id));
+    const shown = mats.concat(extra);
+    if (!shown.length) {
       return '<div class="u-para"><b>适用物料（可选）</b>' +
         '<div class="muted u-fs12">本系统还没有串号类物料（实物码只对串号物料发放）。</div></div>';
     }
-    const rows = mats.map(m => '<label class="cs-tmat-row" data-q="' +
-        escAttr(((m.code || '') + ' ' + (m.name || '')).toLowerCase()) + '">' +
-        '<input type="checkbox" class="libtag-ck u-wauto cs_t_mat" value="' + m.id + '"' +
-        (sel.has(m.id) ? ' checked' : '') + ' />' +
-        '<span class="cs-tmat-txt' + (m.is_active === false ? ' muted' : '') + '">' +
-        esc(m.code || '') + ' ' + esc(m.name || '') +
-        (m.is_active === false ? '<span class="pill u-ml6">停用</span>' : '') + '</span></label>').join('');
+    // 候选行：照「调试提交实物码候选」的表格版式（编码按钮 / 物料 / 类型 / 状态）。
+    // 整行可点（data-act=tplMatToggle），checkbox 是隐藏真源；行内 button 无 data-act，
+    // 点击冒泡到 tr 触发同一次 toggle（不要加 data-stop，否则冒泡被截断）。
+    const rows = shown.map(m => {
+      const on = sel.has(m.id);
+      const label = ((m.code || '') + ' ' + (m.name || '')).trim();
+      return '<tr class="cs-tmat-row' + (on ? ' on' : '') + '" data-q="' +
+        escAttr(label.toLowerCase()) + '" data-label="' + escAttr(label) + '" ' +
+        'data-act="Commissioning.tplMatToggle" data-args="' + escAttr(JSON.stringify([m.id])) + '">' +
+        '<td class="u-nowrap"><input type="checkbox" class="cs_t_mat hidden" value="' + m.id + '"' +
+        (on ? ' checked' : '') + ' /><button class="sm ghost">' + esc(m.code || '') + '</button></td>' +
+        '<td>' + esc(m.name || '') +
+        (m.is_active === false ? ' <span class="pill u-ml6">停用</span>' : '') +
+        (m.tracking_mode !== 'serial' ? ' <span class="pill u-ml6">数量物料</span>' : '') + '</td>' +
+        '<td class="u-fs12">' + (m.tracking_mode !== 'serial' ? '数量物料' : '串号') + '</td>' +
+        '<td class="u-nowrap"><span class="pill ok cs-tmat-on">已选</span>' +
+        '<span class="muted u-fs12 cs-tmat-off">未选</span></td></tr>';
+    }).join('');
     return '<div class="u-para"><b>适用物料（可选，非必选）</b>' +
-      '<div class="muted u-fs11 u-mb6">只用于<b>候选初筛与排序</b>（物料命中置顶打标），<b>不硬拦</b> —— ' +
-      '现场用非清单物料、临时替代件都能装。数量物料不在列表里（永远筛不出码）。</div>' +
-      '<input id="cs_t_matq" autocomplete="off" placeholder="按编码/名称搜索" ' +
+      '<div class="muted u-fs11 u-mb6">已选物料只是调试选码时的<b>初筛与排序提示</b>（命中置顶打标），' +
+      '<b>不限制</b>能装什么 —— 现场用非清单物料、临时替代件照样能装。数量物料筛不出实物码，' +
+      '不作为新候选；已绑定的仍列出、可移除。</div>' +
+      '<div class="cs-tmat-sel u-mb6" id="cs_t_mats_sel"></div>' +
+      '<input id="cs_t_matq" autocomplete="off" placeholder="输入编码/名称筛选候选（可多选）" ' +
         'data-act="Commissioning.tplMatSearch" data-ev="input" data-args="[&quot;$value&quot;]" />' +
-      '<span class="muted u-fs12 u-ml10" id="cs_t_matcnt"></span>' +
-      '<div class="u-scroll u-mxh230 u-mt6" id="cs_t_mats">' + rows + '</div>' +
+      '<div class="u-scroll u-mxh230 u-mt6" id="cs_t_mats"><table class="tbl"><thead>' +
+      '<tr><th>物料编码</th><th>物料</th><th>类型</th><th>状态</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>' +
       '<button class="sm ghost u-mt6" data-act="Commissioning.tplMatClear">清空选择</button></div>';
+  }
+
+  /** 刷新「已选 chip」区：读 checkbox 真源，按「、」分隔，× 逐个移除。 */
+  function _tplMatChips() {
+    const box = document.getElementById('cs_t_mats_sel');
+    if (!box) return;
+    const sels = Array.from(document.querySelectorAll('#cs_t_mats .cs_t_mat'))
+      .filter(ck => ck.checked);
+    if (!sels.length) {
+      box.innerHTML = '<span class="muted u-fs12">未选（不参与初筛）</span>';
+      return;
+    }
+    box.innerHTML = sels.map((ck, i) => {
+      const row = ck.closest('.cs-tmat-row');
+      const txt = (row && row.getAttribute('data-label')) || ck.value;
+      return (i ? '<span class="muted u-fs12 u-ml6">、</span>' : '') +
+        '<span class="chip">' + esc(txt) +
+        '<button class="x" title="移除该物料" data-act="Commissioning.tplMatRemove" ' +
+        'data-args="' + escAttr(JSON.stringify([+ck.value])) + '">×</button></span>';
+    }).join('');
   }
 
   /** 物料搜索：只做**行显隐**（不重建 DOM，勾选态自然保留）。 */
   function tplMatSearch(v) {
     const q = String(v || '').trim().toLowerCase();
-    let on = 0;
     document.querySelectorAll('#cs_t_mats .cs-tmat-row').forEach(row => {
       const hit = !q || (row.getAttribute('data-q') || '').indexOf(q) >= 0;
       row.classList.toggle('hidden', !hit);
     });
-    document.querySelectorAll('#cs_t_mats .cs_t_mat').forEach(ck => { if (ck.checked) on++; });
-    const cnt = document.getElementById('cs_t_matcnt');
-    if (cnt) cnt.textContent = on ? '已选 ' + on + ' 个物料' : '未选（不参与初筛）';
   }
+
+  /** 点候选行 ⇒ 切换该物料选中态（checkbox 真源 + 行高亮 + chip 区重绘）。 */
+  function tplMatToggle(id) {
+    const ck = document.querySelector('#cs_t_mats .cs_t_mat[value="' + id + '"]');
+    if (!ck) return;
+    ck.checked = !ck.checked;
+    const row = ck.closest('.cs-tmat-row');
+    if (row) row.classList.toggle('on', ck.checked);
+    _tplMatChips();
+  }
+
+  function tplMatRemove(id) { tplMatToggle(id); }
 
   function tplMatClear() {
     document.querySelectorAll('#cs_t_mats .cs_t_mat').forEach(ck => { ck.checked = false; });
-    tplMatSearch('');
+    document.querySelectorAll('#cs_t_mats .cs-tmat-row').forEach(r => r.classList.remove('on'));
+    _tplMatChips();
   }
 
   async function openTplModal(tplId) {
@@ -3822,7 +3965,7 @@
     // 存量模板打开时行内已勾好的格子要把**列头**点亮/置灰（含半选）—— HTML 属性只能表达
     // 全不选/全选两种态，半选必须在 DOM 上补，故渲染完统一同步一次。
     _syncAllStageColHeads($('#cs_t_items'));
-    tplMatSearch('');          // 初始化「已选 N 个物料」计数
+    _tplMatChips();            // 初始化「已选物料」chip 区（读 checkbox 真源）
   }
   /** 追加一个空调试项行（插到 `<tbody>` 末尾，**不是**容器末尾）。
    *  ⚠️ 「要不要带阶段列」由**容器上的 `data-with-stages`** 决定，而不是另加参数 ——
@@ -4786,7 +4929,8 @@
     openVoidDialog, submitVoid, openUnvoidDialog, submitUnvoid,
     openRecord, submitRecord, openRecords, openRecordEdit, submitRecordEdit, deleteRecord,
     // 实物码（v1.6.1 §7.3）：弹窗内选码 / 候选 / 装配 / 拆下 —— 两个原子动作，无「换装」
-    recAssetSearch, recAssetPick, recAssetAssemble, recAssetDetach,
+    recAssetSearch, recAssetPick, recAssetAssemble, recAssetDetach, recAssetExtToggle,
+    showContractHover, hideContractHover, recContractSearch,
     openAssetDetail, printSegments,
     stageSwitch, reopenStage, freeRowAdd, freeRowDel,
     uploadAtts, delAttachment,
@@ -4797,7 +4941,7 @@
     catToggle, catSearch, catFoldAll, catNameClick,
     openCatModal, submitCat, openCatEdit, submitCatEdit, deleteCat,
     openTplModal, tplItemAdd, tplItemDel, tplPreAdd, tplPreDel, submitTpl, deleteTpl,
-    tplMatSearch, tplMatClear,
+    tplMatSearch, tplMatToggle, tplMatRemove, tplMatClear,
     // R-0161 刀 5：模板项「所属阶段」= 矩阵勾选表（行=调试项 / 列=阶段 / 格=勾选 + 列头批量）
     tplItemStageCell, tplItemStageCol,
     openTplMove, submitTplMove,

@@ -254,9 +254,12 @@ async def create_record(
         dev.asset_external = True
         segment_id = None
     else:
-        # 2026-12-15（用户拍板）：不装码、也不标外部 ⇒ **照常提交**（设备可能不是本公司的），
-        # 记录不归属实物段（与「标外部」的记录同口径，但不改 `asset_external` 标记）。
-        segment_id = None
+        # 2026-12-15（用户二次拍板，推翻当天早些时候的 v1.6.2「选填」）：**严格二选一** ——
+        # 机位空着时必须扫我方实物码或勾「非本公司采购」，不许都不选。
+        # ⚠️ 本分支只在**机位空着**时到达：有在装段走上面的 `open_seg_id is not None`，
+        #    那一路不带码/不勾外部是合法的（记录写当前段），不要在这里误伤。
+        raise HTTPException(
+            400, "请扫实物码，或勾选「非本公司采购（无实物码）」；二者只能选一项")
 
     # ---- ①' 阶段写闸：阶段须存在 / 同项目 / 启用，且用户获该阶段授权 ----
     stage = await _get_stage(db, body.stage_id)
