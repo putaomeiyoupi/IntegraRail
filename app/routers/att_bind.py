@@ -26,6 +26,33 @@ from .attachments import (
 router = APIRouter(prefix="/attachments", tags=["附件"])
 
 
+async def _bind_targets_acl(
+    request: Request, current_user: models.User, db: AsyncSession,
+    body: schemas.AttachmentBindIn, src: models.Attachment, targets: List[int],
+) -> List[models.Attachment]:
+    """绑定前的权限闸（源读 + 每个目标写）+ 幂等筛选；返回 `existing` 行。
+
+    幂等：已绑过的目标不再重复建行（同 owner + 同 storage_key），由调用方跳过。
+    """
+    # 源：读权限（无权即 403，不做静默跳过 —— 用户是显式指定这个文件的）
+    await _ensure_attachment_access(
+        request, current_user, db, src.owner_type, src.owner_id, need_write=False
+    )
+    acl_memo: dict = {}
+    for _t in targets:
+        await _ensure_attachment_access(
+            request, current_user, db, body.owner_type, _t, need_write=True, memo=acl_memo
+        )
+    existing = (await db.execute(
+        select(models.Attachment).where(
+            models.Attachment.owner_type == body.owner_type,
+            models.Attachment.owner_id.in_(targets),
+            models.Attachment.storage_key == src.storage_key,
+        )
+    )).scalars().all()
+    return list(existing)
+
+
 @router.post("/bind", response_model=List[schemas.AttachmentRead])
 async def bind_attachments(
     body: schemas.AttachmentBindIn,
@@ -53,25 +80,7 @@ async def bind_attachments(
         raise HTTPException(status_code=404, detail="源附件不存在")
     if src.owner_type != body.owner_type:
         raise HTTPException(status_code=400, detail="源附件类型与目标不一致，无法复用")
-    # 源：读权限（无权即 403，不做静默跳过 —— 用户是显式指定这个文件的）
-    await _ensure_attachment_access(
-        request, current_user, db, src.owner_type, src.owner_id, need_write=False
-    )
-    acl_memo: dict = {}
-    for _t in targets:
-        await _ensure_attachment_access(
-            request, current_user, db, body.owner_type, _t, need_write=True, memo=acl_memo
-        )
-    # 幂等：已绑过的目标不再重复建行（同 owner + 同 storage_key）
-    existing = (
-        await db.execute(
-            select(models.Attachment).where(
-                models.Attachment.owner_type == body.owner_type,
-                models.Attachment.owner_id.in_(targets),
-                models.Attachment.storage_key == src.storage_key,
-            )
-        )
-    ).scalars().all()
+    existing = await _bind_targets_acl(request, current_user, db, body, src, targets)
     done_ids = {a.owner_id for a in existing}
     todo = [t for t in targets if t not in done_ids]
     source_tag = (

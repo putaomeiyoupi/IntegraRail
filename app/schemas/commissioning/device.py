@@ -5,6 +5,7 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 from ..common import ORMModel
+from .asset import AssetSummaryRead
 
 
 class DeviceCreate(BaseModel):
@@ -133,6 +134,13 @@ class DeviceRead(ORMModel):
     #    `record_count > 0 ⇒ 不可删`，即**缺字段时从宽**（不误锁删除），
     #    且后端 `delete_device` 的 400 仍是最终防线（两层都留着）。
     record_count: int = 0
+    # ---- 实物码（2026-12-15，迁移 0036）----
+    # `asset_external=true` = 非本公司采购、无我方码 ⇒ 必须没有未卸载的装配段（业务层不变式）。
+    # 与「未装」是两件事：前者是事实，后者是待办（§5.4）。
+    asset_external: bool = False
+    # 当前件摘要（台账「实物码」列）：空 = 未装。列表页由后端一次聚合填充，
+    # 单点读路径若未填则为 None（前端按「未装」渲染，且不据此判可不可以装）。
+    asset_summary: Optional[AssetSummaryRead] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

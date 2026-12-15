@@ -246,6 +246,10 @@ _RESET_TABLES: tuple = (
     # 调试管理（0037，v2.1；子表在前；均 FK→users/project_nodes 等，须在父表之前清空。
     # project_nodes.created_by FK→users → 亦须在 users 之前）
     "commissioning_record_items",        # 记录逐项明细（FK→records CASCADE）
+    # 装配段（0036 / 2026-12-15）：FK→devices CASCADE + inventory_assets/users RESTRICT，
+    # 且 commissioning_records.device_asset_id → 本表（SET NULL）⇒ **必须排在 records 与
+    # devices / inventory_assets 之前**（子先父）。
+    "commissioning_device_assets",       # 设备位置 × 实物 × 在装区间
     "commissioning_records",             # 调试记录（FK→devices CASCADE + users + stages）
     # 多调试阶段（v3.0，迁移 0067）：**子表在前**。
     # ⚠️ 顺序要求（漂移哨兵 test_reset_tables_ordered_child_before_parent 会校验）：
@@ -258,6 +262,9 @@ _RESET_TABLES: tuple = (
     "commissioning_device_stage_states",  # 「设备 × 阶段」结论（FK→devices/stages）
     "user_project_stage_permission",      # 阶段级授权（FK→users/stages）
     "commissioning_stage_audit",          # 阶段审计 append-only（FK→users；stage/device 无 FK）
+    # 模板 ↔ 物料清单（0036 / 2026-12-15）：FK→commissioning_templates CASCADE + materials RESTRICT
+    # ⇒ 必须排在两张父表（commissioning_templates / materials）之前。
+    "commissioning_template_materials",
     "commissioning_templates",           # 调试模板（FK→categories）
     "commissioning_permission_audit",    # 项目树 ACL 审计（FK→users；node 无 FK）
     # 用户管理操作审计（P2-#2，迁移 0043）：actor_id/target_user_id 均 FK→users，
@@ -842,12 +849,10 @@ async def _seed_demo_business(db: AsyncSession, admin_id: Optional[int]) -> None
     )
     db.add(so2); await db.flush()
     # 库存销售不产生到货单（货早已在我方仓）⇒ 移交直接引用下单行。
-    # 🔴 R-0267 / D4：**两列都要写**，它们在本演示明细上同时存在：
-    #    - arrived_qty = 5：来自下方 sa3（直供采购供货的到货单，有采购来源 arr3）；
-    #    - sellable_qty = 5：来自 so2（库存销售下单，fulfillment='stock'）。
-    #    只写 arrived_qty ⇒ `sellable_eq_stock` 报 1 行；只写 sellable_qty ⇒
-    #    `arrived_eq_shipments` 与「已到货 < 已移交」各报 1 行（三库体检实测）。
-    s_item2.delivered_qty = Decimal("10"); s_item2.arrived_qty = Decimal("5"); s_item2.sellable_qty = Decimal("5")
+    # v7（2026-12-15）：sellable_qty 已退役（迁移 0037 清零），不再写入；本行已到货 5
+    # 来自下方 sa3（直供采购供货的到货单，有采购来源 arr3），已下单 10 = so2(5)+so3(5)，
+    # 已到货 5 与已移交 5 持平（数量链 arrived_qty >= transferred_qty）。
+    s_item2.delivered_qty = Decimal("10"); s_item2.arrived_qty = Decimal("5")
     tr2 = models.TransferRecord(
         contract_id=sc.id, shipment_id=so2.id, from_warehouse_id=wh_main.id,
         to_warehouse_id=wh_cust.id, qty=5, transfer_date=_d("2026-02-21"), handler="李工",

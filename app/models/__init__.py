@@ -45,9 +45,11 @@ from .audit import AuditArchiveConfig, AuditArchiveRun, AuditTx, ChangeLog
 from .numbering import NumberAllocation, NumberingTemplate, NumberingTemplateAudit
 from .printing import PrintBatch, PrintBatchRecord, PrintLog, PrintTemplate
 from .commissioning import (
-    CommissioningCategory, CommissioningDeviceStageState, CommissioningPermissionAudit,
+    CommissioningCategory, CommissioningDeviceAsset, CommissioningDeviceStageState,
+    CommissioningPermissionAudit,
     CommissioningRecord, CommissioningRecordItem, CommissioningStage, CommissioningStageAudit,
-    CommissioningTemplate, Device, ProjectNode, UserProjectPermission, UserProjectStagePermission,
+    CommissioningTemplate, CommissioningTemplateMaterial, Device, ProjectNode,
+    UserProjectPermission, UserProjectStagePermission,
 )
 from .warehouse import (
     DOC_STATUSES, INBOUND_BIZ_TYPES, MOVE_BIZ_TYPES, MOVEMENT_MODES, MOVEMENT_TYPES,

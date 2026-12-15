@@ -120,11 +120,24 @@ class PrintPayloadIn(BaseModel):
 
     ⚠️ `signatories` / `extras` 不参与取数（纯打印期数据），故**不在此入参**；
        它们由前端渲染、随打印批次快照留存（见 §4.5 / §4.6）。
+
+    🔴 2026-12-15（方案 v1.6.1 §7.6 要点 12/13）：**打印范围分两个入口**
+    - `scope=current`（**默认**）：主入口，按**设备**出，只打该设备**当前件**；
+      入参 = `device_ids` + `stage_ids`（与改造前逐字一致 ⇒ 前端三个现有调用点不传 `scope` 即旧行为）。
+    - `scope=segments`：独立入口（换下件：实物码详情 → 调试段；设备详情 → 更换历史），
+      按**装配段**出；入参 = `segment_ids`，**不传 `device_ids` / `stage_ids`**
+      —— 阶段由后端按段所在设备所属项目解析（调用方手里那组阶段是「当前选中项目」的，
+      历史件可能装在别的项目下，用它会 404「部分调试阶段不存在」）。
+    两套同时给 ⇒ 422（**不静默取舍**）。
+    ⚠️ `device_ids` / `stage_ids` 因此从「必填」改为「按 scope 必填」：
+       原 `min_length=1` 会把「按段出」这张请求挡在 Pydantic 校验层（422），实现者无从下手。
     """
     mode: Literal["record", "report"] = "report"
     merge: Literal["single", "book", "matrix"] = "single"
-    device_ids: List[int] = Field(min_length=1, max_length=200)
-    stage_ids: List[int] = Field(min_length=1, max_length=10)
+    scope: Literal["current", "segments"] = "current"
+    device_ids: List[int] = Field(default_factory=list, max_length=200)
+    stage_ids: List[int] = Field(default_factory=list, max_length=10)
+    segment_ids: List[int] = Field(default_factory=list, max_length=200)
     include_void: bool = False
 
 
@@ -170,11 +183,31 @@ class PrintDeviceOut(BaseModel):
     template_name: Optional[str] = None
     ok: bool = False
     missing_count: int = 0
+    # 🔴 2026-12-15（§7.6 要点 10 / T33）：**页头项目名一律取段所在项目**。
+    #   独立入口天然跨项目（一件实物返修后可能装到别的项目的设备上），
+    #   前端原来的「当前选中节点名」在那种场景下会印成 B 项目的纸上写着 A 项目。
+    #   故后端直接给出设备所属**项目根**名；主入口与它取值相同，不影响既有版面。
+    project_name: Optional[str] = None
     # report 页「调试人员」= 该阶段最后一轮的提交人（record 模式用 rounds[].performed_by_name）
     performer_name: Optional[str] = None
     # report 用 items；record 用 rounds —— 二者按 mode 只填一个，避免把两套数据都传一遍
     items: List[PrintItemOut] = Field(default_factory=list)
     rounds: List[PrintRoundOut] = Field(default_factory=list)
+    # ---- 实物码（2026-12-15，方案 v1.6.1 §7.6 要点 3）----
+    # 一份凭证 = 一件实物 × 一个阶段。实物码**必印、不做开关** —— 凭证上少了实物码
+    # 就等于没有凭证资格；物料与出厂序列号跟随同一行（拆开只会造出「有码没型号」的怪凭证）。
+    # ⚠️ **全部可空**：存量设备（无装配段）、外部设备（无我方码）原样打，字段为 None，
+    #    前端印「未绑定」/「外部设备」。
+    asset_code: Optional[str] = None
+    asset_material_code: Optional[str] = None
+    asset_material_name: Optional[str] = None
+    asset_vendor_serial: Optional[str] = None
+    segment_id: Optional[int] = None
+    segment_seq: Optional[int] = None        # 第几件（凭证编号后缀 S{n} 与页头「第 N 件」都用它）
+    segment_total: Optional[int] = None      # 该设备共几件（「第 N 件 / 共 M 件」）
+    segment_installed_at: Optional[datetime] = None
+    segment_removed_at: Optional[datetime] = None       # 非空 = 已拆下（独立入口才会出现）
+    segment_removed_reason: Optional[str] = None
 
 
 class PrintGroupOut(BaseModel):

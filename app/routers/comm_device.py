@@ -62,6 +62,7 @@ from .commissioning import (
     _require_node_write,
     _visible_node_ids,
 )
+from .comm_asset import _asset_summary, asset_summary_map
 
 router = APIRouter(prefix="/commissioning", tags=["调试管理"])
 
@@ -78,6 +79,8 @@ async def _device_read(d: models.Device, db) -> schemas.DeviceRead:
     if d.template_id is not None:
         tpl = await db.get(models.CommissioningTemplate, d.template_id)
         rd.template_name = tpl.name if tpl else None
+    # 台账「实物码」列（§7.4）：当前件 / 外部 / 未装三态由 `asset_external` + 本字段共同表达
+    rd.asset_summary = await _asset_summary(db, d)
     return rd
 
 
@@ -187,11 +190,13 @@ async def list_devices(
         )).all():
             rec_counts[did] = cnt
     out = []
+    summaries = await asset_summary_map(db, [d.id for d in rows])
     for d in rows:
         rd = schemas.DeviceRead.model_validate(d)
         if d.template_id in tnames:
             rd.template_name = tnames[d.template_id]
         rd.record_count = rec_counts.get(d.id, 0)
+        rd.asset_summary = summaries.get(d.id)
         out.append(rd)
     return out
 

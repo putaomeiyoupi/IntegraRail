@@ -1,5 +1,5 @@
 """/commissioning · 设备在册状态（作废 / 恢复 / 迁移 / 重开）（R-0341：从 comm_device.py 拆出）。"""
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select, func
@@ -56,6 +56,12 @@ async def void_device(
        与「审计要可解释」冲突。
     ⚠️ **允许作废带记录的设备** —— 这正是作废的目的（物理删除被 CASCADE 挡住）。
        作废**不清任何历史**：记录 / 逐项明细 / 阶段状态全部原样保留可查。
+    🔴 2026-12-15（方案 v1.6.1 §5.3 第 5 行）：作废必须**关闭当前在装段**
+       （`removed_at/by` + `remove_reason='设备作废'`）—— 那台设备已经不在了，
+       实物当然不在它上面。关闭后 `uq_cda_asset_open` 不再命中 ⇒ **码立刻可装到别处**
+       （这正是「作废」而不是「停用」的实际含义，不关段就把码永久锁死在报废机上）。
+       ⚠️ 与「拆下」的差别：拆下要**删结论行**（结论是当前装配的进度缓存），
+          作废**不删**（本函数的承诺是「历史一行不动」，作废设备的成果要留着可查）。
     """
     dev = await _get_device(db, device_id)
     await _require_node_write(db, user, dev.project_node_id)
@@ -67,6 +73,17 @@ async def void_device(
     dev.is_active = False          # ← 不变式：作废必然停用
     dev.void_reason = body.reason
     dev.voided_at = func.now()
+    # §5.3：关闭当前在装段（释放实物码）。不建新段、不删结论行、不动记录。
+    open_seg = await db.scalar(
+        select(models.CommissioningDeviceAsset).where(
+            models.CommissioningDeviceAsset.device_id == dev.id,
+            models.CommissioningDeviceAsset.removed_at.is_(None),
+        )
+    )
+    if open_seg is not None:
+        open_seg.removed_at = func.now()
+        open_seg.removed_by = user.id
+        open_seg.remove_reason = "设备作废"
     await _void_audit(db, user.id, dev, "void", project_id, body.reason)
     await db.commit()
     await db.refresh(dev)
@@ -106,6 +123,32 @@ async def unvoid_device(
     return {"ok": True, "is_void": dev.is_void, "is_active": dev.is_active}
 
 
+async def _refresh_relocate_frozen(
+    db: AsyncSession, changed: List[models.Device],
+) -> Tuple[int, int]:
+    """v2.3 单维重算：冻结仅来自项目树维度（宿主节点非叶子 → `frozen_node`）。
+
+    目标侧已保证新节点为叶子；未变更节点按实时叶子性判定；
+    仍非叶子的设备保持冻结（需先在项目树删子层或再迁移）。
+    返回 `(thawed, still_frozen)`。
+    """
+    node_ids = {d.project_node_id for d in changed}
+    branch_node_ids = {r[0] for r in (await db.execute(
+        select(models.ProjectNode.parent_id).where(
+            models.ProjectNode.parent_id.in_(node_ids)))).all()}
+    thawed = still_frozen = 0
+    for dev in changed:
+        fn = dev.project_node_id in branch_node_ids   # 项目维度仍非叶子 → 保持冻结
+        dev.frozen_node = fn
+        dev.is_frozen = fn
+        if fn:
+            still_frozen += 1
+        else:
+            dev.frozen_at = None
+            thawed += 1
+    return thawed, still_frozen
+
+
 @router.post("/devices/relocate", response_model=dict)
 async def relocate_devices(
     body: schemas.DeviceRelocateIn,
@@ -143,7 +186,7 @@ async def relocate_devices(
         if tnode_root is not None and tnode_root != tcat_project:
             raise HTTPException(400, "目标节点与目标分类须属于同一项目")
 
-    moved, thawed, still_frozen = 0, 0, 0
+    moved = 0
     changed = []
     for did in dict.fromkeys(body.device_ids):
         # 🔴 审计 P3-4（2026-10-03 修复）：原先用 `db.get`（无锁）⇒ 两个并发 relocate
@@ -181,22 +224,7 @@ async def relocate_devices(
         dev.category_id = new_cat
         changed.append(dev)
         moved += 1
-    # v2.3 单维重算：冻结仅来自项目树维度（宿主节点非叶子 → frozen_node）。
-    # 目标侧已保证新节点为叶子，
-    # 未变更节点按实时叶子性判定；仍非叶子的设备保持冻结（需先在项目树删子层或再迁移）。
-    node_ids = {d.project_node_id for d in changed}
-    branch_node_ids = {r[0] for r in (await db.execute(
-        select(models.ProjectNode.parent_id).where(
-            models.ProjectNode.parent_id.in_(node_ids)))).all()}
-    for dev in changed:
-        fn = dev.project_node_id in branch_node_ids   # 项目维度仍非叶子 → 保持冻结
-        dev.frozen_node = fn
-        dev.is_frozen = fn
-        if fn:
-            still_frozen += 1
-        else:
-            dev.frozen_at = None
-            thawed += 1
+    thawed, still_frozen = await _refresh_relocate_frozen(db, changed)
     # 🔴 审计 P3-4：上面的预检在**并发**下不绝对可靠（两个事务可同时通过预检），
     #    真正兜底的是 DB 的 UNIQUE 约束 —— 而 `commit()` 原本**没有**捕获 IntegrityError
     #    ⇒ 撞约束时 500（注释写的「DB 唯一约束兜底」**不成立**）。

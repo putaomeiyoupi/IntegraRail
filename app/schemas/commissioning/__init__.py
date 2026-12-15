@@ -38,6 +38,13 @@ from .print import (  # noqa: F401
     PrintGroupOut, PrintNotDoneOut, PrintStatsOut, PrintPayloadOut,
 )
 
+from .asset import (  # noqa: F401
+    AssetBindIn, AssetBindOut, AssetCandidateExcluded, AssetCandidateItem, AssetCandidateList,
+    AssetCandidateStats, AssetCommissioningDeviceRead, AssetCommissioningRead,
+    AssetCommissioningRecordRead, AssetCommissioningSegmentRead, AssetDetachIn,
+    AssetSummaryRead, DeviceAssetHistoryOut, DeviceAssetRead, DeviceReadLite,
+)
+
 from .record import DependMode  # noqa: F401
 
 __all__ = [

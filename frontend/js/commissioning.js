@@ -545,6 +545,31 @@
     }
   }
 
+  /** 台账「实物码」列（§7.4）：显**当前在装件**的码 / 「外部」/「未装」三态。
+   *
+   *  ⚠️ 三态判据来自后端 `asset_summary`（`device_asset_id` 侧单一真源），前端不自己推：
+   *     有码 = 当前件；无码 + `asset_external` = 「外部」（非我方采购）；两者都无 = 「未装」。
+   *  ⚠️ 跳码详情要 `warehouse:read`：无该权限时**只显示文本、不给链接**（不造 403）。
+   *  ⚠️ `segment_count > 1` 才加「第 N 件」小标 —— 未换装过的设备加这个只会是噪音。 */
+  function _assetCell(d) {
+    const s = d.asset_summary || null;
+    if (!s || !s.asset_code) {
+      return '<span class="muted">' + (d.asset_external ? '外部' : '未装') + '</span>';
+    }
+    const canReadAsset = hasPerm('warehouse:read') || isAdminUser();
+    const code = esc(s.asset_code);
+    return (canReadAsset
+      // ⚠️ 走本地包装而不是 `Asset.openAsset`：asset.js 是**懒加载**的，
+      //    从调试页首次点击时 `window.Asset` 还不存在 ⇒ data-act 会被委托层判成
+      //    「目标不存在」而静默失败（仓库页跳转踩过同一个坑）。
+      ? '<button class="sm ghost" data-act="Commissioning.openAssetDetail" data-args="' +
+        escAttr(JSON.stringify([s.asset_id])) + '">' + code + '</button>'
+      : '<span>' + code + '</span>') +
+      (s.segment_count > 1
+        ? ' <span class="pill" title="该设备装过 ' + s.segment_count + ' 件">第 ' + s.segment_seq + ' 件</span>' : '') +
+      (s.material_name ? '<div class="muted u-fs11">' + esc(s.material_name) + '</div>' : '');
+  }
+
   function renderDevTable(el) {
     const devs = S.devs || [];
     if (!devs.length) { el.innerHTML = '<div class="muted u-para">当前筛选下没有设备。</div>'; return; }
@@ -585,6 +610,7 @@
         '<td>' + esc(d.code) + '</td>' +
         '<td>' + esc(d.name || '') + (d.model ? '<div class="muted">' + esc(d.model) + '</div>' : '') + '</td>' +
         '<td>' + esc(d.serial_no || '') + '</td>' +
+        '<td>' + _assetCell(d) + '</td>' +
         '<td>' + esc(pathOf(d.project_node_id)) + '</td>' +
         '<td>' + esc(catPath(d.category_id)) + '</td>' +
         '<td>' + esc(d.template_name || '') + '</td>' +
@@ -613,9 +639,9 @@
     //    ⇒ 表格横向不因内容重排（与详情页 `.cs-stage-blk` 固定宽同族手法）。
     el.innerHTML = '<div class="tbl-scroll"><table class="tbl">' +
       '<colgroup>' +
-      '<col class="cs-cg-code"><col class="cs-cg-name"><col><col><col><col><col><col>' +
+      '<col class="cs-cg-code"><col class="cs-cg-name"><col><col><col><col><col><col><col>' +
       '<col class="cs-cg-stage"><col class="cs-cg-act"></colgroup>' +
-      '<thead><tr><th>编号</th><th>名称/型号</th><th>序列号</th><th>项目节点</th><th>系统分类</th><th>模板</th><th>安装位置</th><th>状态</th><th>阶段进度</th><th class="u-minw210">操作</th></tr></thead>' +
+      '<thead><tr><th>编号</th><th>名称/型号</th><th>序列号</th><th>实物码</th><th>项目节点</th><th>系统分类</th><th>模板</th><th>安装位置</th><th>状态</th><th>阶段进度</th><th class="u-minw210">操作</th></tr></thead>' +
       '<tbody>' + rows + '</tbody></table></div>' +
       '<div class="muted u-para">共 ' + (S.devTotal || devs.length) + ' 台' +
         (S.devTotal > devs.length ? '（本页 ' + devs.length + ' 台）' : '') +
@@ -795,6 +821,8 @@
     if (!canWrite()) return;
     await ensureCats();
     if (!S.cats.length) { toast('该项目还没有系统分类，请先在「模板与分类」页创建'); return; }
+    // 物料名缓存（§7.2 只读展示用）：一次取全量；取不到就退化为「共 N 个物料」，不阻断生成
+    await _serialMats().catch(() => []);
     // 预选 = 台账当前对应树的选择；仅当它是有效目标（叶子+启用）才预选，否则空待选
     const nn = S.nodeId != null ? S.nodes.find(x => x.id === S.nodeId) : null;
     const preNode = (nn && !nn.has_children && nn.is_active) ? nn.id : null;
@@ -920,6 +948,16 @@
   function _renderBatchTpl(tpls) {
     const el = $('#cs_b_tpl'); if (!el) return;
     const all = tpls === null ? [] : tpls;
+    // §7.2：模板适用物料在这里**只读展示**（「本批调试时按此初筛」）——
+    //   不在本弹窗里选、不可改：物料清单属于模板配置，改要到「模板与分类」页改，
+    //   否则同一次批量生成会因为弹窗里的临时勾选而产生无法复现的差异。
+    const matTxt = (t) => {
+      const ids = (t && t.material_ids) || [];
+      if (!ids.length) return '未设适用物料（选码时不按物料初筛）';
+      const m = S._matName || {};
+      const named = ids.map(id => m[id]).filter(Boolean);
+      return named.length ? named.join('、') : ('共 ' + ids.length + ' 个物料');
+    };
     // ⚠️ 只列**启用中**的模板（停用模板不允许生成新设备；产品边界见 `R-0158`）。
     const act = all.filter(t => t.is_active);
     if (tpls === null) {
@@ -928,6 +966,7 @@
     } else if (act.length) {
       el.innerHTML = act.map(t => '<option value="' + t.id + '">' +
         escAttr(t.name) + '（' + (t.items || []).length + ' 项）</option>').join('');
+
       el.disabled = false;
     } else {
       el.innerHTML = '<option value="">（' +
@@ -941,8 +980,17 @@
     //   ⚠️ **不写死颜色**，只用既有语义类（`cs-warnbox` / `muted`）—— 门禁 C5 禁硬编码色值。
     const hint = $('#cs_b_tpl_hint'); if (!hint) return;
     if (act.length) {
-      hint.className = 'muted u-fs11 u-mb8';
-      hint.innerHTML = '模板决定每台设备生成的调试项；这里只列出该分类下<b>启用中</b>的模板。';
+      // §7.2：**只读**展示当前选中模板的适用物料（「本批调试时按此初筛」）。
+      //    ⚠️ 不在本弹窗里选、不可改 —— 物料清单属模板配置，改了就没法复现这一批。
+      const syncMat = () => {
+        const cur = act.find(t => String(t.id) === String(el.value)) || act[0];
+        hint.className = 'muted u-fs11 u-mb8';
+        hint.innerHTML = '模板决定每台设备生成的调试项；这里只列出该分类下<b>启用中</b>的模板。' +
+          '<br/>适用物料（只读，本批调试时按此初筛）：<b>' + esc(matTxt(cur)) + '</b>' +
+          '　—— 物料只影响选码时的排序与打标，<b>不拦装配</b>；要改请到「模板与分类」页。';
+      };
+      el.onchange = syncMat;
+      syncMat();
     } else {
       hint.className = 'cs-warnbox';
       hint.innerHTML = tpls === null
@@ -1364,6 +1412,157 @@
     return _recDevItems(dev).length > 0
       && !_recDevItems(dev).some(it => Array.isArray(it.stages) && it.stages.length);
   }
+  // ================= 实物码（§7.3，v1.6.1 装配段模型） =================
+  /** 提交弹窗顶部的「实物码」区块。
+   *
+   *  三种形态（与后端 §6.4 判定矩阵一一对应，前端**只给提示**、服务端仍是唯一判据）：
+   *   · 机位有件  ⇒ 只读显示「当前实物：码 · 物料 · 第 N 件」，**不出现选码框**；
+   *   · 机位空着  ⇒ 选码框（扫码回车）+ 候选列表 + 「非本公司采购」勾选（**均选填**：
+   *     设备可能不是本公司的，不装码也不勾外部也可提交 —— 记录不归属任何实物段）；
+   *   · 两种形态下 **「装配实物」与「拆下」两个按钮始终都在**，由当前状态决定哪个可点。
+   *
+   *  ⚠️ 两个按钮不能按状态藏起来（§7.3，v1.6）：只显示一个会让用户以为系统没有另一个动作，
+   *     而换装恰恰就是「依次点这两个按钮」。灰化 + tooltip 才是两动作模型的界面表达。
+   *  ⚠️ 这里的「装配 / 拆下」是**独立动作**（不是"顺带换装"）：有件时想换必须拆下再装，
+   *     所以 `POST /records` 带异码会被后端 400 —— 文案已写明。 */
+  function _recAssetHtml(dev) {
+    const sum = (dev && dev.asset_summary) || null;
+    const cur = (sum && sum.asset_code) ? sum : null;
+    const seq = cur && cur.segment_count > 1
+      ? '（第 ' + cur.segment_seq + ' 件 / 共 ' + cur.segment_count + ' 件）' : '';
+    // 2026-12-15（用户拍板）：拆下后重新装配（无论同件/异件）阶段结论已清零、流程从头开始 ——
+    // 在「当前实物」下明示，避免使用者以为上一件的通过记录被系统弄丢（记录仍在码页/历史）。
+    const resetTip = (cur && cur.segment_seq > 1)
+      ? '<div class="muted u-fs12 u-m6hvar">本设备已拆下重装（当前第 ' + cur.segment_seq + ' 件）：阶段结论已清零，' +
+        '<b>调试从头开始</b>；上一件的记录保留在码页 / 更换历史。</div>'
+      : '';
+    const head = cur
+      ? '<div class="u-para"><b>当前实物</b>：<b>' + esc(cur.asset_code) + '</b> ' +
+        esc([cur.material_code, cur.material_name].filter(Boolean).join(' ')) + ' ' + esc(seq) + '</div>' + resetTip
+      : '<div class="u-para"><b>实物码</b>　' +
+        '<input id="cs_rec_asset" autocomplete="off" placeholder="扫码或输入实物码后回车" ' +
+          'data-act="Commissioning.recAssetSearch" data-ev="input" data-args="[&quot;$value&quot;]" />' +
+        '<label class="u-ml10"><input type="checkbox" id="cs_rec_ext" class="libtag-ck u-wauto" /> ' +
+          '非本公司采购（无实物码）</label>' +
+        '<div class="muted u-fs12 u-m6hvar"><b>选填</b>：扫我方实物码（提交时同事务装配），或勾「非本公司采购」；' +
+          '都不选也能提交 —— 记录不归属任何实物码（设备可能不是本公司的）。</div>' +
+        '<div class="u-mt6"><label><input type="checkbox" id="cs_cand_only" class="libtag-ck u-wauto" ' +
+          'data-act="Commissioning.recAssetSearch" data-ev="change" data-args="[&quot;&quot;]" /> ' +
+          '仅看模板适用物料</label>' +
+          '<span class="muted u-fs12 u-ml10" id="cs_cand_stats"></span></div>' +
+        '<div class="u-scroll u-mxh230" id="cs_cand_list"></div></div>';
+    const canAsm = !cur;
+    const canDet = !!cur;
+    const btn = (label, act, on, tip) =>
+      '<button class="sm ' + (on ? '' : 'ghost') + '" data-act="Commissioning.' + act + '"' +
+      (on ? '' : ' disabled title="' + escA(tip) + '"') + '>' + label + '</button>';
+    return '<div class="u-para">' + head +
+      '<div class="d-flex u-g8 u-mt6">' +
+        btn('装配实物', 'recAssetAssemble', canAsm, '请先拆下当前实物') +
+        btn('拆下', 'recAssetDetach', canDet, '当前没有装东西') +
+        '<span class="muted u-fs12">换装 = 先「拆下」（需填原因）再「装配实物」；' +
+          '本轮提交不能顺带更换。</span>' +
+      '</div></div>';
+  }
+
+  /** 候选列表（§6.2）：默认**不过滤**，物料匹配项置顶打标；一个开关「仅看模板适用物料」。
+   *  全部纯展示 —— 能不能装由后端 `blockers` 说清，前端不重算规则。 */
+  async function recAssetSearch(v) {
+    const did = S._recDid;
+    const box = document.getElementById('cs_cand_list');
+    if (!box || !did) return;
+    const q = String(v || '').trim();
+    const only = (document.getElementById('cs_cand_only') || {}).checked;
+    try {
+      const r = await api('/commissioning/devices/' + did + '/asset-candidates?limit=20' +
+        (q ? '&q=' + encodeURIComponent(q) : '') + (only ? '&material_only=1' : ''));
+      const st = r.stats || {};
+      const stats = document.getElementById('cs_cand_stats');
+      if (stats) {
+        stats.textContent = '项目内共 ' + (st.project_total || 0) + ' 件 · 可装 ' + (st.candidate || 0) +
+          ' 件 · 已被其它设备占用 ' + (st.occupied || 0) + ' 件';
+      }
+      const rows = r.items || [];
+      box.innerHTML = rows.length
+        ? '<table class="tbl"><thead><tr><th>实物码</th><th>物料</th><th>归属 / 来源</th><th>能否装配</th></tr></thead><tbody>' +
+          rows.map(it => {
+            const ok = !(it.blockers || []).length;
+            return '<tr>' +
+              '<td class="u-nowrap"><button class="sm ghost" data-act="Commissioning.recAssetPick" data-args="' +
+                escAttr(JSON.stringify([it.asset_code])) + '">' + esc(it.asset_code) + '</button>' +
+                (it.material_match ? ' <span class="pill ok">模板适用</span>' : '') + '</td>' +
+              '<td>' + esc([it.material_code, it.material_name].filter(Boolean).join(' ')) + '</td>' +
+              '<td class="u-fs12">' + esc(it.source === 'transfer' ? '移交' : '项目领用') +
+                ' · 合同' + (it.contract_same ? '一致' : '不一致') + '</td>' +
+              '<td class="u-fs12">' + (ok ? '<span class="pill ok">可装</span>'
+                : esc((it.blockers || []).join('；'))) + '</td></tr>';
+          }).join('') + '</tbody></table>'
+        : '<div class="muted u-fs12">没有匹配的实物码（可清空关键词，或勾「仅看模板适用物料」再试）</div>';
+    } catch (e) {
+      box.innerHTML = '<div class="muted u-fs12">候选取数失败：' + esc(e.message || e) + '</div>';
+    }
+  }
+
+  /** 点候选行 ⇒ 只是把码填进输入框（选不选由用户最后按「装配实物」决定）。 */
+  function recAssetPick(code) {
+    const el = document.getElementById('cs_rec_asset');
+    if (el) el.value = code || '';
+    toast('已选中 ' + (code || '') + '，点「装配实物」确认装机位', true);
+  }
+
+  /** 装配实物（§6.3）：机位空着时调入 `POST /devices/{id}/asset`。
+   *  ⚠️ 与「提交调试记录」是**两个动作**：这里先把件装上，记录提交时才落 `device_asset_id`。 */
+  async function recAssetAssemble() {
+    const did = S._recDid;
+    const codeEl = document.getElementById('cs_rec_asset');
+    const extEl = document.getElementById('cs_rec_ext');
+    const code = codeEl ? String(codeEl.value || '').trim() : '';
+    const ext = !!(extEl && extEl.checked);
+    if (!code && !ext) { toast('请扫实物码，或勾选「非本公司采购（无实物码）」'); return; }
+    if (code && ext) { toast('实物码与「非本公司采购」只能二选一'); return; }
+    // 2026-12-15（§7.3 / 用户 Q3）：装回**刚拆下的同一件** ⇒ 明说「结论已随拆下清空，需重新调试」，
+    // 否则会以为系统丢了他的通过记录（后端 seq+1 新段、结论清零；前端预填也按段隔离）。
+    const wasDetached = !!(code && S._detachedCode && S._detachedCode[did] &&
+      String(S._detachedCode[did]).toUpperCase() === code.toUpperCase());
+    try {
+      await api('/commissioning/devices/' + did + '/asset', {
+        method: 'POST',
+        body: JSON.stringify(ext ? { external: true } : { asset_code: code }),
+      });
+      if (ext) toast('已标记为非本公司采购（无实物码）', true);
+      else if (wasDetached) toast('已装配 ' + code +
+        '（装回刚拆下的同一件：该件在此设备的阶段结论已随拆下清空，需重新调试）', true);
+      else toast('已装配 ' + code, true);
+      if (S._detachedCode) delete S._detachedCode[did];
+      await refreshDevices();
+      await openRecord(did);            // 重开弹窗：状态变了（选码框 → 只读当前实物）
+    } catch (e) { toast(e.message); }
+  }
+
+  /** 拆下（§6.3b）：**必须填原因**（≥4 字）、不建段、不碰「非自采」标记。
+   *  ⚠️ 拆下会**删掉该设备全部阶段结论行**（结论 = 当前装配的进度缓存）⇒ 弹窗关掉重开，
+   *     并在文案里说清「记录保留在该码下」—— 否则使用者会以为调试成果被系统弄丢了。 */
+  async function recAssetDetach() {
+    const did = S._recDid;
+    const dev = S._recDev || {};
+    const code = ((dev.asset_summary || {}).asset_code) || '';
+    const r = await global.promptDialog(
+      '拆下 ' + (code || '这件实物') + '：请填写原因（送修 / 换装 / 退库…，至少 4 个字）。' +
+      '拆下后该设备的阶段结论会清空（结论只对当前装配有效），调试记录仍保留在这个码下。', '');
+    if (r === null) return;
+    const reason = String(r).trim();
+    if (reason.length < 4) { toast('拆下原因至少 4 个字（它是日后唯一能解释这次拆下的记录）'); return; }
+    try {
+      await api('/commissioning/devices/' + did + '/asset/detach', {
+        method: 'POST', body: JSON.stringify({ reason: reason }),
+      });
+      if (code) { if (!S._detachedCode) S._detachedCode = {}; S._detachedCode[did] = code; }
+      toast('已拆下 ' + (code || '实物') + '，机位现在空着；装新件请点「装配实物」', true);
+      await refreshDevices();
+      await openRecord(did);
+    } catch (e) { toast(e.message); }
+  }
+
   async function openRecord(did) {
     if (!canWrite()) return;
     const dev = await deviceMeta(did);
@@ -1401,10 +1600,17 @@
   /** 提交弹窗的草稿缓存（A8：换阶段不丢已填）。键 = `did:stageId`。 */
   if (!S._recDraft) S._recDraft = {};
 
-  /** 该阶段**最新一轮**的记录（增量复调用）；无则 null。⚠️ 必须按 `stage_id` 过滤 ——
-   *  多阶段设备各阶段独立推进，设备级最新一轮可能属于别的阶段。 */
-  function _recLastRound(stageId) {
-    const rs = (S._recRecords || []).filter(r => r.stage_id === stageId);
+  /** 该阶段**当前实物段**的最新一轮记录（增量复调用）；无则 null。
+   *
+   *  ⚠️ 必须按 `stage_id` 过滤 —— 多阶段设备各阶段独立推进，设备级最新一轮可能属于别的阶段。
+   *  🔴 2026-12-15（用户拍板）：还必须按**装配段**过滤 —— 拆下后重新装配（同件/异件）调试流程
+   *     从头开始，上一件/上一轮的通过项不得再预填、也不得显示「上次已通过」。
+   *     判据：`dev.asset_summary.segment_id`（= 当前在装段）；机位空着（已拆下）时取 `null`
+   *     ⇒ 只认「无段（外部/无码）」的记录，旧段记录一律不算。存量无段设备记录本就是 NULL ⇒ 行为不变。 */
+  function _recLastRound(stageId, segId) {
+    const want = (segId == null) ? null : segId;
+    const rs = (S._recRecords || []).filter(
+      r => r.stage_id === stageId && ((r.device_asset_id == null ? null : r.device_asset_id) === want));
     return rs.length ? rs[0] : null;   // 列表按 id 倒序（最新在前）
   }
 
@@ -1431,7 +1637,8 @@
     }).join('');
     // 🔴 2026-10-09b：该阶段**最新一轮**的逐项结果（决定哪些项默认不勾＝本轮不提交）。
     //    ⚠️ `R-0208` 后这里**只用于默认值回填**，不再决定任何后端校验。
-    const lastRound = _recLastRound(stageId);
+    const curSegId = ((dev.asset_summary || {}).segment_id) || null;
+    const lastRound = _recLastRound(stageId, curSegId);
     const prevMap = {};
     (lastRound && lastRound.items || []).forEach(function (x) { prevMap[x.item_no] = x; });
     // 该阶段在本设备的项快照子集（后端已算好 item_count；明细从 dev.items 按 stages 过滤）。
@@ -1505,6 +1712,9 @@
       '</div>' +
       '<div class="muted u-para u-fs12">提交人自动记录为当前登录账号：<b>' + esc(meName) + '</b>；' +
       '「配合调试单位/人员」为空表示无外部配合方。</div>' +
+      // 🔴 2026-12-15（§7.3）：**实物码是本轮提交的前置**（后端 §6.4 二选一，无第三路）。
+      //    放在阶段之后、逐项结果之前：顺序就是操作顺序（先定件 → 再逐项判）。
+      _recAssetHtml(dev) +
       // ⚠️ 2026-10-09：**去掉「安装位置」输入框，且记录表已删该列**（位置是**设备属性**且固定，
       //   每阶段重填违背逻辑；抄进每轮记录只是重复存同一个字符串）。这里仅作一行**指向性说明**。
       (dev.install_location
@@ -1637,6 +1847,9 @@
       '<button class="sm" data-act="Commissioning.submitRecord" data-args="' + escAttr(JSON.stringify([did, stageItems.map(function(it){return it._no;}), stageId])) + '">提交本轮调试</button></div>', '860px');
     _loadGuideBtn(did);
     _recOnRowCkChange();
+    // 机位空着 ⇒ 打开就把候选列表拉出来（默认不过滤、物料命中置顶）。
+    // ⚠️ 只读态（已有在装件）不拉：那时列表没有可选的东西，拉一次纯属浪费请求。
+    if (!((dev.asset_summary || {}).asset_code)) recAssetSearch('');
     document.querySelectorAll('.cs_it_ck').forEach(function (ck) {
       ck.addEventListener('change', _recOnRowCkChange);
     });
@@ -1849,6 +2062,15 @@
     //    这里只发「配合调试单位/人员」，多个单位/人员必须用 `/` 分隔（后端 422 兜底校验）。
     const pname = $('#cs_rec_name').value.trim();
     if (pname) body.performer_name = pname;
+    // 2026-12-15（用户拍板）：机位空着时实物码是**选填**（设备可能不是本公司的）——
+    //    扫了码 ⇒ 同事务装配并归属新段；只勾「非本公司采购」⇒ 标外部、记录不归属段；
+    //    **都不选** ⇒ 照常提交，记录不归属任何段（后端不再 400）。机位有件时**不发**
+    //    （后端走「跳过、写入当前段」那一行，发同码幂等、发异码是 400）。
+    const asmEl = $('#cs_rec_asset');
+    const asmCode = asmEl && asmEl.value ? String(asmEl.value).trim() : '';
+    const extEl = $('#cs_rec_ext');
+    if (asmCode) body.asset_code = asmCode;
+    else if (extEl && extEl.checked) body.external = true;
     try {
       await api('/commissioning/devices/' + did + '/records', { method: 'POST', body: JSON.stringify(body) });
       toast('调试记录已提交', true);
@@ -1888,6 +2110,61 @@
       }
       toast(e.message);
     }
+  }
+
+  /** 设备详情「更换历史」（§7.4，v1.5）：`第 1 件 → 码 A（装 / 卸，原因）`、`第 2 件 → 码 B（在装）`。
+   *
+   *  每行带「打印该件凭证」= 打印模块的独立入口（`scope=segments`，与资产页那个按钮
+   *  **同一实现**）—— 这是换下件凭证的第二个发现入口：从台账找到这台机器，看它换过哪些件。
+   *  ⚠️ 空历史**不渲染该区块**（没换过的设备上出现一个空表只会占位置）。
+   *  ⚠️ 按钮权限与端点同口径（`require_any(:read, :report)`）：无 `commissioning:read`
+   *     的人连这个弹窗都打不开（记录列表本身就要该权限），故不再额外判。 */
+  async function _assetHistoryHtml(did) {
+    let h;
+    try { h = await api('/commissioning/devices/' + did + '/asset-history'); }
+    catch (e) { return ''; }                       // 取不到就当没有（不阻断记录弹窗）
+    const segs = (h && h.segments) || [];
+    if (!segs.length) return '';
+    return '<div class="u-para"><b>更换历史</b>' +
+      (h.segment_count > 1 ? '<span class="muted u-fs12">（共 ' + h.segment_count + ' 件）</span>' : '') +
+      '<div class="u-scroll"><table class="tbl"><thead><tr>' +
+      '<th class="u-w90">件序</th><th>实物码</th><th>物料</th><th class="u-w160">装入</th>' +
+      '<th class="u-w220">换下</th><th class="u-w120">操作</th></tr></thead><tbody>' +
+      segs.map(sg => '<tr>' +
+        '<td class="u-nowrap">第 ' + sg.seq + ' 件' + (sg.is_current ? ' <span class="pill ok">当前</span>' : '') + '</td>' +
+        '<td class="u-nowrap">' + esc(sg.asset_code || '—') + '</td>' +
+        '<td>' + esc([sg.material_code, sg.material_name].filter(Boolean).join(' ')) + '</td>' +
+        '<td class="u-nowrap">' + esc(global.fmtDt(sg.installed_at)) +
+          (sg.installed_by_name ? '<div class="muted u-fs11">' + esc(sg.installed_by_name) + '</div>' : '') + '</td>' +
+        '<td class="u-fs12">' + (sg.removed_at
+          ? esc(global.fmtDt(sg.removed_at)) + (sg.remove_reason ? '<div class="muted u-fs11">' + esc(sg.remove_reason) + '</div>' : '')
+          : '<span class="muted">在装</span>') + '</td>' +
+        '<td><button class="sm ghost" data-act="Commissioning.printSegments" data-args="' +
+          escAttr(JSON.stringify([[sg.id]])) + '">打印该件凭证</button></td></tr>').join('') +
+      '</tbody></table></div></div>';
+  }
+
+  /** 打开实物码详情（懒加载 asset.js 后再调，见 `_assetCell` 的注释）。 */
+  async function openAssetDetail(aid) {
+    try { await global.lazyLoad('/ui/js/asset.js'); }
+    catch (e) { toast('实物码模块加载失败，请刷新页面后重试'); return; }
+    if (global.Asset && global.Asset.openAsset) return global.Asset.openAsset(aid);
+    toast('实物码模块未就绪（Asset.openAsset 不可用）');
+  }
+
+  /** 换下件凭证入口（§7.6 实现要点 B 第 8 条 ②）：交给打印模块的独立入口。
+   *  ⚠️ 不另写渲染 —— 复用的就是资产页那个按钮的同一套（`CPrint.openSegments`），
+   *     否则「取最新」的口径要修两遍、必漏一处。 */
+  async function printSegments(ids) {
+    const list = (ids || []).map(Number).filter(n => n > 0);
+    if (!list.length) { toast('没有可打印的装配段'); return; }
+    try { await global.lazyLoad('/ui/js/commissioning_print.js'); }
+    catch (e) { toast('打印模块加载失败，请刷新页面后重试'); return; }
+    if (!global.CPrint || !global.CPrint.openSegments) {
+      toast('打印模块未就绪（CPrint.openSegments 不可用）');
+      return;
+    }
+    await global.CPrint.openSegments(list, { mode: 'record' });
   }
 
   async function openRecords(did) {
@@ -1940,8 +2217,9 @@
     // 设备级「重开全部已通过阶段」保留（A4：不带 stage_id ⇒ 全重开）；
     // 阶段级重开在进度条每个 passed 阶段旁。
     const anyPassed = prog && (prog.stages || []).some(s => s.state === 'passed' && s.can_write);
+    const asmHis = await _assetHistoryHtml(did);
     openModal('<h3>调试记录 · ' + esc(dev.code || '') + '（最新在前）</h3>' +
-      stageBar +
+      stageBar + asmHis +
       (rows || '<div class="muted">暂无记录。状态待调试设备可从台账「调试」发起。</div>') +
       (canWrite() && anyPassed && !dev.is_frozen ?
         '<div class="u-mt8"><button class="sm" data-act="Commissioning.reopen" data-args="' + escA(JSON.stringify([did])) + '">重新打开全部已通过阶段（复测）</button></div>' : '') +
@@ -2766,6 +3044,21 @@
    *  ⚠️ 模板名**可以很长**（「常规机电设备 · 给排水与消防 / 清水泵」这种），超过 min-width
    *     仍会换行 —— 此时 `title` 保证信息不丢（`u-ellip` 未加：换行可读性优于省略号，
    *     且 `.tbl` 是 auto 布局，强行 `nowrap`+省略号会让长名整段看不见）。 */
+  /** 列表「适用物料」格（§7.1）：优先显示前 2 个物料名 + 「等 N 个」，名字未缓存时退化为
+   *  「适用物料 N」—— ⚠️ **不要**在这里逐行请求物料（100 行 = 100 次查询）；物料清单只在
+   *  打开编辑弹窗时取一次并缓存到 `S._matName`。 */
+  function tplMatCell(t) {
+    const ids = t.material_ids || [];
+    if (!ids.length) return '<td class="muted u-fs12" title="未设适用物料：候选不按物料初筛/排序">未设</td>';
+    const m = S._matName || {};
+    const named = ids.map(id => m[id]).filter(Boolean);
+    const txt = named.length
+      ? (named.slice(0, 2).join('、') + (ids.length > 2 ? ' 等 ' + ids.length + ' 个' : ''))
+      : ('适用物料 ' + ids.length);
+    return '<td class="u-fs12" title="' + escAttr('共 ' + ids.length + ' 个：' + (named.join('、') || '（名称未加载）')) +
+      '">' + esc(txt) + '</td>';
+  }
+
   function tplNameCell(t) {
     return '<td class="u-minw280" title="' + escAttr(t.name || '') + '">' + esc(t.name) + '</td>';
   }
@@ -2791,6 +3084,7 @@
         (canWrite() ? '<button class="sm ghost" data-act="Commissioning.deleteTpl" data-args="' + escA(JSON.stringify([t.id])) + '">删除</button>' : '');
       return '<tr>' + tplNameCell(t) +
           tplItemsCell(t) +
+          tplMatCell(t) +
         // 状态列**两态都出角标**（使用者 2026-09-27：原来「启用」渲染成空 `<td>`，看不出这列在说什么）。
         // ⚠️ 这不只是"好不好看"：`.tbl` 无自定义规则 ⇒ 走全局 `table{width:100%}` + **默认
         //    `table-layout:auto`** ⇒ 列宽由内容决定再拉伸到 100%。空单元格 ↔ 角标会让该列
@@ -2815,10 +3109,11 @@
         : '')
       : '<span class="muted u-fs11">模板只能挂在分类树叶子下；生成设备即复制该 items 快照</span>';
     const empty = isBranch
-      ? '<tr><td colspan="5" class="muted">该分支分类下无模板（若加子层前挂有模板，此处会提示滞留并可迁移）</td></tr>'
-      : '<tr><td colspan="5" class="muted">该分类暂无模板</td></tr>';
+      ? '<tr><td colspan="6" class="muted">该分支分类下无模板（若加子层前挂有模板，此处会提示滞留并可迁移）</td></tr>'
+      : '<tr><td colspan="6" class="muted">该分类暂无模板</td></tr>';
     return '<div class="d-flex u-aic u-g10 u-mb4 u-fww">' + headLeft + '</div>' + hint +
-      '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>名称</th><th>前置/调试项</th><th>状态</th><th>操作</th></tr></thead>' +
+      '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>名称</th><th>前置/调试项</th>' +
+      '<th>适用物料</th><th>状态</th><th>操作</th></tr></thead>' +
       '<tbody>' + (rows || empty) + '</tbody></table></div>';
   }
 
@@ -3425,14 +3720,80 @@
       '<input placeholder="备注（可空）" class="cs_tp_remark u-flex1" value="' + escAttr(it.remark) + '" />' +
       '<button class="sm ghost" data-act="Commissioning.tplPreDel" data-args="[&quot;$el&quot;]">✕</button></div>').join('');
   }
-  function openTplModal(tplId) {
+  // ---------------- 模板「适用物料」（§7.1，v1.6.1） ----------------
+  /** 串号物料候选（**只列** `tracking_mode='serial'`）。
+   *
+   *  ⚠️ **含停用**：配置期不隐藏、只加灰标 —— 与「阶段停用仍列出」同族理由，
+   *     隐藏会让使用者以为物料没了、或以为已选中的归属被系统悄悄改掉。
+   *  ⚠️ 数量物料**不列**：它永远筛不出实物码，列进来只是噪音（这就是「只按串号」的依据）。
+   *  ⚠️ 物料清单**非必选**（L1）：留空 = 候选不按物料初筛/排序，不是错误。
+   *  一次取全量后缓存（`S._serialMats`）—— 不要按行懒加载，否则列表 100 行就是 100 次查询。 */
+  async function _serialMats() {
+    if (S._serialMats) return S._serialMats;
+    let all = [];
+    try { all = await api('/materials?limit=1000'); } catch (e) { all = []; }
+    S._serialMats = (all || []).filter(m => m && m.tracking_mode === 'serial');
+    S._matName = {};
+    S._serialMats.forEach(m => { S._matName[m.id] = (m.code || '') + ' ' + (m.name || ''); });
+    return S._serialMats;
+  }
+
+  /** 「适用物料」多选块：可搜、可清空、非必选。选中态存在 DOM 的 `checked` 上（同模板项阶段列
+   *  的取舍：勾选是配置值，不另建一份 JS 状态，省掉一处会忘记同步的地方）。 */
+  function _tplMatBlock(selIds, mats) {
+    const sel = new Set(selIds || []);
+    if (!mats.length) {
+      return '<div class="u-para"><b>适用物料（可选）</b>' +
+        '<div class="muted u-fs12">本系统还没有串号类物料（实物码只对串号物料发放）。</div></div>';
+    }
+    const rows = mats.map(m => '<label class="cs-tmat-row" data-q="' +
+        escAttr(((m.code || '') + ' ' + (m.name || '')).toLowerCase()) + '">' +
+        '<input type="checkbox" class="libtag-ck u-wauto cs_t_mat" value="' + m.id + '"' +
+        (sel.has(m.id) ? ' checked' : '') + ' />' +
+        '<span class="cs-tmat-txt' + (m.is_active === false ? ' muted' : '') + '">' +
+        esc(m.code || '') + ' ' + esc(m.name || '') +
+        (m.is_active === false ? '<span class="pill u-ml6">停用</span>' : '') + '</span></label>').join('');
+    return '<div class="u-para"><b>适用物料（可选，非必选）</b>' +
+      '<div class="muted u-fs11 u-mb6">只用于<b>候选初筛与排序</b>（物料命中置顶打标），<b>不硬拦</b> —— ' +
+      '现场用非清单物料、临时替代件都能装。数量物料不在列表里（永远筛不出码）。</div>' +
+      '<input id="cs_t_matq" autocomplete="off" placeholder="按编码/名称搜索" ' +
+        'data-act="Commissioning.tplMatSearch" data-ev="input" data-args="[&quot;$value&quot;]" />' +
+      '<span class="muted u-fs12 u-ml10" id="cs_t_matcnt"></span>' +
+      '<div class="u-scroll u-mxh230 u-mt6" id="cs_t_mats">' + rows + '</div>' +
+      '<button class="sm ghost u-mt6" data-act="Commissioning.tplMatClear">清空选择</button></div>';
+  }
+
+  /** 物料搜索：只做**行显隐**（不重建 DOM，勾选态自然保留）。 */
+  function tplMatSearch(v) {
+    const q = String(v || '').trim().toLowerCase();
+    let on = 0;
+    document.querySelectorAll('#cs_t_mats .cs-tmat-row').forEach(row => {
+      const hit = !q || (row.getAttribute('data-q') || '').indexOf(q) >= 0;
+      row.classList.toggle('hidden', !hit);
+    });
+    document.querySelectorAll('#cs_t_mats .cs_t_mat').forEach(ck => { if (ck.checked) on++; });
+    const cnt = document.getElementById('cs_t_matcnt');
+    if (cnt) cnt.textContent = on ? '已选 ' + on + ' 个物料' : '未选（不参与初筛）';
+  }
+
+  function tplMatClear() {
+    document.querySelectorAll('#cs_t_mats .cs_t_mat').forEach(ck => { ck.checked = false; });
+    tplMatSearch('');
+  }
+
+  async function openTplModal(tplId) {
     const t = tplId ? S.tpls.find(x => x.id === tplId) : null;
     const items = t ? (t.items || []) : [];
     const pres = t ? (t.preconditions || []) : [];
+    // 适用物料候选（§7.1）：一次取全量、缓存；取不到不阻断建模板（可选项，不是前置）
+    const mats = await _serialMats();
     openModal('<h3>' + (t ? '编辑模板' : '新建模板') + '</h3>' +
       '<label>模板名称</label><input id="cs_t_name" value="' + escAttr(t && t.name) + '" placeholder="如：视频监控主机调试模板" />' +
       // v2.5：编号/命名参数不入模板保存，改到「批量生成设备」弹窗按次填写
       '<label>描述</label><input id="cs_t_desc" value="' + escAttr(t && t.description) + '" />' +
+      // 🔴 2026-12-15（§7.1）：模板「适用物料」多选（**非必选**、M:N）。它只影响候选的初筛/排序，
+      //    不构成「没有物料就不许调」的硬闸 —— 那是 L1 明确否掉的口径。
+      _tplMatBlock(t ? (t.material_ids || []) : [], mats) +
       // v2.4 调试前置条件：置于调试项之前，行样式同调试项（0~n 可选）
       '<div class="u-para"><b>调试前置条件（0~n 可选；调试前逐条勾选确认，不计入通过判定）</b>' +
       '<div id="cs_t_pres">' + tplPresEditor(pres) + '</div>' +
@@ -3459,6 +3820,7 @@
     // 存量模板打开时行内已勾好的格子要把**列头**点亮/置灰（含半选）—— HTML 属性只能表达
     // 全不选/全选两种态，半选必须在 DOM 上补，故渲染完统一同步一次。
     _syncAllStageColHeads($('#cs_t_items'));
+    tplMatSearch('');          // 初始化「已选 N 个物料」计数
   }
   /** 追加一个空调试项行（插到 `<tbody>` 末尾，**不是**容器末尾）。
    *  ⚠️ 「要不要带阶段列」由**容器上的 `data-with-stages`** 决定，而不是另加参数 ——
@@ -3532,6 +3894,10 @@
       items: items,
       preconditions: pres,
       remark: $('#cs_t_remark').value.trim() || null,
+      // 🔴 2026-12-15（§7.1）：适用物料（可空数组）。**全量替换**语义 —— 勾掉就是取消，
+      //    不是「没传就不改」；后端 `_set_template_materials` 按同一口径实现。
+      material_ids: Array.from(document.querySelectorAll('#cs_t_mats .cs_t_mat'))
+        .filter(ck => ck.checked).map(ck => +ck.value),
     };
     if (!base.name) { toast('请填写模板名称'); return; }
     try {
@@ -4417,6 +4783,9 @@
     openDeviceEdit, submitDeviceEdit, deleteDevice, reopen,
     openVoidDialog, submitVoid, openUnvoidDialog, submitUnvoid,
     openRecord, submitRecord, openRecords, openRecordEdit, submitRecordEdit, deleteRecord,
+    // 实物码（v1.6.1 §7.3）：弹窗内选码 / 候选 / 装配 / 拆下 —— 两个原子动作，无「换装」
+    recAssetSearch, recAssetPick, recAssetAssemble, recAssetDetach,
+    openAssetDetail, printSegments,
     stageSwitch, reopenStage, freeRowAdd, freeRowDel,
     uploadAtts, delAttachment,
     // 2026-10-23 设备调试指南（PDF）
@@ -4426,6 +4795,7 @@
     catToggle, catSearch, catFoldAll, catNameClick,
     openCatModal, submitCat, openCatEdit, submitCatEdit, deleteCat,
     openTplModal, tplItemAdd, tplItemDel, tplPreAdd, tplPreDel, submitTpl, deleteTpl,
+    tplMatSearch, tplMatClear,
     // R-0161 刀 5：模板项「所属阶段」= 矩阵勾选表（行=调试项 / 列=阶段 / 格=勾选 + 列头批量）
     tplItemStageCell, tplItemStageCol,
     openTplMove, submitTplMove,

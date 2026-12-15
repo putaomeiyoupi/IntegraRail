@@ -80,7 +80,7 @@ class SupplyItemRead(ORMModel):
     tax_rate: float
     delivered_qty: float
     arrived_qty: float
-    sellable_qty: float = 0.0  # 可售量（库存销售下单即计；R-0267 从 arrived_qty 分出）
+    sellable_qty: float = 0.0  # 已退役（v7 并入 arrived_qty；迁移 0037 清零，字段保留兼容旧快照）
     transferred_qty: float
     remark: Optional[str] = None
     # 原表格行号（2026-09-13）：源表物理行号（1-based），仅溯源展示，可空。

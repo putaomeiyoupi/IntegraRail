@@ -91,7 +91,7 @@ class SupplyItem(Base):
     tax_rate: Mapped[Decimal] = mapped_column(NUMERIC(6, 4, asdecimal=True), default=0.13)      # 税率
     delivered_qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True), default=0)    # 已下单数（原“已发”）
     arrived_qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True), default=0)       # 已到货数（P4d 起 = Σ未作废认领，仅采购来源）
-    sellable_qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True), default=0, server_default="0")  # 可售量（R-0267；server_default 保旧快照可灌，见迁移 0010）
+    sellable_qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True), default=0, server_default="0")  # 已退役（v7 并入 arrived_qty；迁移 0037 清零，保留只读 + server_default 保旧快照可灌，见迁移 0010）
     transferred_qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4, asdecimal=True), default=0)  # 已移交数量
     remark: Mapped[Optional[str]] = mapped_column(Text, default=None)
     # 原表格行号（2026-09-13）：该明细在**源表**（外部工程设备清单 / 供货明细导入模板的

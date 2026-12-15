@@ -26,17 +26,16 @@ _FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 
 def _supply_arrived_qty(it) -> Decimal:
-    """供货明细的「已到货 + 可售」合计（R-0267）。
+    """供货明细的「已到货」量（v7 收口：只取 ``arrived_qty``）。
 
-    展示/导出沿用 P4d 拆分之前的数值口径：库存销售（fulfillment=stock）没有认领，
-    可售量落在 ``sellable_qty``，两者相加才是「这条明细一共可以移交多少」。
-    DB 语义已分列，**展示层刻意合并** —— 否则同一张表里 stock 行的「未移交」
-    会凭空变成负数。采购侧没有可售量，不走本函数。
+    v7 §5.2 起库存销售并入「从库存到货」，采购自动反推与从库存到货都累加
+    ``arrived_qty``；旧列 ``sellable_qty`` 已退役（迁移 0037 清零），不再参与
+    展示/导出/计价口径。采购侧同函数同式。
 
     ⚠️ 必须返回 **Decimal**：调用方直接与 ``it.delivered_qty``（NUMERIC ⇒ Decimal）
     做减法，返回 float 会在 ``Decimal - float`` 上抛 TypeError（实测导出 500）。
     """
-    return Decimal(str(it.arrived_qty or 0)) + Decimal(str(it.sellable_qty or 0))
+    return Decimal(str(it.arrived_qty or 0))
 
 
 def _enforce_export_row_limit(nrows: int) -> None:
@@ -235,7 +234,7 @@ def _pricing_default_qty(item) -> float:
        不该以「用户填错了」的形态呈现。夹到 0 的语义 = 该行当前无可申请余量。
     """
     try:
-        _arrived = float(item.arrived_qty or 0) + float(getattr(item, "sellable_qty", 0) or 0)
+        _arrived = float(item.arrived_qty or 0)
         return max(0.0, round(_arrived - float(item.priced_qty or 0), 4))
     except (TypeError, ValueError):
         return 0.0

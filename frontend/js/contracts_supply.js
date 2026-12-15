@@ -674,10 +674,10 @@ let _colFltVals = {};      // 当前打开筛选列的去重值 {值:计数}（c
 
 function siRowFields(i){
   const priced = (i.priced_qty==null?0:i.priced_qty);
-  // R-0267：DB 把「已到货（v6 由采购到货自动反推）」与「可售（库存销售）」拆成两列，
-  // 但**展示口径仍合并**（arrived + sellable）—— 与拆分前数值完全一致，
-  // 否则 stock 行的「未移交」会变成负数、计价默认量会变 0。
-  const arrivedAll = (i.arrived_qty||0) + (i.sellable_qty||0);
+  // v7（2026-12-15）：库存销售并入「从库存到货」，已到货只取 arrived_qty
+  // （采购自动反推与从库存到货都累加这一列）；旧列 sellable_qty 已退役
+  // （迁移 0037 清零），不再参与已到货/未到货/未移交/计价默认量口径。
+  const arrivedAll = (i.arrived_qty||0);
   const thisPricing = (_pricingInput[i.id]!==undefined) ? _pricingInput[i.id] : (arrivedAll-priced);
   return {
     // ⚠️ 分类值必须过 cateNorm：历史脏数据里有把占位文本 '（未选）' 当分类值存的（见 common.js 说明）。
@@ -1536,7 +1536,7 @@ async function newShipment(id, kind){
   const today = _d.getFullYear() + "-" + String(_d.getMonth()+1).padStart(2,"0") + "-" + String(_d.getDate()).padStart(2,"0");
   const c=await api("/supply-contracts/"+id);
   // material 为物资库 id，用于「对应采购合同」下拉按同物资筛选采购明细（缺它则无法筛选）
-  let list=(c.items||[]).map(i=>({id:i.id, code:i.material_code||'', name:i.name, spec:i.spec||'', planned:i.planned_qty||0, delivered:i.delivered_qty||0, arrived:(Number(i.arrived_qty||0)+Number(i.sellable_qty||0)), material:i.material_id, ...Object.fromEntries(CATE_FIELDS.map(f=>[f, cateNorm(i[f])])), unorder: Math.round((Number(i.planned_qty||0)-Number(i.delivered_qty||0))*10000)/10000, unarrive: Math.round((Number(i.delivered_qty||0)-Number(i.arrived_qty||0)-Number(i.sellable_qty||0))*10000)/10000}));
+  let list=(c.items||[]).map(i=>({id:i.id, code:i.material_code||'', name:i.name, spec:i.spec||'', planned:i.planned_qty||0, delivered:i.delivered_qty||0, arrived:Number(i.arrived_qty||0), material:i.material_id, ...Object.fromEntries(CATE_FIELDS.map(f=>[f, cateNorm(i[f])])), unorder: Math.round((Number(i.planned_qty||0)-Number(i.delivered_qty||0))*10000)/10000, unarrive: Math.round((Number(i.delivered_qty||0)-Number(i.arrived_qty||0))*10000)/10000}));
   // 到货跟踪：物资候选项 = 下单表中未到货数量 > 0 的明细（已全部到账的不出现在下拉里）。
   // 供货到货强制关联下单项号（后端 create_shipment 校验 parent_shipment_id 必填且逐单防超收）⇒
   // 明细级 delivered-arrived 恒等于「Σ 该明细各下单剩余」，与「对应下单项号」下拉同口径。

@@ -97,6 +97,11 @@ from .commissioning import (
     PrintOptionsCategory, PrintOptionsCatTemplate,
     PrintPayloadIn, PrintPayloadOut, PrintGroupOut, PrintDeviceOut,
     PrintItemOut, PrintRoundOut, PrintRoundItemOut, PrintNotDoneOut, PrintStatsOut,
+    # 实物码 × 调试（2026-12-15，方案 v1.6.1）
+    AssetBindIn, AssetBindOut, AssetCandidateExcluded, AssetCandidateItem, AssetCandidateList,
+    AssetCandidateStats, AssetCommissioningDeviceRead, AssetCommissioningRead,
+    AssetCommissioningRecordRead, AssetCommissioningSegmentRead, AssetDetachIn,
+    AssetSummaryRead, DeviceAssetHistoryOut, DeviceAssetRead, DeviceReadLite,
 )
 # 清洗管线（step 4/5）：进度聚合 + embedding 服务配置；step 8 增图生文配置
 from .ingest import (

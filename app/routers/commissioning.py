@@ -30,10 +30,11 @@
 铁律（见 DEV_CODING_GUIDE §3.3）：写操作 commit 必须在其全部回写之后一次性执行。
 """
 import json
+from datetime import datetime, timezone
 from typing import cast, Dict, List, Optional, Tuple, Literal
 
 from fastapi import APIRouter, HTTPException
-from sqlalchemy import select, func, update as sa_update, case as sa_case
+from sqlalchemy import delete as sa_delete, select, func, update as sa_update, case as sa_case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
@@ -116,6 +117,31 @@ async def _get_stage_state(db, device_id: int, stage_id: int):
         )
     )
 
+async def _current_segment_id(db, device_id: int) -> Optional[int]:
+    """该设备**当前件**（`seq` 最大段）的 id；无任何段 ⇒ `None`（存量/外部设备）。
+
+    ⚠️ 「当前件」≠「在装段」：设备作废会关闭最后一段（`removed_at` 非空），
+    但它仍是这台设备的当前件 —— 按 `removed_at IS NULL` 判会让作废设备退化成
+    「统计全部段」⇒ 结论跨段混算（方案 §3.2 / §5.3 / §7.6）。
+    """
+    return await db.scalar(
+        select(models.CommissioningDeviceAsset.id)
+        .where(models.CommissioningDeviceAsset.device_id == device_id)
+        .order_by(models.CommissioningDeviceAsset.seq.desc())
+        .limit(1)
+    )
+
+
+async def _open_segment_id(db, device_id: int) -> Optional[int]:
+    """该设备**在装段**的 id（`removed_at IS NULL`，每设备至多一条）。"""
+    return await db.scalar(
+        select(models.CommissioningDeviceAsset.id).where(
+            models.CommissioningDeviceAsset.device_id == device_id,
+            models.CommissioningDeviceAsset.removed_at.is_(None),
+        )
+    )
+
+
 async def _compute_stage_status_cumulative(
     db, dev: models.Device, stage_id: int, dss=None,
 ) -> str:
@@ -160,6 +186,28 @@ async def _compute_stage_status_cumulative(
     )
     if baseline is not None:
         rec_q = rec_q.where(models.CommissioningRecord.performed_at >= baseline)
+    # 🔴 2026-12-15（实物码 × 调试）：**结论只按「当前这件实物」的记录算**。
+    #   铁的事实：旧实物通过的项，不能算新实物通过 —— 拆下/换件时已删结论行，
+    #   若不在这里加段过滤，下一次提交重算会把旧段记录重新算进来（结论错误，非显示问题）。
+    #   分三种情形（**都不允许退化成「统计全部段」**，方案 §3.5 ⑦ / §5.3 末）：
+    #     ① 有在装段 ⇒ 只算该段的记录（正常调试中）；
+    #     ② 无在装段但有段 ⇒ 设备已拆下（送修/退库）：只算**未归属**记录 ——
+    #        这类设备只有在标了「非自采」时才能提交（§6.4），其记录本就是 NULL；
+    #        用「最后一段」在这里会让「拆下后标外部继续调」永远算成 failed。
+    #     ③ 无任何段 ⇒ 存量 / 外部设备：不加条件，行为逐字不变。
+    #   ⚠️ 为什么不用 `removed_at IS NULL` 直接当①②的分界：设备**作废**也会关闭最后一段，
+    #      但它不属于①②中的「已拆下可继续调」场景 —— 本函数对作废设备只会被
+    #      「更正/删除历史记录」触达，而那两处已有「无在装件不重建结论行」的闸（B-8-2）。
+    has_seg = await db.scalar(
+        select(func.count(models.CommissioningDeviceAsset.id)).where(
+            models.CommissioningDeviceAsset.device_id == dev.id)
+    ) or 0
+    if has_seg:
+        open_seg_id = await _open_segment_id(db, dev.id)
+        if open_seg_id is not None:
+            rec_q = rec_q.where(models.CommissioningRecord.device_asset_id == open_seg_id)
+        else:
+            rec_q = rec_q.where(models.CommissioningRecord.device_asset_id.is_(None))
     rows = (await db.execute(
         rec_q.order_by(models.CommissioningRecord.id.desc()))).scalars().all()
 
@@ -687,6 +735,78 @@ def _apply_common_template_fields(tpl: models.CommissioningTemplate,
         tpl.is_active = body.is_active
     if body.remark is not None:
         tpl.remark = body.remark
+
+
+# ---- 模板适用物料（M:N，v1.6.1 §3.1 / §6.1）----
+#: 模板清单的**配置期口径**（`docs/contracts/commissioning.md:66-84`）：
+#: **允许引用停用物料，不拦、不 400**。理由与「模板项的所属阶段」逐字同构 ——
+#: 停用 ≠ 归属非法；若校验层顺手加 `is_active` 过滤，已绑的那行在界面上会「看得见却取消不掉」；
+#: 且配置与使用本就解耦（先配好、后启用）。
+async def _template_material_ids_map(db: AsyncSession,
+                                     template_ids: List[int]) -> Dict[int, List[int]]:
+    """一次聚合取「模板 id → 物料 id 列表」。
+
+    ⚠️ 列表页**必须**用这个：模板 100 行若逐行查清单就是 100 次查询。
+    """
+    if not template_ids:
+        return {}
+    rows = (await db.execute(
+        select(models.CommissioningTemplateMaterial.template_id,
+               models.CommissioningTemplateMaterial.material_id)
+        .where(models.CommissioningTemplateMaterial.template_id.in_(template_ids))
+        .order_by(models.CommissioningTemplateMaterial.template_id,
+                  models.CommissioningTemplateMaterial.material_id)
+    )).all()
+    out: Dict[int, List[int]] = {}
+    for tid, mid in rows:
+        out.setdefault(tid, []).append(mid)
+    return out
+
+
+async def _set_template_materials(db: AsyncSession, tpl: models.CommissioningTemplate,
+                                  material_ids: Optional[List[int]]) -> None:
+    """**全量替换**模板的适用物料清单（`[]` = 清空；`None` = 不动）。
+
+    - 全量替换而非增量 add/remove：前端是多选弹窗，增量接口会造出
+      「两个弹窗并发编辑互相覆盖」的经典问题（§6.1）。
+    - 重复 id **去重保序**；不存在的物料 400 可读文案（不让 FK 的 IntegrityError 变成 500）。
+    - **不校验 `is_active`**（见上方配置期口径）；也**不校验 `tracking_mode`** ——
+      数量物料在界面上不列（永远筛不出码，是噪音），但存量里有人绑过就照常保留。
+    - 同事务 bump `updated_at`：模板列表的「适用物料 N」与看板指纹都以它为判据（§12）。
+    """
+    if material_ids is None:
+        return
+    ids = list(dict.fromkeys(int(i) for i in material_ids))
+    if ids:
+        found = set((await db.execute(
+            select(models.Material.id).where(models.Material.id.in_(ids))
+        )).scalars().all())
+        missing = [i for i in ids if i not in found]
+        if missing:
+            raise HTTPException(400, f"物料不存在：{missing[0]}")
+    await db.execute(sa_delete(models.CommissioningTemplateMaterial).where(
+        models.CommissioningTemplateMaterial.template_id == tpl.id))
+    for mid in ids:
+        db.add(models.CommissioningTemplateMaterial(template_id=tpl.id, material_id=mid))
+    # ⚠️ 必须用 **Python 端可调用**（不是 onupdate=func.now()）：同 `CommissioningTemplate.updated_at`
+    #    的注释 —— SQL 表达式会让 ORM 标记该列过期，asyncpg 下触发 MissingGreenlet。
+    tpl.updated_at = datetime.now(timezone.utc)
+
+
+async def _copy_template_materials(db: AsyncSession, src_tpl_id: int,
+                                   dst_tpl: models.CommissioningTemplate) -> None:
+    """把源模板的适用物料清单**整份拷到**新模板（复制/共享的 4 条路径共用）。
+
+    ⚠️ 复制之后与源模板**再无关系**（与本板块「生成即快照」的心智一致）。
+    ⚠️ 池内模板与项目内模板**都带清单**（清单不挂项目，不存在「跨项目悬空引用」问题，
+       与 `items.stages` 的 `_strip_foreign_stages` 不同 —— 后者指向项目级阶段字典）。
+    """
+    mids = (await db.execute(
+        select(models.CommissioningTemplateMaterial.material_id).where(
+            models.CommissioningTemplateMaterial.template_id == src_tpl_id)
+    )).scalars().all()
+    for mid in mids:
+        db.add(models.CommissioningTemplateMaterial(template_id=dst_tpl.id, material_id=mid))
 
 
 #: `commissioning_templates.name` 的列宽（`String(200)`）—— 加后缀时按它截断 base。

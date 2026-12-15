@@ -64,6 +64,9 @@ class CommissioningTemplateCreate(BaseModel):
     items: List[TemplateItemDef] = Field(default_factory=list)
     preconditions: List[TemplateItemDef] = Field(default_factory=list)  # 0~n 条可选（v2.4）
     remark: Optional[str] = Field(default=None, max_length=2000)
+    # 适用物料（M:N、**非必选**，v1.6.1 §3.1）：只作选码时的候选初筛/排序，**不是硬校验** ——
+    # 调试的设备不一定都是自己采购的（L1），所以它在任何地方都不得拦提交或装配。
+    material_ids: List[int] = Field(default_factory=list)
 
 
 class SharedTemplateCreate(BaseModel):
@@ -82,6 +85,7 @@ class SharedTemplateCreate(BaseModel):
     items: List[TemplateItemDef] = Field(default_factory=list)
     preconditions: List[TemplateItemDef] = Field(default_factory=list)
     remark: Optional[str] = Field(default=None, max_length=2000)
+    material_ids: List[int] = Field(default_factory=list)  # 适用物料（非必选；随复制一起带走）
 
 
 class TemplateCopyIn(BaseModel):
@@ -143,6 +147,10 @@ class CommissioningTemplateUpdate(BaseModel):
     preconditions: Optional[List[TemplateItemDef]] = None  # None=不改；[]=清空（v2.4）
     is_active: Optional[bool] = None
     remark: Optional[str] = Field(default=None, max_length=2000)
+    # 适用物料 —— **全量替换语义**：只有请求里显式出现该键才替换（传 `[]` = 清空），
+    # 不传 = 清单不动。⚠️ 改个模板名就把清单静默清空，是 PATCH 全量字段最容易踩的一脚
+    # （同 `MaterialUpdate` 顶部注释的口径）。
+    material_ids: Optional[List[int]] = None
 
 
 class CommissioningTemplateRead(ORMModel):
@@ -159,6 +167,9 @@ class CommissioningTemplateRead(ORMModel):
     is_active: bool = True
     remark: Optional[str] = None
     category_name: Optional[str] = None  # 便捷回填（模板管理页按项目分组展示）
+    # 适用物料 id 列表（**非必选**；列表页由后端一次聚合填充，不做逐行懒加载）。
+    # ⚠️ 不是 ORM 列 —— 由路由层显式赋值，所以有默认值，避免忘记填时校验失败。
+    material_ids: List[int] = Field(default_factory=list)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

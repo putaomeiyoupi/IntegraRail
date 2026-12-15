@@ -23,7 +23,7 @@
  *   ⚠️ **不要再引入 `liveOpen` 之类的「按侧注入开标签」配置** —— 那就是这个差异的成因。
  *
  * ⚠️ 「是否更改过」的判据 = `input`（本次申请数量编辑值）**非空**，不看金额是否为 0
- *   —— 因为未编辑时默认公式 `(arrived_qty + sellable_qty - priced_qty)` 本身就可能算出非零金额，
+ *   —— 因为未编辑时默认公式 `(arrived_qty - priced_qty)` 本身就可能算出非零金额，
  *   用「金额 ≠ 0」会把「没动过」误判成「改过」。清空入口只有 `resetPricing()` 与提交成功两处，
  *   两者都会走 `clearInput()` ⇒ 颜色自动回落深色（工具栏由 `render` 尾部那段重写）。
  *
@@ -75,7 +75,7 @@
       let count = 0, sumNoTax = 0, sumTax = 0;
       (c.items || []).forEach((it) => {
         const priced = (it.priced_qty == null ? 0 : it.priced_qty);
-        const tp = (input[it.id] !== undefined) ? input[it.id] : (((it.arrived_qty || 0) + (it.sellable_qty || 0)) - priced);
+        const tp = (input[it.id] !== undefined) ? input[it.id] : ((it.arrived_qty || 0) - priced);
         if (Math.abs(tp) > 1e-9) { const amt = round2((it.unit_price || 0) * tp); count++; sumNoTax += amt; sumTax += round2(amt * (1 + (it.tax_rate || 0))); }
       });
       return { count, sumNoTax: round2(sumNoTax), sumTax: round2(sumTax) };
@@ -93,7 +93,7 @@
         const rowEl = $("#" + amtId + id);
         if (rowEl) {
           const priced = (it.priced_qty == null ? 0 : it.priced_qty);
-          const tp = (input[id] !== undefined) ? input[id] : (((it.arrived_qty || 0) + (it.sellable_qty || 0)) - priced);
+          const tp = (input[id] !== undefined) ? input[id] : ((it.arrived_qty || 0) - priced);
           rowEl.textContent = fmtMoney(round2((it.unit_price || 0) * tp));
         }
       }
@@ -209,7 +209,7 @@
       const rows = [];
       (c.items || []).forEach((it) => {
         const priced = (it.priced_qty == null ? 0 : it.priced_qty);
-        const tp = (input[it.id] !== undefined) ? input[it.id] : (((it.arrived_qty || 0) + (it.sellable_qty || 0)) - priced);
+        const tp = (input[it.id] !== undefined) ? input[it.id] : ((it.arrived_qty || 0) - priced);
         if (Math.abs(tp) > 1e-9) { rows.push({ item_id: it.id, qty: tp }); }
       });
       if (!rows.length) { toast('没有可申请的明细（本次申请数量均为0）'); return; }

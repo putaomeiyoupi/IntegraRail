@@ -259,6 +259,78 @@
       out.join('') + '</tbody></table></div>';
   }
 
+  /** 调试历史（§7.5，**只读**）：按**装配段**渲染 —— 一段 = 这件实物在某台设备上的一次在装。
+   *
+   *  ⚠️ 这里**不加任何写按钮**：实物码是独立模块，`module:asset` 零强制是刻意设计。
+   *     段头的「打印此件调试记录」属**只读导出**，因此不破这条约束。
+   *  ⚠️ `null`（无权限 / 无节点读）⇒ **整块不渲染**；`{segments: []}`（有权但没装过）⇒ 渲染空态。
+   *     两者可区分是后端刻意留的（§8.6）—— 无权限者不该从「有没有这块」反推该件是否被调试过。
+   *  ⚠️ 按钮权限 = 端点口径 `require_any(:read, :report)`：**不按 `:report` 单独收紧**
+   *     （否则只有 `:read` 的人看得见按钮却调不了接口，「界面比接口严」最后会被当 bug 报）。 */
+  function _commissioningHtml(c) {
+    if (!c) return '';                                  // 无权限：整块不出现
+    const segs = c.segments || [];
+    const canPrint = hasPerm('commissioning:read') || hasPerm('commissioning:report') || isAdminUser();
+    let html = _sec('调试历史');
+    if (!segs.length) {
+      return html + '<div class="muted u-fs12 u-mb6">该件尚未装配到任何设备（无调试记录）</div>';
+    }
+    html += segs.map(sg => {
+      const dev = sg.dev || {};
+      const head = '第 ' + sg.seq + ' 件 · ' +
+        (sg.removed_at
+          ? '已于 ' + esc(fmtDt(sg.removed_at)) + ' 换下' + (sg.remove_reason ? '（' + esc(sg.remove_reason) + '）' : '')
+          : '在装') +
+        ' · ' + esc(dev.device_code || '') + (dev.device_name ? ' ' + esc(dev.device_name) : '') +
+        (dev.project_node_name ? ' · ' + esc(dev.project_node_name) : '') +
+        (dev.is_void ? ' · <span class="muted">设备已作废</span>' : '');
+      const rows = (sg.records || []).map(r =>
+        '<tr><td class="u-nowrap">' + esc(fmtDt(r.performed_at)) + '</td>' +
+        '<td class="u-nowrap">' + esc(r.record_no) + '</td>' +
+        '<td class="u-nowrap">' + esc(r.stage_name || '—') + '</td>' +
+        '<td class="u-nowrap">' + statusPill(r.result === 'passed' ? 'passed' : 'failed', 'commissioning') + '</td>' +
+        '<td class="u-nowrap">' + r.items_passed + ' / ' + r.items_total + '</td>' +
+        '<td class="u-nowrap">' + esc(r.performed_by_name || r.performer_name || '—') + '</td></tr>').join('');
+      return '<div class="u-mb10">' +
+        '<div class="d-flex u-g10 u-mb6"><span class="fx1"><b>' + head + '</b></span>' +
+          (canPrint
+            ? '<button class="sm ghost" data-act="Asset.printSegments" data-args="' +
+              escAttr(JSON.stringify([[sg.segment_id]])) + '">打印此件调试记录</button>'
+            : '') +
+        '</div>' +
+        (rows
+          ? '<div class="u-scroll"><table class="tbl"><thead><tr>' +
+            '<th class="u-w160">时间</th><th class="u-w160">记录编号</th><th>阶段</th>' +
+            '<th class="u-w90">结果</th><th class="u-w90">通过项</th><th>提交人</th>' +
+            '</tr></thead><tbody>' + rows + '</tbody></table></div>'
+          : '<div class="muted u-fs12">该段无调试记录</div>') +
+        '</div>';
+    }).join('');
+    return html;
+  }
+
+  /** 段头「打印此件调试记录」→ 打印模块的独立入口（§7.6 实现要点 B 第 8 条 ①）。
+   *
+   *  ⚠️ **不另写渲染**：直接复用 `window.CPrint`（按模块懒加载），只把「按装配段」这个范围
+   *     交给它 —— 结论口径只允许存在一处，写第二套必然分叉。
+   *  ⚠️ 默认 `mode=record`（打**记录**）：入口语义是「这件实物的调试记录凭证」；
+   *     要打报告得自己有 `commissioning:report`，由端点 403 并原样显示提示。 */
+  async function printSegments(ids) {
+    const list = (ids || []).map(Number).filter(n => n > 0);
+    if (!list.length) { toast('没有可打印的装配段'); return; }
+    try {
+      await global.lazyLoad('/ui/js/commissioning_print.js');
+    } catch (e) {
+      toast('打印模块加载失败，请刷新页面后重试');
+      return;
+    }
+    if (!global.CPrint || !global.CPrint.openSegments) {
+      toast('打印模块未就绪（CPrint.openSegments 不可用）');
+      return;
+    }
+    await global.CPrint.openSegments(list, { mode: 'record' });
+  }
+
   function _detailHtml(d) {
     const a = d.asset || {};
     let html = '<div class="sec-title">实物码详情</div>' +
@@ -334,6 +406,8 @@
           '<td>' + (r.note ? esc(r.note) : '<span class="muted">—</span>') + '</td>' +
         '</tr>').join('') + '</tbody></table></div>'
       : '<div class="muted u-fs12 u-mb6">无（补打不换码，只留痕）</div>';
+
+    html += _commissioningHtml(d.commissioning);
 
     // 靠右用 `.fx1` 占位，而不是 `.u-row-end` —— 后者在多声明组件类里带 `gap`，
     // 会静默盖掉 `.u-g10`（cascade 守卫实测报过）。
@@ -510,7 +584,7 @@
 
   global.Asset = {
     render, loadAssets, toggleAll, onQueryKey, clearFilters,
-    openAsset, printAssetLabels, reprintAsset,
+    openAsset, printAssetLabels, reprintAsset, printSegments,
     openOwnership, previewOwnership, submitOwnership,
   };
 })(window);

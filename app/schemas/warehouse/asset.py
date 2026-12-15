@@ -5,6 +5,9 @@ from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
 
 from ..common import MAX_AMOUNT, MAX_QTY, ORMModel
+# 调试历史段（跨域引用：仓库详情里展示调试记录）。⚠️ 只引 schema，不引 router ——
+# commissioning 侧不反向依赖 warehouse，无环。
+from ..commissioning.asset import AssetCommissioningRead
 
 WarehouseType = Literal["main", "project", "temp"]
 OwnerType = Literal["self", "customer", "supplier", "other"]
@@ -359,6 +362,11 @@ class AssetDetailRead(BaseModel):
     children: List[AssetPeerRef] = []
     cost_changes: List[AssetCostChangeRead] = []
     reprints: List[AssetReprintLogRead] = []
+    # 调试历史（2026-12-15，方案 v1.6.1 §6.5 / §8.6）—— **按装配段分组**。
+    # ⚠️ `None` 与 `{segments: []}` **语义不同**：前者 = 无权限（含无节点读），
+    #    后者 = 有权限但该码没有调试记录。无权限者只能看到 `None`，因此无法判断
+    #    「该实物是否被调试过」⇒ 不泄露。
+    commissioning: Optional["AssetCommissioningRead"] = None
 
 
 class AssetOwnershipParty(BaseModel):

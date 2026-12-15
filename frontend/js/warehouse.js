@@ -1885,7 +1885,7 @@
       '<select id="wh_f_st" class="u-w120">' + metaOpts('transfer_statuses', S.trStatus, true) + '</select>' +
       '<input id="wh_f_q" class="u-w200" placeholder="调拨单号" value="' + escAttr(S.trQ) + '">' +
       '<label class="d-flex u-aic u-g4 u-fs12"><input type="checkbox" class="libtag-ck u-wauto"' +
-      (S.trAll ? ' checked' : '') + ' data-act="Warehouse.toggleTrAll" data-ev="change"> 含自动单</label>' +
+      (S.trAll ? ' checked' : '') + ' data-act="Warehouse.toggleTrAll" data-ev="change" data-args="[&quot;$el&quot;]"> 含自动单</label>' +
       '<button class="sm" data-act="Warehouse.applyTransferFilter">查询</button>' +
       '<span class="fx1"></span>' +
       '<button class="sm ghost" data-act="Warehouse.openTransit">在途明细</button>' +

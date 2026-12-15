@@ -612,7 +612,7 @@ async def _build_supply_contract_reads_batch(db: AsyncSession, contracts) -> dic
             models.SupplyCollection.contract_id,
             func.coalesce(func.sum(models.SupplyCollection.amount), 0.0),
         )
-        .where(models.SupplyCollection.contract_id.in_(cids))
+        .where(models.SupplyCollection.contract_id.in_(cids), models.SupplyCollection.voided_at.is_(None))  # R-0239 V4
         .group_by(models.SupplyCollection.contract_id)
     )).all())
     # 逐合同组装（纯内存，无 DB 往返）

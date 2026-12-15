@@ -49,9 +49,11 @@ from ..permissions import require_any
 
 
 from .commissioning import (
-    _apply_common_template_fields, _cat_leaf, _dedup_template_name, _get_category,
+    _apply_common_template_fields, _cat_leaf, _copy_template_materials,
+    _dedup_template_name, _get_category,
     _get_template, _project_stage_ids, _require_node_write, _require_shared_write,
-    _strip_foreign_stages, _validate_item_stages, _validate_template_items, _validate_template_preconditions,
+    _set_template_materials, _strip_foreign_stages, _template_material_ids_map,
+    _validate_item_stages, _validate_template_items, _validate_template_preconditions,
     _visible_node_ids,
 )
 
@@ -122,6 +124,10 @@ async def list_templates(
             continue  # 项目不可见 → 模板不可见（分类树按项目整树共享）
         d.category_name = c.name
         out.append(d)
+    # 适用物料：**一次聚合**填充（列表 100 行不做 100 次查询，§7.1）
+    mmap = await _template_material_ids_map(db, [d.id for d in out])
+    for d in out:
+        d.material_ids = mmap.get(d.id, [])
     # S9 分页：可见性过滤已在 Python 层完成 → 此处只做计数 + 切片（X-Total-Count = 可见总数）。
     return paginate_rows(out, response=response, limit=limit, offset=offset)
 
@@ -152,10 +158,15 @@ async def create_template(
         items=items, preconditions=pres, remark=body.remark, created_by=user.id,
     )
     db.add(tpl)
+    # flush 拿 id 后写清单（清单行需要 template_id）；仍在**同一个事务**里，一次 commit。
+    await db.flush()
+    await _set_template_materials(db, tpl, body.material_ids)
     await db.commit()
     await db.refresh(tpl)
     d = schemas.CommissioningTemplateRead.model_validate(tpl)
     d.category_name = cat.name
+    # 回填**落库后**的清单（已去重 + 按物料 id 排序），不直接用请求体 —— 前端要拿真值。
+    d.material_ids = (await _template_material_ids_map(db, [tpl.id])).get(tpl.id, [])
     return d
 
 
@@ -197,11 +208,69 @@ async def create_shared_template(
         items=items, preconditions=pres, remark=body.remark, created_by=user.id,
     )
     db.add(tpl)
+    await db.flush()
+    await _set_template_materials(db, tpl, body.material_ids)
     await db.commit()
     await db.refresh(tpl)
     d = schemas.CommissioningTemplateRead.model_validate(tpl)
     d.category_name = _SHARED_LIB_LABEL
+    d.material_ids = (await _template_material_ids_map(db, [tpl.id])).get(tpl.id, [])
     return d
+
+
+async def _copy_one_template_for_batch(
+    db: AsyncSession, tid: int, tgt_id: int, tgt_stage_ids, used, user,
+) -> Tuple[schemas.TemplateBatchCopyItem, Optional[models.CommissioningTemplate]]:
+    """批量复制里的**单条**（不 commit，由调用方统一提交）。
+
+    条目级问题一律转成 `rejected` 而不是抛错（「不跳过、不报错」的逐条结论口径）；
+    成功时返回 `(item, new_tpl)`，失败返回 `(item, None)`。
+    """
+    src = await db.scalar(select(models.CommissioningTemplate).where(
+        models.CommissioningTemplate.id == tid))
+    if src is None:
+        return schemas.TemplateBatchCopyItem(
+            template_id=tid, status=TEMPLATE_COPY_REJECTED, reason="模板不存在"), None
+    if not src.is_shared:
+        return schemas.TemplateBatchCopyItem(
+            template_id=tid, name=src.name, status=TEMPLATE_COPY_REJECTED,
+            reason="该模板不在共享模板库中"), None
+    if not src.is_active:
+        # R-0158 口径：停用 = 冻结一切新用途（含被复制）
+        return schemas.TemplateBatchCopyItem(
+            template_id=tid, name=src.name, status=TEMPLATE_COPY_REJECTED, reason="模板已停用"), None
+    # 深拷贝：浅拷会让两条模板共享同一批 dict，改一条污染另一条
+    items = copy.deepcopy(list(src.items or []))
+    pres = copy.deepcopy(list(src.preconditions or []))
+    try:
+        _validate_template_items(items)
+        _validate_template_preconditions(pres)
+    except HTTPException as exc:
+        # 单条内容不合法不该拖垮整批 —— 转成逐条 rejected（与单条 copy 的校验口径一致）
+        return schemas.TemplateBatchCopyItem(
+            template_id=tid, name=src.name, status=TEMPLATE_COPY_REJECTED,
+            reason=f"源模板内容不合法：{exc.detail}"), None
+    # 源恒为池内模板（上面已判 `is_shared`），其 stages 恒空；仍统一走剔除以保持与单条 copy 同构
+    items = await _strip_foreign_stages(items, tgt_stage_ids)
+    final = _dedup_template_name(src.name, used)
+    used.add(final)          # 本批后面的条目要看得见这个名字
+    new_tpl = models.CommissioningTemplate(
+        category_id=tgt_id, is_shared=False, name=final,
+        description=src.description, items=items, preconditions=pres,
+        remark=src.remark, created_by=user.id,
+    )
+    db.add(new_tpl)
+    # 清单随模板一起复制（漏了就是「模板有物料、复制后没有」，§6.1 六条路径之一）。
+    # flush 拿 id、仍在同一事务里（本端点刻意只 commit 一次）。
+    await db.flush()
+    await _copy_template_materials(db, src.id, new_tpl)
+    item = schemas.TemplateBatchCopyItem(
+        template_id=tid, name=src.name,
+        status=TEMPLATE_COPY_COPIED if final == src.name else TEMPLATE_COPY_RENAMED,
+        reason=None if final == src.name else "目标分类已有同名，已自动改名",
+        new_name=final,
+    )
+    return item, new_tpl
 
 
 @router.post("/templates/batch-copy", response_model=schemas.TemplateBatchCopyResult)
@@ -245,52 +314,11 @@ async def batch_copy_templates(
     #    靠下标对齐是隐式约定，日后加一个 continue 分支就会错位。
     staged: List[Tuple[schemas.TemplateBatchCopyItem, models.CommissioningTemplate]] = []
     for tid in dict.fromkeys(body.template_ids):   # 去重 + 保序
-        src = await db.scalar(select(models.CommissioningTemplate).where(
-            models.CommissioningTemplate.id == tid))
-        if src is None:
-            out_items.append(schemas.TemplateBatchCopyItem(
-                template_id=tid, status=TEMPLATE_COPY_REJECTED, reason="模板不存在"))
-            continue
-        if not src.is_shared:
-            out_items.append(schemas.TemplateBatchCopyItem(
-                template_id=tid, name=src.name, status=TEMPLATE_COPY_REJECTED,
-                reason="该模板不在共享模板库中"))
-            continue
-        if not src.is_active:
-            # R-0158 口径：停用 = 冻结一切新用途（含被复制）
-            out_items.append(schemas.TemplateBatchCopyItem(
-                template_id=tid, name=src.name, status=TEMPLATE_COPY_REJECTED, reason="模板已停用"))
-            continue
-        # 深拷贝：浅拷会让两条模板共享同一批 dict，改一条污染另一条
-        items = copy.deepcopy(list(src.items or []))
-        pres = copy.deepcopy(list(src.preconditions or []))
-        try:
-            _validate_template_items(items)
-            _validate_template_preconditions(pres)
-        except HTTPException as exc:
-            # 单条内容不合法不该拖垮整批 —— 转成逐条 rejected（与单条 copy 的校验口径一致）
-            out_items.append(schemas.TemplateBatchCopyItem(
-                template_id=tid, name=src.name, status=TEMPLATE_COPY_REJECTED,
-                reason=f"源模板内容不合法：{exc.detail}"))
-            continue
-        # 源恒为池内模板（上面已判 `is_shared`），其 stages 恒空；仍统一走剔除以保持与单条 copy 同构
-        items = await _strip_foreign_stages(items, tgt_stage_ids)
-        final = _dedup_template_name(src.name, used)
-        used.add(final)          # 本批后面的条目要看得见这个名字
-        new_tpl = models.CommissioningTemplate(
-            category_id=tgt.id, is_shared=False, name=final,
-            description=src.description,             items=items, preconditions=pres, remark=src.remark, created_by=user.id,
-        )
-        db.add(new_tpl)
-        item = schemas.TemplateBatchCopyItem(
-            template_id=tid, name=src.name,
-            status=TEMPLATE_COPY_COPIED if final == src.name else TEMPLATE_COPY_RENAMED,
-            reason=None if final == src.name else "目标分类已有同名，已自动改名",
-            new_name=final,
-        )
+        item, new_tpl = await _copy_one_template_for_batch(
+            db, tid, tgt.id, tgt_stage_ids, used, user)
         out_items.append(item)
-        staged.append((item, new_tpl))
-
+        if new_tpl is not None:
+            staged.append((item, new_tpl))
     if staged:
         await db.commit()
         for item, new_tpl in staged:
@@ -334,10 +362,12 @@ async def update_template(
             tpl.name = tname
         # `stage_ids=None` ⇒ 池内模板的 items 强制清空 stages（无项目上下文）
         _apply_common_template_fields(tpl, body, stage_ids=None)
+        await _set_template_materials(db, tpl, body.material_ids)
         await db.commit()
         await db.refresh(tpl)
         d = schemas.CommissioningTemplateRead.model_validate(tpl)
         d.category_name = _SHARED_LIB_LABEL
+        d.material_ids = (await _template_material_ids_map(db, [tpl.id])).get(tpl.id, [])
         return d
     # ── 项目内模板（原逻辑，行为不变）──
     cat = await _get_category(db, tpl.category_id)
@@ -364,12 +394,16 @@ async def update_template(
             raise HTTPException(400, "目标分类下已存在同名模板")
         tpl.name = body.name.strip()
     _apply_common_template_fields(tpl, body, stage_ids=await _project_stage_ids(db, cat.project_id))
+    # 清单：只有请求里**显式带了** `material_ids` 才替换（`None` = 不动）——
+    # 否则改个模板名就会把清单静默清空（§6.1 的 exclude_unset 口径）。
+    await _set_template_materials(db, tpl, body.material_ids)
     if body.category_id is not None and body.category_id != tpl.category_id:
         tpl.category_id = target_cat.id
     await db.commit()
     await db.refresh(tpl)
     d = schemas.CommissioningTemplateRead.model_validate(tpl)
     d.category_name = target_cat.name
+    d.material_ids = (await _template_material_ids_map(db, [tpl.id])).get(tpl.id, [])
     return d
 
 
@@ -451,10 +485,13 @@ async def copy_template(
         description=src.description,         items=items, preconditions=pres, remark=src.remark, created_by=user.id,
     )
     db.add(tpl)
+    await db.flush()
+    await _copy_template_materials(db, src.id, tpl)
     await db.commit()
     await db.refresh(tpl)
     d = schemas.CommissioningTemplateRead.model_validate(tpl)
     d.category_name = tgt.name
+    d.material_ids = (await _template_material_ids_map(db, [tpl.id])).get(tpl.id, [])
     return d
 
 
@@ -501,10 +538,13 @@ async def share_template_to_library(
         remark=tpl.remark, created_by=user.id,
     )
     db.add(shared)
+    await db.flush()
+    await _copy_template_materials(db, tpl.id, shared)
     await db.commit()
     await db.refresh(shared)
     d = schemas.CommissioningTemplateRead.model_validate(shared)
     d.category_name = _SHARED_LIB_LABEL
+    d.material_ids = (await _template_material_ids_map(db, [shared.id])).get(shared.id, [])
     return d
 
 

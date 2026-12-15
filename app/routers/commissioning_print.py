@@ -332,12 +332,38 @@ async def print_payload(
     if body.mode == "report" and not (_is_admin(user) or has_permission(user, "commissioning:report")):
         raise HTTPException(403, "打印调试报告需要 commissioning:report 权限")
 
-    dev_ids = list(dict.fromkeys(body.device_ids))
-    stage_ids = list(dict.fromkeys(body.stage_ids))
-    if len(dev_ids) > MAX_DEVICES:
-        raise HTTPException(422, f"单次最多 {MAX_DEVICES} 台设备，请按项目树分批")
-    if len(stage_ids) > MAX_STAGES:
-        raise HTTPException(422, f"单次最多 {MAX_STAGES} 个调试阶段")
+    warnings: List[str] = []
+    # ---- 入参形状：两个入口各自单一语义（§7.6 要点 12 / 13）----
+    if body.scope == "segments":
+        if body.device_ids or body.stage_ids:
+            raise HTTPException(
+                422, "按装配段打印时不能同时传设备/阶段；阶段由后端按段所在项目解析")
+        if not body.segment_ids:
+            raise HTTPException(422, "请选择要打印的装配段")
+        seg_ids = list(dict.fromkeys(body.segment_ids))
+        if len(seg_ids) > MAX_DEVICES:
+            raise HTTPException(422, f"单次最多 {MAX_DEVICES} 段，请分批")
+        segs = (await db.execute(
+            select(models.CommissioningDeviceAsset)
+            .where(models.CommissioningDeviceAsset.id.in_(seg_ids))
+            .order_by(models.CommissioningDeviceAsset.device_id,
+                      models.CommissioningDeviceAsset.seq))).scalars().all()
+        if len(segs) != len(seg_ids):
+            raise HTTPException(404, "部分装配段不存在")
+        dev_ids = list(dict.fromkeys(s.device_id for s in segs))
+        stage_ids: List[int] = []
+    else:
+        if body.segment_ids:
+            raise HTTPException(422, "按设备打印时不能传装配段；换下件请用「打印该件凭证」入口")
+        if not body.device_ids or not body.stage_ids:
+            raise HTTPException(422, "请选择设备与调试阶段")
+        dev_ids = list(dict.fromkeys(body.device_ids))
+        stage_ids = list(dict.fromkeys(body.stage_ids))
+        if len(dev_ids) > MAX_DEVICES:
+            raise HTTPException(422, f"单次最多 {MAX_DEVICES} 台设备，请按项目树分批")
+        if len(stage_ids) > MAX_STAGES:
+            raise HTTPException(422, f"单次最多 {MAX_STAGES} 个调试阶段")
+        segs = []
 
     devs = (await db.execute(
         select(models.Device).where(models.Device.id.in_(dev_ids))
@@ -346,28 +372,146 @@ async def print_payload(
         raise HTTPException(404, "部分设备不存在或已被删除")
 
     vis = await _visible_nodes(db, user)
-    if vis is not None:
-        denied = [d.code for d in devs if d.project_node_id not in vis]
-        if denied:
-            raise HTTPException(403, "无权打印以下设备：" + "、".join(denied[:5]))
+    if body.scope == "current":
+        # ⚠️ 主入口**保持整单 403**（改造前的既有行为与测试）：只改 `segments` 那一侧，
+        #    两者一起改会把「选中一台无权设备就整单拒绝」的语义推翻（§7.6 要点 9）。
+        if vis is not None:
+            denied = [d.code for d in devs if d.project_node_id not in vis]
+            if denied:
+                raise HTTPException(403, "无权打印以下设备：" + "、".join(denied[:5]))
+        if not body.include_void:
+            devs = [d for d in devs if not d.is_void]
+            if not devs:
+                raise HTTPException(422, "所选设备均已作废；如需打印历史请勾选「含作废设备」")
+    else:
+        # 独立入口天然跨项目：**逐段**判权，无权的段不出现，只报条数
+        # ⚠️ 提示里**不得带项目名/设备编号** —— 否则等于靠 warning 泄露越权对象的名称。
+        dev_by_id = {d.id: d for d in devs}
+        keep = [s for s in segs
+                if vis is None or dev_by_id[s.device_id].project_node_id in vis]
+        skipped = len(segs) - len(keep)
+        if skipped:
+            warnings.append(f"另有 {skipped} 段无权查看")
+        if not keep:
+            raise HTTPException(403, "无权打印所选装配段")
+        segs = keep
+        seg_dev_ids = {s.device_id for s in segs}
+        devs = [d for d in devs if d.id in seg_dev_ids]
+        dev_ids = [d.id for d in devs]
 
-    if not body.include_void:
-        devs = [d for d in devs if not d.is_void]
-        if not devs:
-            raise HTTPException(422, "所选设备均已作废；如需打印历史请勾选「含作废设备」")
+    # 所选设备的**全部**装配段 —— 一次批量。这里有两个必须分开的概念：
+    #   ① `segs_by_dev` = 该设备的**全部**段：判「当前件 = seq 最大」要用它，
+    #      算「第 N 件 / 共 M 件」也要用它。独立入口只勾了其中几段时，`segment_total`
+    #      仍须是全部件数 —— 否则会印出「第 2 件 / 共 2 件」而设备其实装过 3 件。
+    #   ② `printed` = 本次**要出凭证**的段：主入口 = 每台的当前件（一台设备一份），
+    #      独立入口 = 选中的段（一段一份，§7.6 要点 11「一件多段 = 多页」）。
+    all_segs = (await db.execute(
+        select(models.CommissioningDeviceAsset)
+        .where(models.CommissioningDeviceAsset.device_id.in_(dev_ids))
+        .order_by(models.CommissioningDeviceAsset.device_id,
+                  models.CommissioningDeviceAsset.seq))).scalars().all()
+    segs_by_dev: Dict[int, List[models.CommissioningDeviceAsset]] = defaultdict(list)
+    for s in all_segs:
+        segs_by_dev[s.device_id].append(s)
+    # 当前件 = seq 最大的段（**不是** removed_at IS NULL：设备作废会关闭最后一段，
+    # 但它仍是这台设备的当前件，照打；§7.6「当前件的判据」）
+    cur_of: Dict[int, Optional[models.CommissioningDeviceAsset]] = {
+        d.id: (segs_by_dev[d.id][-1] if segs_by_dev.get(d.id) else None) for d in devs}
+    if body.scope == "segments":
+        printed = list(segs)        # 前面已按 ACL 收窄，且保持 (device_id, seq) 升序
+    else:
+        printed = [s for s in (cur_of[d.id] for d in devs) if s is not None]
 
-    stages = (await db.execute(
-        select(models.CommissioningStage).where(
-            models.CommissioningStage.id.in_(stage_ids)))).scalars().all()
-    if len(stages) != len(stage_ids):
-        raise HTTPException(404, "部分调试阶段不存在")
-    stage_map = {s.id: s for s in stages}
+    if body.scope == "segments":
+        # 阶段一律**按段所在项目**解析，绝不用调用方那组：历史件可能装在另一个项目下，
+        # 其阶段 id 不在调用方的列表里 ⇒ 现实现会直接 404「部分调试阶段不存在」。
+        parent_for_stage = await _node_parent_map(db)
+        proj_ids = {_root_of(d.project_node_id, parent_for_stage) for d in devs}
+        stages = (await db.execute(
+            select(models.CommissioningStage).where(
+                models.CommissioningStage.project_id.in_(proj_ids),
+                models.CommissioningStage.is_active.is_(True))
+            .order_by(models.CommissioningStage.sort_order, models.CommissioningStage.id)
+        )).scalars().all()
+        if not stages:
+            raise HTTPException(422, "所选装配段所在项目没有启用的调试阶段")
+        stage_ids = [s.id for s in stages]
+        stage_map = {s.id: s for s in stages}
+    else:
+        stages = (await db.execute(
+            select(models.CommissioningStage).where(
+                models.CommissioningStage.id.in_(stage_ids)))).scalars().all()
+        if len(stages) != len(stage_ids):
+            raise HTTPException(404, "部分调试阶段不存在")
+        stage_map = {s.id: s for s in stages}
 
     parent = await _node_parent_map(db)
     proj_of_dev = {d.id: _root_of(d.project_node_id, parent) for d in devs}
 
+    # 阶段按项目分桶：`scope=segments` 时每个段只走**它所在项目**的阶段（§7.6 要点 13）——
+    # 独立入口的设备可能跨项目，用「全部阶段」逐个跑一遍只会满屏
+    # 「与阶段 X 不属于同一项目，已跳过」，而真正要印的页头又必须取段所在项目。
+    stage_ids_by_proj: Dict[int, List[int]] = defaultdict(list)
+    for st in stages:
+        stage_ids_by_proj[st.project_id].append(st.id)
+
+    # 项目根名：页头项目名取**段/设备所在项目**，不取当前选中项目（§7.6 要点 10 / T33）
+    proj_names: Dict[int, str] = {}
+    root_ids = set(proj_of_dev.values())
+    if root_ids:
+        proj_names = {i: n for i, n in (await db.execute(
+            select(models.ProjectNode.id, models.ProjectNode.name)
+            .where(models.ProjectNode.id.in_(list(root_ids))))).all()}
+
+    # 实物码信息（凭证必印）：只取**要出凭证**的那些段的资产与物料
+    seg_asset_ids = {s.asset_id for s in printed}
+    asset_map: Dict[int, models.InventoryAsset] = {}
+    if seg_asset_ids:
+        asset_map = {a.id: a for a in (await db.execute(
+            select(models.InventoryAsset).where(
+                models.InventoryAsset.id.in_(list(seg_asset_ids))))).scalars().all()}
+    mat_ids = {a.material_id for a in asset_map.values()}
+    mat_map: Dict[int, models.Material] = {}
+    if mat_ids:
+        mat_map = {m.id: m for m in (await db.execute(
+            select(models.Material).where(models.Material.id.in_(list(mat_ids))))).scalars().all()}
+
+    def _seg_fields(seg: Optional[models.CommissioningDeviceAsset],
+                    total: int) -> dict:
+        """PrintDeviceOut 的实物字段（全部可空：存量/外部设备原样打）。
+
+        ⚠️ 段起止时间是否印在纸面由**前端字段开关**控制（`segment`），后端一律给出 ——
+           后端不按版式裁剪数据，否则「勾了没反应」又要多一处判据。
+        """
+        if seg is None:
+            return {}
+        a = asset_map.get(seg.asset_id)
+        m = mat_map.get(a.material_id) if a is not None else None
+        return dict(
+            asset_code=a.asset_code if a else None,
+            asset_material_code=((m.code if m else None) or (a.material_code_snapshot if a else None)),
+            asset_material_name=m.name if m else None,
+            asset_vendor_serial=a.vendor_serial if a else None,
+            segment_id=seg.id, segment_seq=seg.seq, segment_total=total,
+            segment_installed_at=seg.installed_at,
+            segment_removed_at=seg.removed_at,
+            segment_removed_reason=seg.remove_reason,
+        )
+
     # ---- 记录 + 明细（两次查询；不做 N+1） ----
-    recs = (await db.execute(
+    # 🔴 2026-12-15（§7.6 要点 1 / 6）：**按段过滤**，只取「当前件 / 选中段」的轮次 ——
+    #   否则一张凭证会叠着已被换下（甚至已退货）那件实物的结果，而打印件是带签字盖章的
+    #   对外凭证，签字人分不清签的是哪件。
+    #   `device_asset_id IS NULL` 的记录不能丢（打印最不能出的错就是静默漏数据）：
+    #   该设备**只有 1 段**时并入该段（等价于 §5.3 的补录回填，但打印侧要兜住「回填没做成」）；
+    #   段数 > 1 时不猜，排除并在 `warnings` 计数。
+    #   ⚠️ `target_seg_ids` 取的是 `printed`（**要出凭证**的段），不是 `all_segs` ——
+    #      主入口的 `segs_by_dev` 里躺着该设备的历史段，用它当白名单等于没过滤。
+    #   ⚠️ 每条记录都要算出「它属于哪一段」（`seg_of_rec`），因为聚合 key 已改为
+    #      `(segment_id, stage_id)`（§7.6 要点 2）：不按段分桶，`report` 的「取最新一条」
+    #      就会跨段取，印出「系统未通过 / 纸上通过」。
+    target_seg_ids = {s.id for s in printed}
+    recs_all = (await db.execute(
         select(models.CommissioningRecord)
         .where(models.CommissioningRecord.device_id.in_([d.id for d in devs]),
                models.CommissioningRecord.stage_id.in_(stage_ids))
@@ -375,6 +519,32 @@ async def print_payload(
                   models.CommissioningRecord.stage_id,
                   models.CommissioningRecord.performed_at,
                   models.CommissioningRecord.id))).scalars().all()
+
+    recs: List[models.CommissioningRecord] = []
+    seg_of_rec: Dict[int, Optional[int]] = {}   # record.id → 段 id（None = 无段设备）
+    unowned: Dict[Tuple[int, Optional[int]], int] = {}
+    for r in recs_all:
+        dev_segs = segs_by_dev.get(r.device_id, [])
+        rec_seg: Optional[int]
+        if r.device_asset_id is not None:
+            rec_seg = r.device_asset_id
+        elif not dev_segs:
+            rec_seg = None                       # 无段设备（存量 / 外部）：行为不变
+        elif len(dev_segs) == 1:
+            rec_seg = dev_segs[0].id             # 只有一段 ⇒ 归入该段（兜住「回填没做成」）
+        else:
+            rec_seg = None                       # 段数 > 1：不猜
+        if rec_seg is not None and rec_seg not in target_seg_ids:
+            continue                             # 属其它段（历史件 / 未选中的段）：不进本凭证
+        if r.device_asset_id is None and rec_seg is None and len(dev_segs) > 1:
+            unowned[(r.device_id, r.stage_id)] = unowned.get((r.device_id, r.stage_id), 0) + 1
+            continue
+        recs.append(r)
+        seg_of_rec[r.id] = rec_seg
+    for (dev_id, _sid), cnt in unowned.items():
+        _d = next((d for d in devs if d.id == dev_id), None)
+        warnings.append(
+            f"{_d.code if _d else dev_id} 有 {cnt} 条未归属记录，未计入本凭证（该设备装过多次实物）")
 
     rec_items: Dict[int, List[models.CommissioningRecordItem]] = defaultdict(list)
     if recs:
@@ -393,11 +563,15 @@ async def print_payload(
         .where(models.User.id.in_(uids)))).all() if uids else []
     uname = {i: (full or un) for i, un, full in users}
 
-    recs_by: Dict[Tuple[int, int], List[models.CommissioningRecord]] = defaultdict(list)
+    # 🔴 2026-12-15（§7.6 要点 2）：桶 key 从 `(device_id, stage_id)` 改为
+    #   `(segment_id, stage_id)`。主入口不加段也不会混（一台设备只取当前件），
+    #   但独立入口复用同一个函数 —— 不改 key，「取最新」就会跨段取（T31 专测此点）。
+    #   `segment_id` 用 Optional：无段设备（存量 / 外部）为 None，退化回「按设备」。
+    recs_by: Dict[Tuple[Optional[int], int], List[models.CommissioningRecord]] = defaultdict(list)
     for r in recs:
         if r.stage_id is None:   # R-0320：stage_id 可空（历史数据），空的不参与按阶段聚合
             continue
-        recs_by[(r.device_id, r.stage_id)].append(r)
+        recs_by[(seg_of_rec.get(r.id), r.stage_id)].append(r)
 
     # 模板名（组标题用）
     tpl_ids = {d.template_id for d in devs if d.template_id}
@@ -407,17 +581,40 @@ async def print_payload(
             select(models.CommissioningTemplate).where(
                 models.CommissioningTemplate.id.in_(tpl_ids)))).scalars().all()}
 
-    groups: Dict[Tuple[Optional[int], int], schemas.PrintGroupOut] = {}
+    groups: Dict[Tuple[Optional[int], int, Optional[int]], schemas.PrintGroupOut] = {}
     not_done: List[schemas.PrintNotDoneOut] = []
-    warnings: List[str] = []
+    # ⚠️ 这里**不要**再写 `warnings = []`：`warnings` 在函数开头就建好了，此前的
+    #    「另有 N 段无权查看」「N 条未归属记录」都在里面。原地重绑会把它们静默丢掉 ——
+    #    而 §7.6 要点 9 正是靠这条提示告知「有段被跳过了」（打印最不能出的错是静默漏数据）。
     sig_map: Dict[Tuple[int, int], str] = {}
     # 「应调项合计」= 设备 × 阶段 的**应调项**之和（含未通过/无记录的组合）。
     # ⚠️ 不能写成 `sum(len(dev.items)) * len(stage_ids)`：那样既忽略阶段标签过滤，
     #    又把同项目以外的阶段乘进来，摘要上会出现「应调 720 / 已通过 420」的假缺口。
     item_total = 0
 
-    for dev in devs:
-        for sid in stage_ids:
+    # 取数单位 = (设备, 段) —— §7.6「打印单位从设备改为装配段」的落点：
+    #   主入口：每台设备**恰好一个**元素（当前件；无段设备为 None ⇒ 退化为按设备出，存量零破坏）。
+    #           故 `PrintGroupOut.devices[]` 的一个元素恒等于一台设备，一台设备在一份凭证里只出现一次。
+    #   独立入口：每段**一个**元素 ⇒ 一段一页，绝不跨段合并（要点 11：一件多段 = 多页）。
+    dev_by_id = {d.id: d for d in devs}
+    units: List[Tuple[models.Device, Optional[models.CommissioningDeviceAsset]]] = (
+        [(dev_by_id[s.device_id], s) for s in printed if s.device_id in dev_by_id]
+        if body.scope == "segments"
+        else [(d, cur_of[d.id]) for d in devs])
+
+    for dev, seg in units:
+        seg_id = seg.id if seg is not None else None
+        proj_name = proj_names.get(proj_of_dev[dev.id])
+        # 「第 N 件 / 共 M 件」的 M = 该设备**全部**段数（不是本次要打的段数）
+        seg_fields = _seg_fields(seg, len(segs_by_dev.get(dev.id, [])))
+        # 独立入口的组 key 再带段 id ⇒ 一段一节一页；主入口**不能**带段 id，
+        # 否则同一模板/阶段的设备会按各自当前件拆成多组，矩阵表一列一台的版式就散了。
+        grp_seg = seg_id if body.scope == "segments" else None
+        # 阶段：主入口沿用调用方那组（既有行为与测试不变，含「不同项目已跳过」提示）；
+        #       独立入口按段所在项目解析（要点 13）
+        sids = (stage_ids_by_proj.get(proj_of_dev[dev.id], [])
+                if body.scope == "segments" else stage_ids)
+        for sid in sids:
             st = stage_map[sid]
             defs = _item_defs(dev, sid)   # 本阶段应调项（三档口径同 create_record）
             sig = _signature(defs)        # 项签名 = 设备 × 阶段（同模板不同阶段本就不同）
@@ -434,7 +631,7 @@ async def print_payload(
 
             item_total += len(defs)   # 只统计「设备 × 本项目阶段」的应调项
 
-            rs = recs_by.get((dev.id, sid), [])
+            rs = recs_by.get((seg_id, sid), [])
             if not rs:
                 # R-0320：base 是 dict[str, object]（dict() 字面量推断），解包给 Pydantic
                 #   模型时类型信息丢失 —— TypedDict 能解决但为一行构造引入类型定义不划算。
@@ -460,7 +657,7 @@ async def print_payload(
                             result=cast('Literal["passed", "failed"]', ri.result),
                         ) for ri in rec_items.get(r.id, [])],
                     ))
-                key = (dev.template_id, sid)
+                key = (dev.template_id, sid, grp_seg)
                 g = groups.get(key)
                 if g is None:
                     g = groups[key] = schemas.PrintGroupOut(
@@ -472,12 +669,14 @@ async def print_payload(
                 g.devices.append(schemas.PrintDeviceOut(
                     id=dev.id, code=dev.code, name=dev.name, model=dev.model,
                     install_location=dev.install_location,
+                    project_name=proj_name,
                     template_id=dev.template_id,
                     template_name=(tpl_names.get(dev.template_id) if dev.template_id is not None else None),
                     # 🔴 `R-0208`：record 模式逐轮列出，`ok` 仍按「该轮本身是否全过」
                     #    （这一栏的语义是**这一轮**的结论，不是阶段结论）。
                     ok=rs[-1].result == COMMISSIONING_PASSED,
                     rounds=rounds,
+                    **seg_fields,   # §7.6 要点 3：实物码 / 物料 / 序列号 / 段号与起止时间
                 ))
                 continue
 
@@ -525,7 +724,7 @@ async def print_payload(
                     reason="missing_items", **base, detail=missing[:MAX_DETAIL_NAMES]))  # type: ignore[arg-type]
                 continue
 
-            key = (dev.template_id, sid)
+            key = (dev.template_id, sid, grp_seg)
             g = groups.get(key)
             if g is None:
                 g = groups[key] = schemas.PrintGroupOut(
@@ -539,6 +738,7 @@ async def print_payload(
                 install_location=dev.install_location,
                 template_id=dev.template_id,
                 template_name=(tpl_names.get(dev.template_id) if dev.template_id is not None else None),
+                project_name=proj_name,
                 # 报告页的「调试人员」= **最新一轮**的提交人（`last` 变量已删，
                 # 改用 `rs[-1]`；⚠️ 逐项取值来自各自最新那一轮，故人员取全局最新一轮）
                 # ⚠️ `performed_by` 可空（历史数据）⇒ 先判空再查 dict（`dict.get(None)` 与显式 None
@@ -548,6 +748,7 @@ async def print_payload(
                     or rs[-1].performer_name or None
                 ),
                 ok=True, missing_count=0, items=picked,
+                **seg_fields,   # §7.6 要点 3：实物码 / 物料 / 序列号 / 段号与起止时间
             ))
 
     # ---- 同组签名校验（方案承诺的守卫）----
@@ -560,9 +761,14 @@ async def print_payload(
 
     group_list = sorted(
         groups.values(),
-        key=lambda g: (g.template_name or "", g.stage_name, g.template_id or 0, g.stage_id))
+        # 末位 `segment_seq` 只用来给「独立入口里同一台设备的多个件」定序：
+        # 主入口一组唯一（一台设备一份），该位不参与比较，排序结果与改造前一致。
+        key=lambda g: (g.template_name or "", g.stage_name, g.template_id or 0, g.stage_id,
+                       (g.devices[0].segment_seq or 0) if g.devices else 0))
 
     stats = schemas.PrintStatsOut(
+        # ⚠️ 口径不动（§7.6 要点 7「摘要口径不变」）：独立入口一次一件，份数不构成批量；
+        #    这里仍是「涉及的设备台数」，页数由 `group_count` 表达。
         device_count=len({d.id for d in devs}),
         stage_count=len(stage_ids),
         group_count=len(group_list),

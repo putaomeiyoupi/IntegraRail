@@ -16,6 +16,8 @@ from .warehouse import (
     _customer_default_warehouse,
     _POST, _READ, _WRITE, _now,
 )
+# 资产详情里的「调试历史」段（跨域只读取数，见 comm_asset 的同名函数 docstring）
+from .comm_asset import asset_commissioning_block
 
 router = APIRouter()
 
@@ -256,7 +258,8 @@ async def change_ownership(aid: int, payload: schemas.AssetOwnershipChange,
 
 @router.get("/assets/{aid}", response_model=schemas.AssetDetailRead,
             dependencies=[Depends(_READ)])
-async def get_asset_detail(aid: int, db: AsyncSession = Depends(get_db)):
+async def get_asset_detail(aid: int, db: AsyncSession = Depends(get_db),
+                           user: models.User = Depends(get_current_user)):
     """单条实物码的完整视图 —— 「以码为线索」查一台设备。
 
     这里刻意做成**一个**接口而不是让前端拼六个：一条码的信息来源分散
@@ -339,6 +342,9 @@ async def get_asset_detail(aid: int, db: AsyncSession = Depends(get_db)):
         ) for c, mname in child_rows],
         cost_changes=[schemas.AssetCostChangeRead.model_validate(c) for c in costs],
         reprints=[schemas.AssetReprintLogRead.model_validate(r) for r in reprints],
+        # 调试历史：`None` = 无权限（含无节点读）；`{segments: []}` = 有权限但无记录。
+        # ⚠️ 不在这里判 `warehouse:read` —— 端点级依赖已判过；这里只判调试域的口径。
+        commissioning=await asset_commissioning_block(db, aid, user),
     )
 
 

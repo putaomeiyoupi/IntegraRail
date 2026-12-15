@@ -347,6 +347,58 @@ def _checksum(rows) -> str:
     return h.hexdigest()
 
 
+async def _archive_copy_and_verify(
+    base_url: str, cfg, rows: list, tx_rows: list, ids: list[int],
+) -> str:
+    """把一批热行写入冷库并校验（行数 + checksum）；通过后返回本地 checksum。
+
+    冷库连接由 `cfg` 决定（同实例 / 独立实例 / env 覆盖三种形态，见 `cold_dsn`）。
+    任何一步失败都停在「删主库」之前 —— **宁可重复，不可丢**（模块头 ②③）。
+    """
+    engine = create_async_engine(cold_dsn(base_url, cfg))
+    try:
+        # ② 写冷库（幂等）
+        async with engine.begin() as cold:
+            await cold.execute(
+                pg_insert(models.ChangeLog.__table__)  # type: ignore[arg-type]  # __table__ 标注是 FromClause，实际是 Table
+                .values([
+                    {"id": r.id, "txid": r.txid, "table_name": r.table_name, "row_key": r.row_key,
+                     "op": r.op, "before": r.before, "after": r.after, "at": r.at}
+                    for r in rows
+                ])
+                .on_conflict_do_nothing(index_elements=["id"])
+            )
+            if tx_rows:
+                await cold.execute(
+                    pg_insert(models.AuditTx.__table__)  # type: ignore[arg-type]
+                    .values([
+                        {"txid": t.txid, "actor_id": t.actor_id, "action": t.action,
+                         "request_id": t.request_id, "started_at": t.started_at}
+                        for t in tx_rows
+                    ])
+                    .on_conflict_do_nothing(index_elements=["txid"])
+                )
+
+        # ③ 校验：行数 + checksum（两侧都按 id 区间重算）
+        async with engine.connect() as cold:
+            n_cold = int(await cold.scalar(
+                select(func.count()).select_from(models.ChangeLog).where(models.ChangeLog.id.in_(ids))
+            ) or 0)
+            cold_rows = (await cold.execute(
+                select(models.ChangeLog.id, models.ChangeLog.txid, models.ChangeLog.op)
+                .where(models.ChangeLog.id.in_(ids))
+            )).all()
+        if n_cold != len(ids):
+            raise RuntimeError(f"冷库校验失败：应 {len(ids)} 行，实际 {n_cold} 行（未删除主库数据）")
+        local_sum = _checksum([(r.id, r.txid, r.op) for r in rows])
+        cold_sum = _checksum([(r[0], r[1], r[2]) for r in cold_rows])
+        if local_sum != cold_sum:
+            raise RuntimeError("冷库校验失败：checksum 不一致（未删除主库数据）")
+        return local_sum
+    finally:
+        await engine.dispose()
+
+
 async def archive_once(
     db: AsyncSession,
     *,
@@ -387,47 +439,7 @@ async def archive_once(
         await db.execute(select(models.AuditTx).where(models.AuditTx.txid.in_(txids)))
     ).scalars().all()
 
-    engine = create_async_engine(cold_dsn(base_url, cfg))
-    try:
-        # ② 写冷库（幂等）
-        async with engine.begin() as cold:
-            await cold.execute(
-                pg_insert(models.ChangeLog.__table__)  # type: ignore[arg-type]  # __table__ 标注是 FromClause，实际是 Table
-                .values([
-                    {"id": r.id, "txid": r.txid, "table_name": r.table_name, "row_key": r.row_key,
-                     "op": r.op, "before": r.before, "after": r.after, "at": r.at}
-                    for r in rows
-                ])
-                .on_conflict_do_nothing(index_elements=["id"])
-            )
-            if tx_rows:
-                await cold.execute(
-                    pg_insert(models.AuditTx.__table__)  # type: ignore[arg-type]
-                    .values([
-                        {"txid": t.txid, "actor_id": t.actor_id, "action": t.action,
-                         "request_id": t.request_id, "started_at": t.started_at}
-                        for t in tx_rows
-                    ])
-                    .on_conflict_do_nothing(index_elements=["txid"])
-                )
-
-        # ③ 校验：行数 + checksum（两侧都按 id 区间重算）
-        async with engine.connect() as cold:
-            n_cold = int(await cold.scalar(
-                select(func.count()).select_from(models.ChangeLog).where(models.ChangeLog.id.in_(ids))
-            ) or 0)
-            cold_rows = (await cold.execute(
-                select(models.ChangeLog.id, models.ChangeLog.txid, models.ChangeLog.op)
-                .where(models.ChangeLog.id.in_(ids))
-            )).all()
-        if n_cold != len(ids):
-            raise RuntimeError(f"冷库校验失败：应 {len(ids)} 行，实际 {n_cold} 行（未删除主库数据）")
-        local_sum = _checksum([(r.id, r.txid, r.op) for r in rows])
-        cold_sum = _checksum([(r[0], r[1], r[2]) for r in cold_rows])
-        if local_sum != cold_sum:
-            raise RuntimeError("冷库校验失败：checksum 不一致（未删除主库数据）")
-    finally:
-        await engine.dispose()
+    local_sum = await _archive_copy_and_verify(base_url, cfg, list(rows), list(tx_rows), ids)
 
     # ④ 删除主库（校验通过后才执行）
     await db.execute(delete(models.ChangeLog).where(models.ChangeLog.id.in_(ids)))

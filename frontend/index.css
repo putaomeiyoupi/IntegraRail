@@ -1517,6 +1517,15 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
    输入框此前被挤成半截（截图：占位符只露「单位名称」且真实单位名放不下）。
    两侧各 +40px（236→276 / 268→308），保持视觉对称。 */
 .cp-wrap{display:grid;grid-template-columns:276px minmax(0,1fr) 308px;gap:12px;align-items:start}
+/* 按装配段打印（独立入口，2026-12-15 §7.6 要点 8）：左侧「项目/系统/设备」选择器整块收起
+   —— 打印范围由调用方给定（一件实物 × 一个阶段），留着它只会让人以为还能改范围。 */
+.cp-wrap-seg{grid-template-columns:minmax(0,1fr) 308px}
+/* 模板弹窗「适用物料」多选行（2026-12-15 §7.1）：一行一物料，方框与文字同一基线；
+   停用物料只用 `.muted` 灰字 + 角标（配置期不隐藏、照常可勾）。 */
+.cs-tmat-row{display:flex;align-items:center;gap:8px;padding:2px 0;cursor:pointer}
+.cs-tmat-txt{font-size:var(--fs-xs)}
+
+@media (max-width:1240px){.cp-wrap-seg{grid-template-columns:1fr}}
 .cp-side,.cp-panel{position:sticky;top:76px;max-height:calc(100vh - 120px);overflow:auto;
   background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px}
 .cp-main{min-width:0}

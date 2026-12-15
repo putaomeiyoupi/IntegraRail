@@ -185,37 +185,33 @@ async def _sync_linked_purchase_orders(
 
 
 def _shipment_qty_columns(kind: str, fulfillment: Optional[str]) -> tuple[str, ...]:
-    """供货单据数量累计/回退的**同一份口径**（H5，2026-11-08）。
+    """供货单据数量累计/回退的**同一份口径**（H5，2026-11-08；v7 收口）。
 
-    - ``arrive``：只涉及 ``arrived_qty``（到货事实）；
-    - ``order`` + ``stock``（库存销售，v4 §3.2B）：下单即视作货已在库，
-      除目标列 ``delivered_qty`` 外还要**同额**累加 ``sellable_qty``（可售量），
-      保证「已到货 + 可售 ≥ 已移交」成立。
-      🔴 R-0267（2026-11-12）：这里原先累加的是 ``arrived_qty``，与「已认领量」混成一列，
-      导致不变量必须写成双关式；现分离为独立列。**任何展示/汇总口径仍用
-      ``arrived_qty + sellable_qty``**（与拆分前的数值一致），只有 DB 语义变了。
-    - 其它 ``order``：只涉及 ``delivered_qty``。
+    - ``arrive``：只涉及 ``arrived_qty``（到货事实，含采购到货自动反推与「从库存到货」）；
+    - 任意 ``order``（含 ``fulfillment=stock``）：只涉及 ``delivered_qty``。
 
-    ⚠️ 去重保序：``arrive`` 时目标列本就是 ``arrived_qty``，即便叠加 stock
-       也不会把同一列算两次（否则回退会重复扣减）。下单写入与作废/删除回退
-       必须共用本函数，避免再出现「写两列、退一列」。
+    v7 §5.2（2026-12-15 收口）：库存销售并入「从库存到货」，下单不再预记可售量，
+    实际到货由 `supply_stock_arrival.create_stock_arrival` 同额累加 ``arrived_qty``；
+    旧列 ``sellable_qty`` 已退役（迁移 0037 清零），不再写入 / 回退 / 参与展示。
+    ⚠️ 历史 stock 下单曾同额写 ``sellable_qty``（R-0267），存量已清零；
+        ``fulfillment`` 形参保留仅为调用方签名兼容。
+
+    下单写入与作废/删除回退必须共用本函数，避免再出现「写两列、退一列」。
     """
-    # v6：arrive 的 arrived_qty 由两条路径累加 —— 自动反推在
-    #     `app/arrival_reverse_db.py::auto_reverse_supply_arrival`（有采购来源），
-    #     纯供货手工录入走 create_shipment 的通用累加（无采购来源）。
+    # v6：arrive 的 arrived_qty 由三条路径累加 —— 自动反推在
+    #     `app/arrival_reverse_db.py::auto_reverse_supply_arrival`（有采购来源）、
+    #     `app/supply_stock_arrival.py::create_stock_arrival`（从库存到货），
+    #     以及 create_shipment 的通用累加（无采购来源的历史手工到货）。
     #     **回退路径仍必须走本函数**（作废/删除要同额扣回），故 arrive 仍返回 ("arrived_qty",)。
     #     ⚠️ 不要让两条创建路径同时累加同一张单据（会双计）。
     cols = ["arrived_qty"] if kind == "arrive" else ["delivered_qty"]
-    if kind == "order" and (fulfillment or "") == "stock":
-        cols.append("sellable_qty")
     return tuple(dict.fromkeys(cols))
 
 
 async def revert_supply_item_qty(db: AsyncSession, ship, *, label: str) -> None:
     """按 create_shipment 的同一份口径，回退供货单据累计过的**全部**列。
 
-    作废 / 删除统一走这里：库存销售下单写了 ``delivered_qty`` + ``arrived_qty``
-    两列，回退也必须同额扣回两列，否则数量链永久多计（H5）。
+    作废 / 删除统一走这里；与创建共用 `_shipment_qty_columns`，保证写几列退几列。
     """
     for col in _shipment_qty_columns(ship.kind, ship.fulfillment):
         await revert_accum(
@@ -1331,11 +1327,11 @@ async def delete_shipment(
         await db.delete(lp)
 
     # 审计 P0-2 + H5：按 create_shipment 的同一份口径回退供货明细累计过的**全部**列
-    # （库存销售下单写了 delivered_qty + arrived_qty 两列，删除必须同额退两列）。
+    # （v7 起每张单据只累计一列：order→delivered_qty、arrive→arrived_qty，写几列退几列）。
     # ⚠️ 本端点**不走** revert_supply_item_qty：它内部经 revert_accum 固定抛 409，
     #    而删除的既有契约要求「累计量不足」返回 400 +「供货明细累计量不足」。
-    #    数量列口径仍由 _shipment_qty_columns 统一提供（与下单写入、作废回退同源），
-    #    H5 的「写两列退两列」不退化；void_shipment 及其余 revert_accum 调用方仍为 409。
+    #    数量列口径仍由 _shipment_qty_columns 统一提供（与下单写入、作废回退同源）；
+    #    void_shipment 及其余 revert_accum 调用方仍为 409。
     for col in _shipment_qty_columns(ship.kind, ship.fulfillment):
         res_item = await db.execute(
             text(

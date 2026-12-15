@@ -19,13 +19,16 @@
   const FIELD_DEFS = [
     ['project', '项目名称'], ['location', '安装位置'], ['performer', '调试人员'],
     ['sign', '签字栏'], ['qr', '二维码'], ['page', '页码'],
+    // 🔴 2026-12-15（方案 v1.6.1 §7.6 要点 5）：段的装入/换下时间 + 「第 N 件 / 共 M 件」。
+    //    实物码**不在此列**：凭证上少了实物码就等于没有凭证资格，故一律必印、不给开关。
+    ['segment', '实物装拆时间'],
   ];
   /** 每个版式实际渲染哪些字段 —— 开关按它过滤并灰化。
    *  ⚠️ 新增字段时这里与渲染点必须同步，否则又会出现「点了没反应」。 */
   const TPL_FIELDS = {
-    classic: ['project', 'location', 'performer', 'sign', 'qr', 'page'],
-    wide: ['project', 'location', 'performer', 'sign', 'qr', 'page'],
-    minimal: ['project', 'location', 'performer', 'sign', 'page'],
+    classic: ['project', 'location', 'performer', 'sign', 'qr', 'page', 'segment'],
+    wide: ['project', 'location', 'performer', 'sign', 'qr', 'page', 'segment'],
+    minimal: ['project', 'location', 'performer', 'sign', 'page', 'segment'],
     matrix: ['project', 'sign', 'qr', 'page'],
   };
 
@@ -43,7 +46,11 @@
     merge: 'single',         // single | book | matrix
     lastMerge: 'single',
     tpl: 'classic',          // classic | wide | minimal
-    fields: new Set(['project', 'location', 'performer', 'sign', 'qr', 'page']),
+    fields: new Set(['project', 'location', 'performer', 'sign', 'qr', 'page', 'segment']),
+    // 打印范围（§7.6 要点 8 / 12）：current = 主入口（设备 × 阶段，只出当前件）；
+    // segments = 独立入口（换下件凭证，按装配段出）。段集非空即视为「按段打印」。
+    scope: 'current',
+    segSel: new Set(),
     includeVoid: false,      // 含作废设备（后端默认过滤，不给开关就会「静默不打」）
     stageInit: false,        // 阶段默认勾选只在首次/换项目时做，之后允许用户全部取消
     warnings: [],
@@ -167,10 +174,14 @@
     _reloadTimer = setTimeout(() => { _reloadTimer = 0; reloadPayload(); }, 150);
   }
 
+  /** 当前是否「按装配段打印」（独立入口：换下件凭证）。
+   *  一段一页、不跨段合并 —— 段集非空即成立（`S.scope` 由 `openSegments` 置位）。 */
+  function segMode() { return S.scope === 'segments' && S.segSel.size > 0; }
+
   async function reloadPayload() {
     clearTimeout(_reloadTimer); _reloadTimer = 0;
     sanitizeStages(false);
-    if (!S.devSel.size || !S.stageSel.size) {
+    if (!segMode() && (!S.devSel.size || !S.stageSel.size)) {
       _reqSeq++;
       S.payload = null; S.warnings = [];
       showBusy(false);
@@ -180,15 +191,21 @@
     S.busy = true;
     showBusy(true);
     try {
-      S.payload = await api('/commissioning/print/payload', {
-        method: 'POST',
-        body: JSON.stringify({
+      // 两个入口**同一个端点、同一套渲染**（§7.6 要点 8）：只换范围参数，不写第二套。
+      // ⚠️ 按段出时**不传** device_ids / stage_ids —— 后端按段所在项目解析阶段，
+      //    传了反而是 422（两套同时给 = 不静默取舍，要点 12）。
+      const body = segMode()
+        ? { mode: S.mode, merge: 'single', scope: 'segments', segment_ids: [...S.segSel] }
+        : {
           mode: S.mode,
           merge: S.mode === 'record' ? 'single' : S.merge,
           device_ids: [...S.devSel],
           stage_ids: [...S.stageSel],
           include_void: S.includeVoid,
-        }),
+        };
+      S.payload = await api('/commissioning/print/payload', {
+        method: 'POST',
+        body: JSON.stringify(body),
       });
       if (seq !== _reqSeq) return;           // 已被更新的请求取代
       S.warnings = (S.payload && S.payload.warnings) || [];
@@ -230,8 +247,9 @@
 
   function shellHtml() {
     return '' +
-      '<div class="cp-wrap">' +
-        '<aside class="cp-side">' +
+      '<div class="cp-wrap' + (S.scope === 'segments' ? ' cp-wrap-seg' : '') + '">' +
+        // 按段打印（独立入口）：一件实物 × 一个阶段，范围由调用方给定 ⇒ 左侧选择器无意义
+        '<aside class="cp-side' + (S.scope === 'segments' ? ' hidden' : '') + '">' +
           '<div class="cp-sec"><div class="cp-sech">项目树</div><div class="cp-tree cp-tree-fix" id="cp_tree"></div></div>' +
           // 🔴 2026-10-21（用户需求）：项目树下方加「系统树」——
           //    口径与调试台账页**完全一致**（点分类名 = 按该分类筛设备），其下挂载调试模板。
@@ -244,6 +262,10 @@
         '</aside>' +
         '<div class="cp-main">' +
           '<div class="cp-bar">' +
+            (S.scope === 'segments'
+              ? '<button class="sm ghost" data-act="CPrint.exitSegments">← 按设备打印</button>' +
+                '<span class="cp-note" id="cp_seginfo"></span>'
+              : '') +
             '<div class="cp-seg cols-2" id="cp_mode">' +
               '<button data-act="CPrint.setMode" data-args="[&quot;report&quot;]">调试报告</button>' +
               '<button data-act="CPrint.setMode" data-args="[&quot;record&quot;]">调试记录</button>' +
@@ -258,15 +280,17 @@
           '<div class="cp-preview" id="cp_preview"><div class="cp-zoom" id="cp_zoom"><div class="cp-stack" id="cp_stack"></div></div></div>' +
         '</div>' +
         '<aside class="cp-panel">' +
-          '<div class="cp-sec"><div class="cp-sech">调试阶段</div><div id="cp_stages"></div></div>' +
-          '<div class="cp-sec" id="cp_merge_sec"><div class="cp-sech">报告结构</div>' +
+          (S.scope === 'segments' ? '' :
+            '<div class="cp-sec"><div class="cp-sech">调试阶段</div><div id="cp_stages"></div></div>') +
+          (S.scope === 'segments' ? '' :
+            '<div class="cp-sec" id="cp_merge_sec"><div class="cp-sech">报告结构</div>' +
             '<div class="cp-seg cols-3" id="cp_merge">' +
               '<button data-act="CPrint.setMerge" data-args="[&quot;single&quot;]">逐台</button>' +
               '<button data-act="CPrint.setMerge" data-args="[&quot;book&quot;]">合订</button>' +
               '<button data-act="CPrint.setMerge" data-args="[&quot;matrix&quot;]">矩阵</button>' +
             '</div>' +
             '<div class="cp-note cp-note-fix" id="cp_mergehint"></div>' +
-          '</div>' +
+          '</div>') +
           '<div class="cp-sec"><div class="cp-sech">版式</div>' +
             '<div class="cp-seg cols-3" id="cp_tpl">' +
               '<button data-act="CPrint.setTpl" data-args="[&quot;classic&quot;]">经典表单</button>' +
@@ -286,6 +310,11 @@
   }
 
   function paint() {
+    const info = document.getElementById('cp_seginfo');
+    if (info) {
+      info.textContent = '按装配段打印：' + S.segSel.size +
+        ' 段（一段一页，结论按该段自己的记录复算）';
+    }
     paintTree();
     paintCatTree();
     paintDevs();
@@ -633,6 +662,63 @@
   // ---------------------------------------------------------------- 页面渲染
   function hasField(k) { return S.fields.has(k); }
 
+  /** 实物信息（§7.6「纸张字段：实物码 / 物料 / 序列号」）—— 三套纵向版式共用一张表。
+   *
+   *  **实物码必印、不受任何开关影响**：凭证上少了它的实物码就等于没有凭证资格；
+   *  物料编码·名称、出厂序列号跟随同一行（拆开只会造出「有码没型号」的怪凭证）。
+   *  段起止时间与「第 N 件 / 共 M 件」跟随 `segment` 开关 —— 它们只是段的时间摘要。
+   *  ⚠️ 无段设备（存量 / 外部）印「未绑定」不报错：存量零破坏（§7.6 表格末行）。 */
+  function assetMeta(d) {
+    const code = (d && d.asset_code) ? d.asset_code : '未绑定';
+    const mat = (d && (d.asset_material_code || d.asset_material_name))
+      ? [d.asset_material_code || '', d.asset_material_name || ''].filter(Boolean).join(' ')
+      : '';
+    const out = [['实物码', code]];
+    if (mat) out.push(['物料', mat]);
+    if (d && d.asset_vendor_serial) out.push(['出厂序列号', d.asset_vendor_serial]);
+    if (hasField('segment') && d && d.segment_seq != null) {
+      // 只有换装过的设备才标件序（未换装时「第 1 件 / 共 1 件」纯噪音，T34 同口径）
+      if ((d.segment_total || 1) > 1) {
+        out.push(['件序', '第 ' + d.segment_seq + ' 件 / 共 ' + d.segment_total + ' 件']);
+      }
+      if (d.segment_installed_at) out.push(['装入时间', dtMin(d.segment_installed_at)]);
+      if (d.segment_removed_at) out.push(['换下时间', dtMin(d.segment_removed_at)]);
+    }
+    return out;
+  }
+
+  /** 「该件已换下」/「设备已作废」横幅 —— **不受字段开关影响**：它回答的是
+   *  「你手上这张是第几件的凭证」，属于凭证身份而不是可摘的版式信息（§7.6 独立入口 / T29）。
+   *
+   *  ⚠️ 作废必须与换装分开（§5.3 第 5 行 / §7.6「与含作废设备的关系」）：设备作废也会
+   *  关闭最后一段（`remove_reason` 由系统写「设备作废」），若照旧印「该件已换下」，
+   *  签字人会以为这台机器换过件 —— 实际上机器整个不在册了。判据用系统写入的原因串，
+   *  不给用户自由填写留歧义（人写的拆下原因里出现这四个字也不走这支，见下）。 */
+  function segBanner(d) {
+    if (!d || !d.segment_removed_at) return '';
+    if (d.segment_removed_reason === '设备作废') {
+      return '<div class="cp-sum"><b>设备已作废</b> ' +
+        esc(dtMin(d.segment_removed_at)) + '　该件随之关闭</div>';
+    }
+    return '<div class="cp-sum"><b>该件已换下</b> ' + esc(dtMin(d.segment_removed_at)) +
+      (d.segment_removed_reason ? '　原因：' + esc(d.segment_removed_reason) : '') + '</div>';
+  }
+
+  /** 凭证编号 = `设备编号-阶段码`，换装过的再加段后缀 `-S{seq}`（§7.6 要点 4）。
+   *  ⚠️ 无段设备**保持原串**（不加 `-S` 空位）⇒ 存量打印件编号格式一字不变。 */
+  function docNoOf(d, g) {
+    const base = d.code + '-' + (g.stage_code || g.stage_id);
+    return (d.segment_seq != null) ? base + '-S' + d.segment_seq : base;
+  }
+
+  /** 二维码串：`CP|单号|设备编号|S2|实物码|阶段`（§7.6 要点 4）。
+   *  无段设备保持原串、不加空位 —— 老扫码枪/老解析器读到的是同一串。 */
+  function qrText(docNo, dev, stageName, tail) {
+    const seg = (dev && dev.segment_seq != null)
+      ? '|S' + dev.segment_seq + '|' + (dev.asset_code || '') : '';
+    return 'CP|' + docNo + '|' + dev.code + seg + '|' + stageName + (tail || '');
+  }
+
   /** 报告编号精确到分钟：原实现只到日 ⇒ 同一天两份报告编号相同，签认件无法区分。 */
   function repNo() {
     const d = new Date();
@@ -721,6 +807,7 @@
       metaCell('规格型号', d.model, 1) + metaCell('调试阶段', o.stageName, 1);
     if (hasField('location')) { cells += metaCell('安装位置', d.install_location, 2); used += 2; }
     cells += metaCell('设备分类', d.category_name, 1); used += 1;
+    assetMeta(d).forEach(x => { cells += metaCell(x[0], x[1], 1, x[0] === '实物码'); used += 1; });
     if (hasField('performer')) { cells += metaCell('调试人员', o.performer, 1); used += 1; }
     cells += metaCell('来源模板', d.template_name, 1); used += 1;
     const meta = '<div class="cp-meta">' + gridPad(cells, used) + '</div>';
@@ -745,7 +832,7 @@
         '本阶段纳入 ' + (o.total || o.rows.length) + ' 项调试内容，均已取得通过记录，实测数据满足设计要求。' +
         '<br>结论：<b>合 格</b></div></div>'
       : '';
-    const qr = qrBox('', 'CP|' + o.docNo + '|' + d.code + '|' + o.stageName + '|' + dayOf(new Date().toISOString()));
+    const qr = qrBox('', qrText(o.docNo, d, o.stageName, '|' + dayOf(new Date().toISOString())));
     return '<div class="cp-page"><div class="cp-body">' +
       '<div class="cp-cl-head"><div class="cp-cl-logo"><div class="cp-cl-mark">R</div>' +
         '<div class="cp-cl-co"><b>设备调试</b><span>COMMISSIONING</span></div></div>' +
@@ -754,7 +841,7 @@
       '<div class="cp-title">' + title + '</div>' +
       '<div class="cp-sub">' + (o.kind === 'record' ? 'COMMISSIONING RECORD' : 'COMMISSIONING REPORT') + '</div>' +
       (hasField('project') && o.projectName ? '<div class="cp-proj"><span>项目名称</span><b>' + esc(o.projectName) + '</b></div>' : '') +
-      meta + exBlock + round + sum +
+      meta + exBlock + segBanner(d) + round + sum +
       tableHtml({ rows: o.rows, withStd: std, withDate: o.kind === 'report', bare: false }) +
       verdict + signBlock() +
       '</div>' + foot(o.page, o.pages, title, o.docNo) + '</div>';
@@ -771,6 +858,7 @@
     if (hasField('location')) meta.push(['安装位置', d.install_location]);
     meta.push(['来源模板', d.template_name]);
     if (hasField('performer')) meta.push(['调试人员', o.performer]);
+    assetMeta(d).forEach(x => meta.push(x));
     ex.forEach(e => meta.push([e.label, e.value]));
     const round = o.round
       ? '<div class="cp-sum"><b>第 ' + o.round.no + ' 轮 / 共 ' + o.round.total + ' 轮</b> ' +
@@ -784,7 +872,7 @@
       '<div class="cp-mnsub">' + esc(hasField('project') ? (o.projectName || '') : '') + '</div>' +
       '<div class="cp-mnmeta">' + meta.map(m =>
         '<div><div class="k">' + esc(m[0]) + '</div><div class="v">' + esc(m[1] || '—') + '</div></div>').join('') + '</div>' +
-      round +
+      segBanner(d) + round +
       tableHtml({ rows: o.rows, withStd: std, withDate: o.kind === 'report', bare: true, cls: 'cp-mntbl' }) +
       '<div class="cp-mnsum"><div><div class="k">' + (o.kind === 'report' ? '本阶段纳入' : '本页项数') + '</div>' +
         '<div class="v"><b>' + (o.kind === 'report' ? (o.total || o.rows.length) : o.rows.length) + '</b> 项</div></div>' +
@@ -804,6 +892,7 @@
     if (hasField('location')) strip.push(['安装位置', d.install_location]);
     strip.push(['来源模板', d.template_name]);
     if (hasField('performer')) strip.push(['调试人员', o.performer]);
+    assetMeta(d).forEach(x => strip.push(x));
     const ex = extrasOn();
     const round = o.round
       ? '<div class="cp-wd-round"><b>第 ' + o.round.no + ' / ' + o.round.total + ' 轮</b>' +
@@ -820,14 +909,14 @@
       '<div class="cp-wd-h"><div class="l"><b>' + title + '</b><span>COMMISSIONING ' +
         (o.kind === 'record' ? 'RECORD' : 'REPORT') + '</span></div>' +
         '<div class="r">' + esc(o.docNo) + '<br>' + dayOf(new Date().toISOString()) +
-        qrBox('sm', 'CP|' + o.docNo + '|' + d.code + '|' + o.stageName) + '</div></div>' +
+        qrBox('sm', qrText(o.docNo, d, o.stageName)) + '</div></div>' +
       (hasField('project') && o.projectName ? '<div class="cp-wd-proj">项目名称：<b>' + esc(o.projectName) + '</b></div>' : '') +
       '<div class="cp-wd-strip">' + strip.map(x =>
         '<div class="c"><div class="k">' + esc(x[0]) + '</div><div class="v">' + esc(x[1] || '—') + '</div></div>').join('') +
         '</div>' +
       (ex.length ? '<div class="cp-wd-ex">' + ex.map(e =>
         '<span><i>' + esc(e.label) + '</i>' + esc(e.value) + '</span>').join('') + '</div>' : '') +
-      round +
+      segBanner(d) + round +
       tableHtml({ rows: o.rows, withStd: std, withDate: o.kind === 'report', bare: false, cls: 'cp-wd-tbl' }) +
       '<div class="cp-wd-foot">' + concl + signBlock('compact') + '</div>' +
       foot(o.page, o.pages, title, o.docNo) + '</div>';
@@ -927,8 +1016,9 @@
     const cont = gi > 0 || ri > 0;
     const head = '<thead><tr><th class="c c-no">序号</th><th class="l c-name">调试项目</th>' +
       (std ? '<th class="l c-std">标准要求</th>' : '') +
+      // 列头两行：设备编号 + **实物码**（一件一码，列才可辨；§7.6「矩阵版式」）
       slice.map(d => '<th class="c">' + esc(d.code) +
-        '<br><span class="u-fs11">' + esc(d.name || '') + '</span></th>').join('') +
+        '<br><span class="u-fs11 mono">' + esc(d.asset_code || '未绑定') + '</span></th>').join('') +
       '</tr></thead>';
     const body = '<tbody>' + rows.map(it => {
       const cells = slice.map(d => {
@@ -993,10 +1083,11 @@
                 type,
                 d: Object.assign({}, base, {
                   kind: 'record', dev: d, stageName: g.stage_name, rows,
+                  projectName: d.project_name || base.projectName,
                   performer: r.performed_by_name || r.performer_name || '',
                   round: { no: ri + 1, total: d.rounds.length, result: r.result,
                            record_no: r.record_no, at: r.performed_at, summary: r.summary },
-                  docNo: d.code + '-' + (g.stage_code || g.stage_id),
+                  docNo: docNoOf(d, g),
                 }),
               });
             });
@@ -1066,8 +1157,9 @@
             type,
             d: Object.assign({}, base, {
               kind: 'report', dev: d, stageName: g.stage_name, rows,
+              projectName: d.project_name || base.projectName,
               performer: d.performer_name || '', total: (d.items || []).length,
-              docNo: d.code + '-' + (g.stage_code || g.stage_id),
+              docNo: docNoOf(d, g),
             }),
           });
         });
@@ -1277,6 +1369,39 @@
     if (el && el.checked) S.fields.add(k); else S.fields.delete(k);
     renderPreview();
   }
+  /** 独立入口：按装配段打印（换下件凭证）。
+   *
+   *  调用方两处（§7.6 实现要点 B 第 8 条）：
+   *    ① 资产详情「调试历史」每段的「打印此件调试记录」（手里拿着换下来的件，最顺）；
+   *    ② 设备详情「更换历史」每行的「打印该件凭证」（从台账找到机器，看它换过哪些件）。
+   *  ⚠️ 两者走**同一个函数、同一个端点、同一套渲染**：结论口径只允许存在一处，
+   *     否则同一个「取最新」的 bug 要修两遍、必漏一处。
+   *  ⚠️ 这里**不写死 mode**：调用方可传 `mode:'record'`（打记录）或 `'report'`（打报告）；
+   *     打报告仍要 `commissioning:report`，由端点 403，前端把提示原样显示（不做界面级收紧）。 */
+  async function openSegments(ids, opts) {
+    const list = (ids || []).map(Number).filter(n => n > 0);
+    if (!list.length) { toast('请选择要打印的装配段'); return; }
+    S.scope = 'segments';
+    S.segSel = new Set(list);
+    S.merge = 'single';
+    S.mode = (opts && opts.mode) === 'report' ? 'report' : 'record';
+    S.payload = null;
+    try {
+      if (global.App && global.App.showCommissioning) await global.App.showCommissioning();
+      if (global.Commissioning && global.Commissioning.setTab) global.Commissioning.setTab('print');
+    } catch (e) {
+      toast('打开打印页失败：' + ((e && e.message) || e));
+    }
+  }
+
+  /** 退出独立入口，回到「按设备 × 阶段」的主流程。 */
+  function exitSegments() {
+    S.scope = 'current';
+    S.segSel = new Set();
+    S.payload = null;
+    render();
+  }
+
   function setMode(m) {
     if (m === 'report' && !canReport()) { toast('需要 commissioning:report 权限'); return; }
     if (S.mode === m) return;
@@ -1342,5 +1467,6 @@
     setSignKind, setSignName, moveSign, delSign, addSign,
     toggleExtra, setExtraLabel, setExtraValue, delExtra, addExtra,
     zoomIn, zoomOut, doPrint,
+    openSegments, exitSegments,
   };
 })(window);

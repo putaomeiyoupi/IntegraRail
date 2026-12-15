@@ -66,6 +66,15 @@ class RecordCreateIn(BaseModel):
     items: List[RecordItemIn] = Field(min_length=1)
     summary: Optional[str] = Field(default=None, max_length=4000)
     confirm_skip: bool = False           # 跳阶段确认（§12.3 ③）
+    # ---- 实物装配（2026-12-15，方案 v1.6.1 §6.4）----
+    # 首轮提交时「选码」与「填项」在**同一弹窗、同一次请求**里完成（否则勾了非自采还要先调
+    # 另一个接口）。服务端判定矩阵见 `create_record` 的「装配闸」段：
+    #   无在装件 + 非外部 ⇒ 码 / external 二选一，缺一 400；
+    #   有在装件 ⇒ 码必须相同（幂等）或不带码；带不同码 / external=true ⇒ 400。
+    # ⚠️ 「必填」在**服务端**判，前端只给提示（前端提示不是约束）。
+    asset_code: Optional[str] = Field(default=None, max_length=32)
+    external: bool = False
+    override_reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class RecordUpdateIn(BaseModel):
@@ -117,6 +126,12 @@ class CommissioningRecordRead(ORMModel):
     result: Literal["passed", "failed"]
     summary: Optional[str] = None
     items: List[RecordItemRead] = Field(default_factory=list)
+    # ---- 装配段归属（2026-12-15，迁移 0036）----
+    # `device_asset_id` = 这条记录属于「哪一件实物在装的那一段」；NULL = 外部设备 / 未绑定的存量记录。
+    # `asset_seq` / `asset_code` 为回填（前端要显示「第 N 件 · 码 X」，不另发请求）。
+    device_asset_id: Optional[int] = None
+    asset_seq: Optional[int] = None
+    asset_code: Optional[str] = None
     created_at: Optional[datetime] = None
     created_by: Optional[int] = None
 

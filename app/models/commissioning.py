@@ -165,6 +165,97 @@ class CommissioningTemplate(Base):
     )
 
 
+class CommissioningTemplateMaterial(Base):
+    """模板 ↔ 物料（M:N，可空）—— 装配选码时的**初筛清单**，不是硬规则。
+
+    - 关系表，**不叫** `_material`。一个模板可对应多个物料，一个物料也可对应多个模板（L2）。
+    - **只作候选排序 / 初筛**：模板物料非必选（L1，调试的设备不一定都是自己采购的），
+      ⇒ 任何地方都不得拿它当提交校验或装配拦截的依据。
+    - 写入校验走「配置期」口径（`docs/contracts/commissioning.md:66-84`）：**允许引用停用物料，不拦、不 400**
+      —— 停用 ≠ 归属非法，若候选只列在用物料，已绑的那行在界面上看得见却取消不掉（只能改库删）。
+    - **不做逻辑删除**：删一行 = 移除一个适用物料，历史无价值（模板配置本身也不留历史）。
+    - **不另加 `created_by`**：该表挂了审计触发器（迁移 0036 第 12 步）⇒ INSERT 的 actor 已在
+      `audit_tx.actor_id`，再加一列就是第二个「谁加的」真源。
+    """
+    __tablename__ = "commissioning_template_materials"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    template_id: Mapped[int] = mapped_column(
+        # CASCADE：清单是模板的从属配置，模板删了它没有独立意义。
+        # ⚠️ 不加 `index=True`：`uq_ctm_pair (template_id, material_id)` 的最左前缀已覆盖
+        #    「查某模板的清单」；再加一个单列索引只会多一个与迁移对不上的对象（alembic check 判红）。
+        ForeignKey("commissioning_templates.id", name="fk_ctm_template", ondelete="CASCADE"),
+    )
+    material_id: Mapped[int] = mapped_column(
+        # RESTRICT 不会 500：物料删除端点实际是**停用**（`app/routers/materials.py:437-449`），不物理删。
+        ForeignKey("materials.id", name="fk_ctm_material", ondelete="RESTRICT"),
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("template_id", "material_id", name="uq_ctm_pair"),
+        # 反向查「哪些模板适用物料 X」；这也是不用 JSONB 数组的理由。
+        Index("ix_ctm_material", "material_id"),
+    )
+
+
+class CommissioningDeviceAsset(Base):
+    """装配段 —— 一条 = 某台**设备位置**装过某一件**实物**的一段历史。
+
+    - 「当前装的是哪件」= 该设备 **`seq` 最大的那一段**。⚠️ `removed_at IS NULL` 只表示
+      「还没拆下」，**不参与「哪一件」的判定**：设备作废会关闭最后一段（`remove_reason='设备作废'`），
+      此时它没有在装段，但当前件仍在（见方案 §3.2 / §5.3 / §7.6）。
+    - 两个原子动作：**装配**（建段，`seq = max+1`）与**拆下**（关段 + 清阶段结论，不建新段）。
+      业务上说的「换装」= 先拆下、再装新件，**不是第三个动作**，接口层没有 `/asset/swap`。
+    - 留痕就是本表：`installed_by/at`、`removed_by/at`、`remove_reason` 是一等字段。
+      因此**不扩** `commissioning_stage_audit` 的 action 白名单（同类信息只留一个出口，
+      见 `CommissioningStageAudit` 的判据）；行级流水由通用 `change_log` 触发器记录。
+    - `remove_reason`：拆下**必填**（≥4 字，业务层校验）；作废设备时由系统写「设备作废」。
+      `note`：补充说明（如 `override_reason`「为什么用了与模板物料不符的码」），与拆下原因分列写，不拼串。
+    """
+    __tablename__ = "commissioning_device_assets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    device_id: Mapped[int] = mapped_column(
+        # 设备物理删除时历史随之清；业务层本就禁删有记录的设备。
+        ForeignKey("devices.id", name="fk_cda_device", ondelete="CASCADE"),
+    )
+    asset_id: Mapped[int] = mapped_column(
+        # 资产无删除端点，RESTRICT 不伤流程。
+        ForeignKey("inventory_assets.id", name="fk_cda_asset", ondelete="RESTRICT"),
+    )
+    seq: Mapped[int] = mapped_column(Integer, nullable=False)  # 该设备第几件（从 1 起）
+    installed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    installed_by: Mapped[int] = mapped_column(
+        ForeignKey("users.id", name="fk_cda_installed_by", ondelete="RESTRICT"), nullable=False
+    )
+    removed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=None)
+    removed_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", name="fk_cda_removed_by", ondelete="RESTRICT"), default=None
+    )
+    remove_reason: Mapped[Optional[str]] = mapped_column(Text, default=None)
+    note: Mapped[Optional[str]] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("device_id", "seq", name="uq_cda_seq"),
+        # 一个位置同时只装一件；一件实物同时只在一个位置。
+        # ⚠️ 只在「同时」维度上唯一：跨时间允许一件实物先后装到不同位置（返修再调），
+        #    也允许一个位置先后装多件（换装）。部分唯一索引必须用 postgresql_where 表达，
+        #    否则 `alembic check` 报 drift（同 `ix_devices_not_void` 的教训）。
+        Index("uq_cda_device_open", "device_id", unique=True, postgresql_where=text("removed_at IS NULL")),
+        Index("uq_cda_asset_open", "asset_id", unique=True, postgresql_where=text("removed_at IS NULL")),
+        Index("ix_cda_device", "device_id", "seq"),
+        # 码页反查（这件实物被装过几次）。
+        # 方案写的是 `(asset_id, installed_at DESC)`；`desc` 无法在模型里表达为普通 Index
+        # （同 `ix_acc_asset` 的既有注释），故模型与迁移统一按**升序**建，
+        # 查询 `ORDER BY installed_at DESC` 由索引反向扫描，效果等价。
+        Index("ix_cda_asset", "asset_id", "installed_at"),
+    )
+
+
 class Device(Base):
     """设备 = 一张"调试表格"。挂项目树叶子 × 同项目分类树叶子，按模板批量生成。
 
@@ -234,6 +325,16 @@ class Device(Base):
     )
     void_reason: Mapped[Optional[str]] = mapped_column(Text, default=None)   # 作废原因（必填，见 void_device）
     voided_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), default=None)
+    # ---- 外部设备位（2026-12-15，迁移 0036）----
+    # `true` = **非本公司采购、无我方实物码** ⇒ 必须没有未卸载的装配段（业务层不变式）。
+    # 与 `is_void` / `is_active` 正交：它表达的是「这台机器上装的东西不归我们编号」，
+    # 不是「这台设备不用了」。列表显示「外部」而不是「未装」（前者是事实、后者是待办）。
+    # ⚠️ 刻意**不建 DB CHECK** 表达 `asset_external ⇒ 无在装段`：与本仓对
+    #    `is_void ⇒ is_active=false` 的处置一致 —— 约束会把业务错误变成 IntegrityError 500，
+    #    业务层拦 + 400 才能给出可读理由。
+    asset_external: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     # 🔴 **不变式：`is_void=True ⇒ is_active=False`** ——「停用」的前提是**设备还在册、
     #    只是暂时不用**；作废是**从册子上划掉** ⇒ 一台不存在的设备谈不上启用/停用。
     #    ⇒ 作废后「启用」是**不可达状态**；「恢复在册」只回到停用，需人再明确启用一次
@@ -518,6 +619,20 @@ class CommissioningRecord(Base):
     )  # 可空 = 存量外协记录；新记录恒为**提交人（登录账号）**，服务端写入
     performer_name: Mapped[Optional[str]] = mapped_column(String(200), default=None)
     # ⚠️ 原 `install_location` 列已删（2026-10-09 迁移 0075）：位置固定 = 设备属性，不进记录
+    # ---- 装配段归属（2026-12-15，迁移 0036）----
+    # 这条记录属于「哪一件实物在装的那一段」。**存段 id，不存 `asset_id`**：
+    #   `asset_id` / 物料 / 序列号都是段的派生值，抄进来 = 快照双轨（同 0075 删位置的判据）；
+    #   而「写这条记录时这个位置装的就是这一件」是**归属事实**，不存就只能靠
+    #   `performed_at` 落在 `[installed_at, removed_at)` 区间内反推，在「同一天换装 + 补录/更正」时必然串账。
+    # `NULL` = 设备从未装过我方实物（外部设备 / 尚未绑定的存量记录）。
+    # ⚠️ `SET NULL` 而不是 `RESTRICT`：设备物理删除时 `devices → records` 与 `devices → 段`
+    #    两条 CASCADE 的先后不可控，RESTRICT 会让删除失败；而记录本身也随之被删，置空无害。
+    device_asset_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey(
+            "commissioning_device_assets.id", name="fk_cr_device_asset", ondelete="SET NULL"
+        ),
+        default=None,
+    )
     result: Mapped[str] = mapped_column(String(20), nullable=False)  # passed | failed（全项推导）
     summary: Mapped[Optional[str]] = mapped_column(Text, default=None)
     created_by: Mapped[Optional[int]] = mapped_column(
@@ -528,6 +643,8 @@ class CommissioningRecord(Base):
     __table_args__ = (
         UniqueConstraint("record_no", name="uq_cr_record_no"),  # 与迁移 0037 命名一致（防 autogenerate 漂移）
         CheckConstraint("result IN ('passed', 'failed')", name="ck_cr_result"),
+        # 装配段归属反查（码页 / 打印按段取记录）。索引用显式名字，与迁移 0036 逐字一致。
+        Index("ix_cr_device_asset", "device_asset_id"),
     )
 
 

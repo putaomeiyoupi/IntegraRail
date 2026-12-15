@@ -34,9 +34,11 @@ from typing import Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select, func, delete as sa_delete
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
+from ..asset_code import normalize_material_code
 from ..constants import COMMISSIONING_FAILED, COMMISSIONING_PASSED, COMMISSIONING_PENDING
 from ..commissioning_perm import stage_write_reason
 from ..database import get_db
@@ -50,9 +52,11 @@ from ..numbering_alloc import allocate_no  # 记录号 CR 复用同一编号引�
 
 from .commissioning import (
     _compute_stage_status_cumulative, _get_device, _get_stage, _get_stage_state,
-    _items_of_stage, _project_root_of, _recompute_device_status, _require_node_write,
-    _stage_audit, _stage_items_or_full_snapshot, _stage_prev_blocked, _visible_node_ids,
+    _items_of_stage, _open_segment_id, _project_root_of, _recompute_device_status,
+    _require_node_write, _stage_audit, _stage_items_or_full_snapshot, _stage_prev_blocked,
+    _visible_node_ids,
 )
+from .comm_asset import assemble_asset
 
 router = APIRouter(prefix="/commissioning", tags=["调试管理"])
 
@@ -202,6 +206,58 @@ async def create_record(
     if not dev.is_active:
         raise HTTPException(400, "设备已停用，不能调试")
 
+    # ---- ② 装配闸（2026-12-15，方案 v1.6.1 §6.4 判定矩阵；同日用户拍板改为**选填**）----
+    # 调试**不强制**选实物码 —— 设备可能不是本公司的：
+    #   · 带码（机位空着）⇒ 同事务装配并归属新段（下面的 `elif body.asset_code`）；
+    #   · 勾外部 ⇒ `asset_external=true`、记录不归属段；
+    #   · **都不选** ⇒ 照常提交，记录 `device_asset_id = NULL`、设备不标外部（不是绕过口：
+    #     这一段调试记录不归任何实物，之后装配也不会把历史算进新件 —— 见 `assemble_asset`
+    #     的「只回填一次」与 `_compute_stage_status_cumulative` 的段过滤）。
+    # 顺序：本段在阶段校验之前 —— 它判的是「这台机器上装的是哪一件」，
+    # 比「提交哪个阶段」更前置（§5.2 的步骤 3 / 4）。
+    open_seg_id = await _open_segment_id(db, dev.id)
+    seg_count = await db.scalar(
+        select(func.count(models.CommissioningDeviceAsset.id)).where(
+            models.CommissioningDeviceAsset.device_id == dev.id)
+    ) or 0
+    if open_seg_id is not None:
+        if body.external:
+            raise HTTPException(
+                400, "该设备当前装着实物码，不能标记为「非自采」；如需更换请先『拆下』")
+        if body.asset_code:
+            cur_seg = await db.get(models.CommissioningDeviceAsset, open_seg_id)
+            cur_asset = (await db.get(models.InventoryAsset, cur_seg.asset_id)
+                         if cur_seg is not None else None)
+            if cur_asset is not None and \
+                    normalize_material_code(body.asset_code) != cur_asset.asset_code:
+                raise HTTPException(
+                    400,
+                    "如需更换实物，请先在设备详情『拆下』（需填原因）再装新件；"
+                    "本轮提交不能顺带更换",
+                )
+        # 有在装件：不带码 / 带相同码 ⇒ 记录写入当前段（幂等）
+        segment_id: Optional[int] = open_seg_id
+    elif body.asset_code and dev.asset_external:
+        raise HTTPException(400, "该设备已标记为「非自采」；请先在设备详情清除该标记，再装配实物")
+    elif body.asset_code:
+        # 首轮装配与记录**同事务**：装配失败 ⇒ 整笔回滚（不留「装了码但记录没提交」）。
+        # ⚠️ 用保存点包住：class 23 会继续上抛（exception_handlers 明写），
+        #    捕获后转 409；没有保存点的话回滚会连带丢掉本轮记录。
+        try:
+            async with db.begin_nested():
+                seg = await assemble_asset(
+                    db, dev, user, body.asset_code, body.override_reason)
+        except IntegrityError:
+            raise HTTPException(409, "该实物码刚刚被其它设备占用，请刷新后重试")
+        segment_id = seg.id
+    elif body.external:
+        dev.asset_external = True
+        segment_id = None
+    else:
+        # 2026-12-15（用户拍板）：不装码、也不标外部 ⇒ **照常提交**（设备可能不是本公司的），
+        # 记录不归属实物段（与「标外部」的记录同口径，但不改 `asset_external` 标记）。
+        segment_id = None
+
     # ---- ①' 阶段写闸：阶段须存在 / 同项目 / 启用，且用户获该阶段授权 ----
     stage = await _get_stage(db, body.stage_id)
     if stage.project_id != await _project_root_of(db, dev.project_node_id):
@@ -235,11 +291,16 @@ async def create_record(
     # ---- ③ 前置门禁（硬门禁 409 / 软提示 + confirm_skip）----
     prev_block = await _stage_prev_blocked(db, dev, stage)
     if prev_block is not None:
+        # ⚠️ 拆下/换件后阶段结论行已被删 ⇒ `_stage_prev_blocked` 会把「本阶段已经提交过」判成
+        #    「没提交过」，后序阶段被硬 409 挡住。语义上这是对的（新件从零开始），
+        #    但现场一定会当 bug 报，故文案要说明原因（方案 §5.3 的告知条）。
+        _seg_hint = "（本设备已更换实物，前置阶段需重新调试）" if seg_count else ""
         if stage.depend_mode == "hard":
             raise HTTPException(
-                409, f"前置阶段「{prev_block.name}」未通过，不能提交本阶段（硬门禁）")
+                409, f"前置阶段「{prev_block.name}」未通过，不能提交本阶段（硬门禁）{_seg_hint}")
         if not body.confirm_skip:
-            raise HTTPException(409, "SKIP_CONFIRM_REQUIRED：前置阶段未通过，需确认跳阶段")
+            raise HTTPException(
+                409, f"SKIP_CONFIRM_REQUIRED：前置阶段未通过，需确认跳阶段{_seg_hint}")
 
     # ---- ④ items 校验：该阶段快照**子集**相等 ----
     # 项集合口径的**唯一实现在 `_stage_items_or_full_snapshot`**（三档说明见其 docstring）；
@@ -307,6 +368,9 @@ async def create_record(
 
     rec = models.CommissioningRecord(
         device_id=dev.id, stage_id=stage.id, record_no=record_no, performed_at=func.now(),
+        # 归属到「哪一件实物在装的那一段」（装配闸算出的 segment_id；外部 / 无码 ⇒ NULL）。
+        # ⚠️ 只存段 id，不存 asset_id / 物料 / 序列号 —— 那些都是段的派生值（方案 §2.3）。
+        device_asset_id=segment_id,
         # ⚠️ 2026-10-09：`performed_by` **恒为提交人**（不再是"前端选的调试人"）；
         # `performer_name` = 配合调试单位/人员（可空，已归一为 `/` 分隔）。
         performed_by=user.id, performer_name=coop_name,
@@ -328,6 +392,11 @@ async def create_record(
     #   条件；反过来「本轮只测了部分项且全过」**不等于**阶段完成（其余项还没被调试过）。
     #   ⚠️ 必须在**明细 flush 之后**再算：新判据要读本轮刚写入的明细。
     if dss is None:
+        # ⚠️ 这里**可以**建行（不像 `update_record` 那条路要挡）：本端点判过设备「未作废 /
+        #    未冻结 / 启用」，且未装件时也可自由提交（实物码选填，用户 2026-12-15 定）——
+        #    没有段的记录 `device_asset_id` 恒 NULL，`_compute_stage_status_cumulative`
+        #    的第②/③种情形按「NULL 记录」算结论，不会把别的件的通过算进来。
+        #    真正的坑在「更正历史记录」：那条路会在设备已拆下时把结论行造回来（B-8-2）。
         dss = models.CommissioningDeviceStageState(device_id=dev.id, stage_id=stage.id)
         db.add(dss)
     await db.flush()
@@ -351,6 +420,50 @@ async def create_record(
                          .order_by(models.CommissioningRecordItem.item_no))).scalars().all()]
     rd.performer_display = _performer_display(user.username, coop_name)
     return rd
+
+
+async def _replace_record_items(
+    db: AsyncSession, rec: models.CommissioningRecord, dev: models.Device,
+    body: schemas.RecordUpdateIn,
+) -> None:
+    """更正路径：整体替换 items 并重算 `rec.result`（名称快照优先取所属阶段）。
+
+    手工建档设备（无快照）沿用该记录已存名称，避免退化成「项N」；
+    自由录入设备更正时**允许改名**（提交显式带 `name` 优先于沿用旧名，R-0213）——
+    ⚠️ 只对手工建档（无快照）分支生效：有快照的设备名称唯一真源是快照。
+    """
+    if not body.items:
+        raise HTTPException(422, "调试项不能为空")
+    # 修订时整体替换 items；名称快照优先取该记录**所属阶段**的设备项快照（v2.1.2 与模板解耦），
+    stage_items = (_items_of_stage(dev.items, rec.stage_id)
+                   if rec.stage_id is not None else {})
+    if stage_items:
+        name_of = {no: str((it or {}).get("name") or f"项{no}")
+                   for no, it in stage_items.items()}
+    elif dev.items:
+        name_of = {i + 1: str((dev.items[i] or {}).get("name") or f"项{i + 1}")
+                   for i in range(len(dev.items))}
+    else:
+        old_rows = (await db.execute(
+            select(models.CommissioningRecordItem).where(
+                models.CommissioningRecordItem.record_id == rec.id))).scalars().all()
+        name_of = {r.item_no: r.item_name for r in old_rows}
+        # 🔴 2026-10-20（R-0213）：自由录入设备更正时**允许改名** —— 提交显式带
+        #    `name` 优先于沿用旧名。
+        for it in body.items:
+            nm = (it.name or "").strip()
+            if nm:
+                name_of[it.item_no] = nm
+    await db.execute(sa_delete(models.CommissioningRecordItem).where(
+        models.CommissioningRecordItem.record_id == rec.id))
+    rec.result = COMMISSIONING_PASSED if all(it.result == COMMISSIONING_PASSED for it in body.items) else COMMISSIONING_FAILED
+    for it in body.items:
+        db.add(models.CommissioningRecordItem(
+            record_id=rec.id, item_no=it.item_no,
+            item_name=name_of.get(it.item_no, f"项{it.item_no}"),
+            result=it.result, note=it.note,
+            # 🔴 2026-10-10：更正路径同样带实测数据（整体替换 items）
+            test_data=it.test_data))
 
 
 @router.patch("/records/{record_id}", response_model=schemas.CommissioningRecordRead)
@@ -383,40 +496,7 @@ async def update_record(
     if body.summary is not None:
         rec.summary = body.summary
     if body.items is not None:
-        if not body.items:
-            raise HTTPException(422, "调试项不能为空")
-        # 修订时整体替换 items；名称快照优先取该记录**所属阶段**的设备项快照（v2.1.2 与模板解耦），
-        # 手工建档设备（无快照）沿用该记录已存名称，避免退化成「项N」。
-        stage_items = (_items_of_stage(dev.items, rec.stage_id)
-                       if rec.stage_id is not None else {})
-        if stage_items:
-            name_of = {no: str((it or {}).get("name") or f"项{no}")
-                       for no, it in stage_items.items()}
-        elif dev.items:
-            name_of = {i + 1: str((dev.items[i] or {}).get("name") or f"项{i + 1}")
-                       for i in range(len(dev.items))}
-        else:
-            old_rows = (await db.execute(
-                select(models.CommissioningRecordItem).where(
-                    models.CommissioningRecordItem.record_id == rec.id))).scalars().all()
-            name_of = {r.item_no: r.item_name for r in old_rows}
-            # 🔴 2026-10-20（R-0213）：自由录入设备更正时**允许改名** —— 提交显式带
-            #    `name` 优先于沿用旧名。⚠️ 只对手工建档（无快照）分支生效：有快照的
-            #    设备名称唯一真源是快照，提交侧改不了（上面两个分支不读 `it.name`）。
-            for it in body.items:
-                nm = (it.name or "").strip()
-                if nm:
-                    name_of[it.item_no] = nm
-        await db.execute(sa_delete(models.CommissioningRecordItem).where(
-            models.CommissioningRecordItem.record_id == rec.id))
-        rec.result = COMMISSIONING_PASSED if all(it.result == COMMISSIONING_PASSED for it in body.items) else COMMISSIONING_FAILED
-        for it in body.items:
-            db.add(models.CommissioningRecordItem(
-                record_id=rec.id, item_no=it.item_no,
-                item_name=name_of.get(it.item_no, f"项{it.item_no}"),
-                result=it.result, note=it.note,
-                # 🔴 2026-10-10：更正路径同样带实测数据（整体替换 items）
-                test_data=it.test_data))
+        await _replace_record_items(db, rec, dev, body)
     # 阶段结论重推：编辑的是**该阶段最新一轮**才可能改变结论
     # 🔴 2026-10-20（`R-0208`）：改用**跨轮累积**判定（与 `create_record` 同一函数）——
     #   更正一轮的结果会改变「该项最新一次结果」⇒ 必须重算整段历史，而不是拿本轮结果当结论。
@@ -429,12 +509,19 @@ async def update_record(
             .order_by(models.CommissioningRecord.id.desc()))
         if latest_of_stage == rec.id:
             dss = await _get_stage_state(db, dev.id, rec.stage_id)
-            if dss is None:
+            # 🔴 2026-12-15（方案 v1.6.1 阻断 B-8-2）：**设备没有在装件时不得重建结论行**。
+            #   拆下会删掉该设备全部 `dss` 行（§5.3）；若这里照旧 `if dss is None: db.add(...)`，
+            #   就会出现「机位空着、台账却显示已通过/未通过」—— 与「删行 ⇒ 回未开始」正面冲突。
+            #   触发条件很日常：拆下送修后，有人顺手更正一条历史记录。
+            #   ⚠️ 判据是「有没有在装件」（不是「有没有段」）：拆下但装回同一件时是在装，可正常重建。
+            if dss is None and await _open_segment_id(db, dev.id) is not None:
                 dss = models.CommissioningDeviceStageState(
                     device_id=dev.id, stage_id=rec.stage_id)
                 db.add(dss)
-            await db.flush()
-            dss.status = await _compute_stage_status_cumulative(db, dev, rec.stage_id, dss=dss)
+                await db.flush()
+            if dss is not None:
+                dss.status = await _compute_stage_status_cumulative(
+                    db, dev, rec.stage_id, dss=dss)
         await db.flush()
         dev.status = await _recompute_device_status(db, dev)     # 汇总位（§3.3）
     await db.commit()
