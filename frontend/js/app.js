@@ -61,24 +61,25 @@ function showPortal(){
   _showView("portalView");
   const perms=myPerms();
   const has=code=>perms.indexOf(code)>=0;
+  // 顺序（2026-12-16 用户定）：3 列 × 3 行 —— 合同、调试、资料 / 仓库、物资、实物 / 用户。
   const cards=[
     // 合同管理：有任一模块级权限即可进（一级权限）；实际进入后由二级权限控制操作
     { code:"module:contract", label:"合同管理", desc:"供货/采购合同 · 匹配 · 往来 · 物资 · 追溯", icon:"📑",
       act:()=>{ showMain(); } },
+    // 调试管理（v2.1）：双树台账 + 模板 + 统计 + 节点级 ACL
+    { code:"module:commissioning", label:"调试管理", desc:"项目台账 · 逐项调试 · 模板 · 统计 · 授权", icon:"🔧",
+      act:()=>{ showCommissioning(); } },
+    { code:"module:library", label:"资料库", desc:"项目资料 · 文档管理 · 标签检索", icon:"📚",
+      act:()=>{ _showView("libraryView"); Library.renderLibrary(); } },
+    // 仓库管理（2026-11-05）：库存台账 + 出入库 + 调拨 + 盘点 + 仓库档案
+    { code:"module:warehouse", label:"仓库管理", desc:"库存总览 · 出入库 · 调拨 · 盘点 · 仓库档案", icon:"🏬",
+      badge:"warehouse", act:()=>{ showWarehouse(); } },
     // 物资主数据（2026-12-02，R-0291 P1-B）：从合同页签拆出的独立入口。
     //   判据是 module:material（第 31 码），与其余四模块同构；不再借用 module:contract。
     //   ⚠️ desc 只写**本模块内**的功能：编码规则在「编号规则」页（tab-numbering，contract 主视图内，
     //      仅管理员可见），不在物资主数据里 —— 写在这里会让用户进来找不到（R-0365）。
     { code:"module:material", label:"物资主数据", desc:"物料档案 · 套件组成 · 导入导出", icon:"📦",
       act:()=>{ showMaterial(); } },
-    { code:"module:library", label:"资料库", desc:"项目资料 · 文档管理 · 标签检索", icon:"📚",
-      act:()=>{ _showView("libraryView"); Library.renderLibrary(); } },
-    // 调试管理（v2.1）：双树台账 + 模板 + 统计 + 节点级 ACL
-    { code:"module:commissioning", label:"调试管理", desc:"项目台账 · 逐项调试 · 模板 · 统计 · 授权", icon:"🔧",
-      act:()=>{ showCommissioning(); } },
-    // 仓库管理（2026-11-05）：库存台账 + 出入库 + 调拨 + 盘点 + 仓库档案
-    { code:"module:warehouse", label:"仓库管理", desc:"库存总览 · 出入库 · 调拨 · 盘点 · 仓库档案", icon:"🏬",
-      badge:"warehouse", act:()=>{ showWarehouse(); } },
     // 实物码（2026-12-13，R-0375）：从「仓库管理」的页签提升为独立模块。
     //   它查的不是单据而是**一台设备**：采购来源 → 入库 → 出库 → 交付 →（将来）调试。
     //   🔴 准入码刻意用 `warehouse:read`（= 页面数据真正的闸门，`/warehouse/assets*` 就是它），

@@ -13,6 +13,7 @@ from . import models, schemas
 from .acl_engine import ACCESS_READ
 from .asset_code import normalize_material_code, verify_asset_code
 from .commissioning_candidates import _asset_blockers, _occupancy_map
+from .commissioning_device_fields import bound_fields_map
 from .constants import ASSET_DELIVERED, COMMISSIONING_PASSED
 
 
@@ -270,9 +271,12 @@ async def _commissioning_segments_out(
                 result=r.result, items_passed=p, items_total=t,
             ))
 
+    # 2026-12-16（R-0416）：设备名在装实物码期间取自实物码（物料名，实时派生）
+    bound_fields = await bound_fields_map(db, [s.device_id for s in visible])
     out: List[schemas.AssetCommissioningSegmentRead] = []
     for s in visible:
         d = devs[s.device_id]
+        bf = bound_fields.get(d.id)
         out.append(schemas.AssetCommissioningSegmentRead(
             segment_id=s.id, seq=s.seq,
             installed_at=s.installed_at,
@@ -281,7 +285,7 @@ async def _commissioning_segments_out(
             removed_by_name=umap.get(s.removed_by or 0),
             remove_reason=s.remove_reason,
             device=schemas.AssetCommissioningDeviceRead(
-                device_id=d.id, device_code=d.code, device_name=d.name,
+                device_id=d.id, device_code=d.code, device_name=(bf.get("name") if bf else d.name),
                 project_node_name=node_names.get(d.project_node_id),
                 status=d.status, is_void=d.is_void, voided_at=d.voided_at,
             ),

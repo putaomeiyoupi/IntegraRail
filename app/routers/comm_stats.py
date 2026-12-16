@@ -54,6 +54,7 @@ from .commissioning import (
     _active_stages_of_project, _get_category, _get_node, _items_of_stage,
     _visible_node_ids,
 )
+from .comm_location import location_path_map, location_subtree_ids
 
 router = APIRouter(prefix="/commissioning", tags=["调试管理"])
 
@@ -88,6 +89,8 @@ def _stats_dim_val(d, dim: str):
         return d.category_id
     if dim == "template":
         return d.template_id
+    if dim == "location":
+        return d.location_id
     if dim == "status":
         return d.status
     if dim == "stage":
@@ -111,7 +114,7 @@ class _StageDevView:
     """
 
     __slots__ = ("stage_id", "stage_name", "items", "status", "is_frozen",
-                 "project_node_id", "category_id", "template_id")
+                 "project_node_id", "category_id", "template_id", "location_id")
 
     def __init__(self, dev, stage_id: int, status: str, items: list) -> None:
         self.stage_id = stage_id
@@ -122,6 +125,7 @@ class _StageDevView:
         self.project_node_id = dev.project_node_id
         self.category_id = dev.category_id
         self.template_id = dev.template_id
+        self.location_id = dev.location_id   # 2026-12-16：位置维度透传宿主设备的位置节点
 
 
 def _stage_dev_views(devs, roots: Dict[int, int], stages_by_project: Dict[int, list],
@@ -231,6 +235,7 @@ async def _node_subtree_ids(db, node_id: int) -> set:
 async def stats_excluded(
     node_id: Optional[int] = None,
     category_id: Optional[int] = None,
+    location_id: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
     user: models.User = Depends(require_any("commissioning:read", "commissioning:report")),
 ):
@@ -252,6 +257,9 @@ async def stats_excluded(
     if category_id is not None:
         cat_sub = await _cat_subtree_ids(db, category_id)
         devs = [d for d in devs if d.category_id in cat_sub]
+    if location_id is not None:
+        loc_sub = await location_subtree_ids(db, location_id)
+        devs = [d for d in devs if d.location_id in loc_sub]
     if node_id is not None:
         node_sub = await _node_subtree_ids(db, node_id)
         devs = [d for d in devs if d.project_node_id in node_sub]
@@ -355,6 +363,26 @@ async def _stats_by_category(
     return out
 
 
+async def _stats_by_location(db: AsyncSession, devs: list) -> list:
+    """单维 location（2026-12-16）：按设备绑定的位置节点分组；未绑定归入「(未设置位置)」。
+
+    位置名用**全路径**（多顶级根/同名不同位置可区分，与设备台账展示同口径）。
+    """
+    rows_l: Dict[Optional[int], dict] = {}
+    for d in devs:
+        r = rows_l.setdefault(d.location_id, _stats_zero_row())
+        _stats_acc_device(r, d)
+    lids = [i for i in rows_l if i is not None]
+    paths = await location_path_map(db, lids) if lids else {}
+    out = []
+    for lid in sorted(rows_l, key=lambda x: (x is None, x or 0)):
+        r = rows_l[lid]
+        r["location_id"] = lid
+        r["location_name"] = (paths.get(lid, f"#{lid}") if lid is not None else "(未设置位置)")
+        out.append(r)
+    return out
+
+
 async def _stats_by_node(
     db: AsyncSession, devs: list, *, node_id: Optional[int], vis: Optional[set], rollup: bool,
 ) -> list:
@@ -449,6 +477,8 @@ async def _stats_single_dim(
         return await _stats_by_template(db, devs)
     if gb == "category":
         return await _stats_by_category(db, devs, category_id=category_id, rollup=rollup)
+    if gb == "location":
+        return await _stats_by_location(db, devs)
     return await _stats_by_node(db, devs, node_id=node_id, vis=vis, rollup=rollup)
 
 
@@ -513,12 +543,14 @@ async def _stats_multi_rows(
 
     cat_ids = {v for k in rows for (dim, v) in k if dim == "category" and v is not None}
     tpl_ids = {v for k in rows for (dim, v) in k if dim == "template" and v is not None}
+    loc_ids = {v for k in rows for (dim, v) in k if dim == "location" and v is not None}
     cat_names = {c.id: c.name for c in (await db.execute(
         select(models.CommissioningCategory).where(
             models.CommissioningCategory.id.in_(cat_ids)))).scalars().all()} if cat_ids else {}
     tpl_names = {t.id: t.name for t in (await db.execute(
         select(models.CommissioningTemplate).where(
             models.CommissioningTemplate.id.in_(tpl_ids)))).scalars().all()} if tpl_ids else {}
+    loc_names = await location_path_map(db, loc_ids) if loc_ids else {}
     out = []
     for key, r in rows.items():
         parts = []
@@ -532,6 +564,9 @@ async def _stats_multi_rows(
             elif dim == "stage":
                 parts.append({"dim": dim, "id": v, "name": stage_names.get(v, f"#{v}"),
                               "needed": stage_needed.get(v, 0)})
+            elif dim == "location":
+                parts.append({"dim": dim, "id": v,
+                              "name": (loc_names.get(v, f"#{v}") if v is not None else "(未设置位置)")})
             else:
                 parts.append({"dim": dim, "id": v, "name": _STATUS_NAMES.get(v, v)})
         r["dims"] = parts
@@ -547,6 +582,7 @@ async def _stats_scope(
     group_by: str,
     node_id: Optional[int],
     category_id: Optional[int],
+    location_id: Optional[int],
     template_id: Optional[int],
     template_ids: Optional[str],
     status: Optional[str],
@@ -593,6 +629,11 @@ async def _stats_scope(
         except ValueError:
             raise HTTPException(422, "template_ids 须为逗号分隔的模板ID")
         devs = [d for d in devs if d.template_id in tid_set]
+    if location_id is not None:
+        # 位置筛选 = 子树（含子层；2026-12-16）：只保留绑定在该位置节点及其子孙位置上的设备
+        #   （未绑定位置/绑定在子树外的设备被排除；选父位置可看其下全部位置绑定的设备）。
+        loc_sub = await location_subtree_ids(db, location_id)
+        devs = [d for d in devs if d.location_id in loc_sub]
     if category_id is not None:
         # 分类筛选 = 子树（含子层）：选分支 → 其下全部叶子分类的设备
         cat = await _get_category(db, category_id)
@@ -715,11 +756,11 @@ def _apply_void_kinds(
 
 
 def _dedupe_dims(group_by: str) -> list[str]:
-    """解析并去重 group_by（`node|category|template|status|stage`，逗号分隔）。"""
+    """解析并去重 group_by（`node|category|template|status|stage|location`，逗号分隔）。"""
     dims = [x.strip() for x in (group_by or "").split(",") if x.strip()] or ["status"]
-    bad = [x for x in dims if x not in ("node", "category", "template", "status", "stage")]
+    bad = [x for x in dims if x not in ("node", "category", "template", "status", "stage", "location")]
     if bad:
-        raise HTTPException(422, "group_by 仅支持 node|category|template|status|stage（可逗号分隔多维度）")
+        raise HTTPException(422, "group_by 仅支持 node|category|template|status|stage|location（可逗号分隔多维度）")
     seen: set = set()
     _dims = []
     for _x in dims:
@@ -791,6 +832,7 @@ async def stats(
     #    **刻意不默认值即改**：既有 API 调用方与测试的返回形状零感知。
     rollup: bool = False,
     category_id: Optional[int] = None,  # 分类树选点：子树范围筛选（含子层，选分支=其下全部叶子）
+    location_id: Optional[int] = None,  # 位置树选点（2026-12-16）：子树范围筛选（含子层；只出绑定在该位置子树的设备）
     template_id: Optional[int] = None,
     template_ids: Optional[str] = None,  # 逗号分隔多模板筛选（统计页模板复选，跨分类累积）
     status: Optional[str] = None,        # 逗号分隔多状态筛选（pending|passed|failed）
@@ -825,7 +867,7 @@ async def stats(
     """
     devs, dims, vis = await _stats_scope(
         db, user,
-        group_by=group_by, node_id=node_id, category_id=category_id,
+        group_by=group_by, node_id=node_id, category_id=category_id, location_id=location_id,
         template_id=template_id, template_ids=template_ids, status=status,
         void_kinds=void_kinds, include_inactive=include_inactive, include_void=include_void,
     )

@@ -78,6 +78,7 @@ from .printing import (
 )
 from .commissioning import (
     CommissioningCategoryCreate, CommissioningCategoryRead, CommissioningCategoryUpdate,
+    CommissioningLocationCreate, CommissioningLocationRead, CommissioningLocationUpdate,
     CommissioningMatrixRead, CommissioningPermRowRead, CommissioningPermSaveItem,
     CommissioningPermSaveRequest, CommissioningPermSaveResult, CommissioningPermissionAuditRead,
     CommissioningRecordRead, CommissioningTemplateCreate, CommissioningTemplateRead,

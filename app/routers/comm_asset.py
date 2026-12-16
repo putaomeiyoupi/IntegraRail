@@ -2,7 +2,9 @@
 
 对应方案 `docs/PLAN_asset_commissioning_2026-12-14.md` v1.6.1：
 - §4  候选硬约束（H1 同项目根 / H1b 移交件按合同兜底 / H2 只认已交付 / H3 未占用 / H4 可解析）
-- §5  装配段生命周期、外部设备、序列号只校验不带出
+- §5  装配段生命周期、外部设备（⚠️ §5.5「序列号只校验不带出」已被 2026-12-16 R-0416 取代：
+      绑定期间名称/型号/序列号以实物码为唯一真源、实时派生；装配覆盖设备列，详见
+      `app/commissioning_device_fields.py`）
 - §6.2 / §6.3 / §6.3b  候选、装配、拆下
 - §8.1 / §8.4  设备读闸 + 候选行级 ACL 收窄（同项目兄弟子树不得越权可见）
 
@@ -28,6 +30,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import models, schemas
 from ..acl_engine import ACCESS_READ
 from ..asset_code import normalize_material_code, verify_asset_code
+from ..commissioning_device_fields import (
+    apply_bound_fields, bound_fields_map, sync_device_from_asset,
+)
 from ..commissioning_perm import build_project_acl_from_db
 from ..constants import ASSET_DELIVERED
 from ..database import get_db
@@ -143,11 +148,15 @@ async def _asset_summary(db: AsyncSession, dev: models.Device) -> Optional[schem
 
 
 async def _device_lite(db: AsyncSession, dev: models.Device) -> schemas.DeviceReadLite:
-    return schemas.DeviceReadLite(
+    rd = schemas.DeviceReadLite(
         id=dev.id, code=dev.code, name=dev.name, status=dev.status,
         serial_no=dev.serial_no, asset_external=dev.asset_external,
         asset_summary=await _asset_summary(db, dev),
     )
+    # 2026-12-16（R-0416）：在装期间名称/型号/序列号实时取自实物码（唯一真源）
+    bf = (await bound_fields_map(db, [dev.id])).get(dev.id)
+    apply_bound_fields(rd, bf)
+    return rd
 
 
 async def asset_summary_map(db: AsyncSession, device_ids: List[int]
@@ -342,16 +351,12 @@ async def assemble_asset(db: AsyncSession, dev: models.Device, user: models.User
     if blockers:
         # 占用单独给 409（「先拆下」是可执行的下一步）；其余是 400（参数/状态事实）
         raise HTTPException(409 if occ is not None else 400, blockers[0])
-    # 3.7 序列号：**只校验、不带出**（§5.5）—— 归一化后比较，防扫错码。
-    #     不写回 `devices.serial_no`：那是使用者自己录的值，写回会造过期副本。
-    dev_serial = (dev.serial_no or "").strip()
-    asset_serial = (asset.vendor_serial or "").strip()
-    if dev_serial and asset_serial and dev_serial.upper() != asset_serial.upper():
-        raise HTTPException(
-            400,
-            f"设备序列号 {dev.serial_no} 与该码登记的 {asset.vendor_serial} 不一致，可能扫错码",
-        )
-
+    # 🔴 2026-12-16（R-0416，使用者拍板）：**绑定期间以实物码为唯一真源** ——
+    #    撤销原 §5.5「序列号只校验、不带出」：装配时直接用实物码三项覆盖设备列
+    #    （名称←物料名 / 型号←物料规格 / 序列号←实物码出厂序列号），因此不再做
+    #    「设备序列号≠实物码序列号 → 400」校验（换装：拆下后再绑新件时，设备列还
+    #    留着上一件的旧序列号，旧校验必然误拦）。读取侧在装期间实时派生（见
+    #    `commissioning_device_fields`），此处写入是未绑定态的兜底快照。
     next_seq = (await db.scalar(
         select(func.coalesce(func.max(models.CommissioningDeviceAsset.seq), 0)).where(
             models.CommissioningDeviceAsset.device_id == dev.id)
@@ -362,6 +367,7 @@ async def assemble_asset(db: AsyncSession, dev: models.Device, user: models.User
     )
     db.add(seg)
     await db.flush()
+    await sync_device_from_asset(db, dev, asset)
     # 存量补录（§5.3 第 2 行）：**首次装配且设备已有记录** ⇒ 把 `device_asset_id IS NULL`
     # 的历史记录一并回填到本段，码页立刻能看到这些历史（只允许一次：段一旦存在就不回填）。
     if int(next_seq) == 0:
@@ -532,6 +538,11 @@ async def detach_device_asset(
     seg.remove_reason = body.reason.strip()
     if body.note:
         seg.note = body.note
+    # 2026-12-16（R-0416）：拆下前把「最后一件」的名称/型号/序列号固化进设备列 ——
+    # 关段后在装判据消失，读取落回设备列 ⇒ 台账不空白且恢复可编辑。
+    asset = await db.get(models.InventoryAsset, seg.asset_id)
+    if asset is not None:
+        await sync_device_from_asset(db, dev, asset)
     await _clear_stage_states(db, dev.id)
     await db.flush()
     dev.status = await _recompute_device_status(db, dev)

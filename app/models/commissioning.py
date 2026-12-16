@@ -99,6 +99,46 @@ class CommissioningCategory(Base):
     )
 
 
+class CommissioningLocation(Base):
+    """位置树节点（2026-12-16 新增 —— 挂在项目根下的第三棵树，每项目一棵，任意深度）。
+
+    与系统分类树（commissioning_categories）同型，但**不是宿主**：
+    - project_id → 项目树根（project_nodes.id，业务层强制该节点 `parent_id IS NULL`）；
+    - parent_id 自引用（NULL = 该位置树顶级）；
+    - 一期**不绑定设备/模板**、不参与冻结/滞留，仅记录位置信息；
+    - UNIQUE(project_id, parent_id, name)：同项目同父下唯一；顶级重名 PG 不参与
+      唯一比较（NULL），须业务层 is_not_distinct_from 显式查重（同分类树）。
+    """
+    __tablename__ = "commissioning_locations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("project_nodes.id", name="fk_cl_project", ondelete="RESTRICT"), index=True
+    )
+    parent_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("commissioning_locations.id", name="fk_cl_parent", ondelete="RESTRICT"),
+        default=None, index=True,
+    )
+    name: Mapped[str] = mapped_column(String(200), index=True)
+    code: Mapped[Optional[str]] = mapped_column(String(50), default=None)  # 位置编码（可空）
+    node_type: Mapped[Optional[str]] = mapped_column(String(50), default=None)  # 自由文本类型
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    remark: Mapped[Optional[str]] = mapped_column(Text, default=None)
+    created_by: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", name="fk_cl_created_by"), default=None
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "parent_id", "name", name="uq_cl_triple"),
+        # 位置编码项目内唯一（2026-12-16，R-0412 续）：可空 ⇒ 用部分唯一索引（NULL 不参与比较）。
+        # 业务层先查重给 400 文案；本索引是并发兜底（同一项目内非空 code 唯一）。
+        Index("uq_cl_project_code", "project_id", "code", unique=True,
+              postgresql_where=text("code IS NOT NULL")),
+    )
+
+
 class CommissioningTemplate(Base):
     """设备调试模板（挂在系统分类树叶子下；每叶可多个）。
 
@@ -292,6 +332,13 @@ class Device(Base):
     model: Mapped[Optional[str]] = mapped_column(String(100), default=None)
     serial_no: Mapped[Optional[str]] = mapped_column(String(100), default=None)
     install_location: Mapped[Optional[str]] = mapped_column(String(200), default=None)  # 默认安装位置
+    # 安装位置树节点（2026-12-16）：可空 FK → commissioning_locations（同项目任意节点，单选）。
+    # 非空时**唯一真源**：展示/打印按实时全路径派生（位置改名跟随），install_location 文本
+    # 仅给旧数据兜底；选定位置后置空旧文本。被设备引用的位置节点禁删（业务层 400 + FK RESTRICT）。
+    location_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("commissioning_locations.id", name="fk_d_location", ondelete="RESTRICT"),
+        default=None, index=True,
+    )
     items: Mapped[list] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )  # 调试项快照 [{name, remark?}]（生成时复制模板 items，此后与模板解耦）

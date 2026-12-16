@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
 from ..commissioning_perm import stage_write_reason
+from ..commissioning_device_fields import sync_device_from_asset
 from ..constants import COMMISSIONING_PASSED, COMMISSIONING_PENDING
 from ..database import get_db
 from ..deps import get_current_user
@@ -81,6 +82,11 @@ async def void_device(
         )
     )
     if open_seg is not None:
+        # 2026-12-16（R-0416）：作废同样关闭在装段 ⇒ 关段前把该件三项固化进设备列
+        #  （在装期间读取是实时派生的；关段后落回设备列，避免信息变回旧值/空白）。
+        asset = await db.get(models.InventoryAsset, open_seg.asset_id)
+        if asset is not None:
+            await sync_device_from_asset(db, dev, asset)
         open_seg.removed_at = func.now()
         open_seg.removed_by = user.id
         open_seg.remove_reason = "设备作废"

@@ -318,6 +318,13 @@ async def delete_node(
         .where(models.CommissioningStage.project_id == node.id))) or 0
     if stg_cnt:
         raise HTTPException(400, "该节点下挂有调试阶段，请先删除或迁移这些阶段")
+    # 位置树（2026-12-16）：表 FK 同款 ON DELETE RESTRICT，先查再删避免撞库 500。
+    # 位置树只允许挂项目根（comm_location._require_project_root），这里按 project_id 全量计数兜底。
+    loc_cnt = (await db.scalar(
+        select(func.count(models.CommissioningLocation.id))
+        .where(models.CommissioningLocation.project_id == node.id))) or 0
+    if loc_cnt:
+        raise HTTPException(400, "该节点下挂有位置树，请先删除这些位置")
 
     pid = node.parent_id
     try:

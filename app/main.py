@@ -59,7 +59,7 @@ from .routers import (
     sup_arrival, sup_collection, sup_contract, sup_import, sup_shipment, sup_transfer,
     pur_arrival, pur_contract, pur_import, pur_payment, pur_signoff, pur_shipment,
     comm_device, comm_node, comm_perm, comm_record, comm_stage, comm_stats, comm_template,
-    comm_asset,
+    comm_location, comm_asset,
     wh_assembly, wh_asset, wh_overlap, wh_reconcile, wh_return, wh_stats,
     # 附件域（R-0338，2026-12-07 拆分；同上「聚合上移」理由：子模块顶部取父模块 helper）
     att_archive, att_bind, att_edit, att_list, att_reclean, att_upload,
@@ -112,7 +112,7 @@ app = FastAPI(
     title="项目助手",
     description="项目助手 —— 面向系统集成商的合同与物资管理平台（C/S 架构，RESTful API，预留微信小程序对接）。"
     "管理供货合同与采购合同，并提供供需匹配与资金流向追溯。",
-    version="1.18.0",
+    version="1.19.0",
     lifespan=lifespan,
     docs_url="/docs" if DOCS_ENABLED else None,
     redoc_url="/redoc" if DOCS_ENABLED else None,
@@ -187,6 +187,7 @@ app.include_router(commissioning.router)
 # 调试域子路由（原 commissioning.py 底部聚合，顺序保持；子路由自带 prefix/tags）
 app.include_router(comm_stage.router)
 app.include_router(comm_node.router)
+app.include_router(comm_location.router)   # 位置树（2026-12-16，挂项目根下的第三棵树）
 app.include_router(comm_template.router)
 app.include_router(comm_device.router)
 # 设备子路由（R-0341）：顺序 = 拆分前文件内注册顺序（档案 → 在册状态 → 阶段进度）
@@ -295,7 +296,7 @@ async def healthz():
             "worker_in_process": health["in_process"],
         },
         "system": "项目助手",
-        "version": "1.18.0",
+        "version": "1.19.0",
     }
 
 

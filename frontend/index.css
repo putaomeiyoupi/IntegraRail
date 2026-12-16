@@ -1115,19 +1115,29 @@ body.ro-contract [data-write]{display:none!important}
 .cs-pickpane    { max-height:280px; border:1px solid var(--line); padding:4px; margin:4px 0 8px }
   /* ↑ 弹窗里的树形单选容器（迁移模板）。⚠️ 不复用 `.u-catpane280`：那个的 margin 是 `4px auto 0`（仅上边距），
      本条是 `4px 0 8px`，下边距差 8px。 */
-.cs-stat-cols   { display:grid; grid-template-columns:repeat(5, minmax(0,1fr)); gap:12px; align-items:stretch }
+.cs-stat-cols   { display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:12px; align-items:stretch }
   /* ↑ 统计报表五栏（项目/分类/状态/阶段/模板；`R-0161` 刀 4 由四栏扩到五栏）。⚠️ 不能复用 `.grid`（那个 gap 是 14px）；
      `minmax(0,1fr)` 的理由见 commissioning.js 内长注释。
      🔴 2026-10-21（`R-0215`）：`align-items:start` → **`stretch`**（= 本仓 `.grid`/`.cols-N` 的默认口径）。
      使用者两连反馈：「项目节点的外框和系统分类的外框一样高」+「两棵树的框都固定在当前系统树这个框那么高」
      —— `start` 下每卡只按自身内容高度排，而各栏内容天然不一（树容器固定高、状态栏无树容器）
-     ⇒ 卡片高矮不齐；`stretch` 后同行五卡恒等高（行高 = 最高卡，与 `.cs-treebox` 固定高配合）。
+     ⇒ 卡片高矮不齐；`stretch` 后同行六卡恒等高（行高 = 最高卡，与 `.cs-treebox` 固定高配合；2026-12-16 位置栏由五栏扩到六栏）。
      ⚠️ 不是「复原某个历史缺陷」：`start` 自建栏起（R-0043 时代）就在，从未有修复记录，就是初始值选型。 */
-.cs-stat-cols .card { display:flex; flex-direction:column }
+.cs-stat-cols .card { display:flex; flex-direction:column; padding:14px 16px; margin-bottom:0 }
+  /* ↑ 2026-12-16（使用者反馈「统计报表页面还是感觉很拥挤」）：
+     ① 六栏一行 → **三列两行**（第一行 项目/分类/位置 三棵树，第二行 状态/阶段/模板），
+        每栏内容宽约翻倍；行内仍由 grid stretch 保证等高等框（不再要求六卡全等高，只要求同行等高）；
+     ② 卡内边距 20px → 14px 16px、去掉 .card 的 margin-bottom（由 grid gap 统一控距）；
+     ③ 树盒 32vh → 26vh（两行布局下控制总高度）。
+     ⚠️ `.cs-stat-cols > .card` 顺序即 DOM 顺序：项目/分类/位置/状态/阶段/模板（勿调换）。 */
+.cs-stat-cols .card button { white-space:nowrap }
+  /* ↑ 2026-12-16（使用者反馈「三个板块按钮排版外观跳变」）：窄栏里按钮文字被压成竖排（全部展/开）——
+     按钮文本一律不换行；三树栏的「取消选点」已移到头部下方恒显行（见 commissioning.js::treeOps），
+     底部恒为两键 ⇒ 选点前后按钮尺寸/行高稳定。 */
   /* ↑ 2026-10-21（`R-0215`）：卡内改纵向 flex —— 按钮行 `u-mta`（margin-top:auto）才能贴卡片底缘。
      ⚠️ **不给** `.cs-treebox` 加 `flex:1`：树是**固定高**（见下），flex 生长会让「被拉高的卡」
      里的树超过固定值 ⇒ 两棵树不再一样高（正是本次要修的场景）。 */
-.cs-treebox     { height:32vh; margin-top:6px; padding:0 3px }
+.cs-treebox     { height:26vh; margin-top:6px; padding:0 3px }
   /* ↑ 统计报表的树容器（项目/分类/阶段/模板四处）。⚠️ 不复用 `.u-treepane`：那个是 34vh + flex:1，且无上边距。
      🔴 2026-10-21（`R-0215`）：`max-height:32vh; min-height:160px` → **固定高 `height:32vh`**
      （使用者：「两棵树固定在这么高」—— 即截图里系统分类树当前的高度：内容溢出时内部滚动，
@@ -1373,6 +1383,10 @@ button.ghost.u-btn-info-ghost { color:var(--brand-ink); border-color:var(--line-
      值照搬（含 `var(--panel,var(--panel))` 那个冗余回退，保持逐字等价）。 */
 .cf-pop          { padding:10px; width:240px }
   /* ↑ 列筛选浮层的内容区 */
+.loc-pick-box    { max-width:560px; width:min(560px,92vw) }
+  /* ↑ 安装位置树选择浮层（commissioning.js::openLocationPicker，2026-12-16）：复用 `.cf-modal` 遮罩 + `.cf-box` 面板，只加宽。 */
+.loc-pick-tree   { margin-top:8px; max-height:min(320px,45vh); overflow:auto; border:1px solid var(--line); border-radius:var(--r-md); padding:6px }
+  /* ↑ 安装位置选择浮层的树滚动区（多顶级根一并展示）。 */
 .cf-val          { flex:1 1 auto; min-width:0 }
   /* ↑ 列筛选值的截断容器（配 `.u-ellip`）。⚠️ **不复用 `.u-flex1min`**：那是 `flex:1`（basis 0%），
      本条原值是 `flex:1 1 auto`（basis auto）—— 视觉等价但**计算值不同**，按「等价迁移」逐字保留。 */

@@ -63,6 +63,8 @@ from .commissioning import (
     _visible_node_ids,
 )
 from .comm_asset import _asset_summary, asset_summary_map
+from .comm_location import install_location_text, location_path_map, location_subtree_ids
+from ..commissioning_device_fields import apply_bound_fields, bound_fields_map
 
 router = APIRouter(prefix="/commissioning", tags=["调试管理"])
 
@@ -74,6 +76,16 @@ async def _host_leaf(db, node_id: int) -> bool:
 
 
 
+async def _resolve_device_location(db, loc_id: int, project_root_id: int) -> models.CommissioningLocation:
+    """校验安装位置节点：存在 + 与设备同项目（位置树只挂项目根，project_id = 项目根 id）。"""
+    loc = await db.get(models.CommissioningLocation, int(loc_id))
+    if loc is None:
+        raise HTTPException(404, "位置不存在")
+    if loc.project_id != project_root_id:
+        raise HTTPException(400, "该位置不属于设备所在项目")
+    return loc
+
+
 async def _device_read(d: models.Device, db) -> schemas.DeviceRead:
     rd = schemas.DeviceRead.model_validate(d)
     if d.template_id is not None:
@@ -81,6 +93,11 @@ async def _device_read(d: models.Device, db) -> schemas.DeviceRead:
         rd.template_name = tpl.name if tpl else None
     # 台账「实物码」列（§7.4）：当前件 / 外部 / 未装三态由 `asset_external` + 本字段共同表达
     rd.asset_summary = await _asset_summary(db, d)
+    # 安装位置（2026-12-16）：已绑定位置树 ⇒ 实时全路径；否则沿用旧文本
+    if d.location_id is not None:
+        rd.install_location = install_location_text(d, await location_path_map(db, [d.location_id]))
+    # 2026-12-16（R-0416）：在装实物码期间，名称/型号/序列号实时取自实物码（唯一真源）
+    apply_bound_fields(rd, (await bound_fields_map(db, [d.id])).get(d.id))
     return rd
 
 
@@ -90,6 +107,7 @@ async def list_devices(
     node_id: Optional[int] = None,
     category_id: Optional[int] = None,
     template_id: Optional[int] = None,
+    location_id: Optional[int] = None,  # 安装位置子树筛选（含子层；2026-12-16）：只出绑定在该位置子树内的设备
     frozen: Optional[int] = None,       # 1=仅冻结 0=仅非冻结 空=全部
     status: Optional[str] = None,       # pending/passed/failed 空=全部
     active_state: Optional[str] = None,  # active|inactive|all 停用位（空=全部，不过滤）
@@ -100,8 +118,8 @@ async def list_devices(
     db: AsyncSession = Depends(get_db),
     user: models.User = Depends(require_any("commissioning:read", "commissioning:report")),
 ):
-    if node_id is None and category_id is None and template_id is None:
-        raise HTTPException(422, "请至少按 节点/分类/模板 之一过滤")
+    if node_id is None and category_id is None and template_id is None and location_id is None:
+        raise HTTPException(422, "请至少按 节点/分类/模板/位置 之一过滤")
     if limit < 1 or limit > 1000:
         raise HTTPException(422, "limit 应在 1..1000 之间")
     if offset < 0:
@@ -139,6 +157,9 @@ async def list_devices(
     if template_id is not None:
         await _get_template(db, template_id)
         stmt = stmt.where(models.Device.template_id == template_id)
+    if location_id is not None:
+        loc_ids = await location_subtree_ids(db, location_id)
+        stmt = stmt.where(models.Device.location_id.in_(loc_ids))
     if frozen is not None:
         stmt = stmt.where(models.Device.is_frozen.is_(bool(frozen)))
     if status is not None:
@@ -191,12 +212,18 @@ async def list_devices(
             rec_counts[did] = cnt
     out = []
     summaries = await asset_summary_map(db, [d.id for d in rows])
+    loc_paths = await location_path_map(db, [d.location_id for d in rows if d.location_id is not None])
+    # 2026-12-16（R-0416）：在装实物码期间名称/型号/序列号实时取自实物码（批量一次查询）
+    bound_fields = await bound_fields_map(db, [d.id for d in rows])
     for d in rows:
         rd = schemas.DeviceRead.model_validate(d)
         if d.template_id in tnames:
             rd.template_name = tnames[d.template_id]
         rd.record_count = rec_counts.get(d.id, 0)
         rd.asset_summary = summaries.get(d.id)
+        if d.location_id is not None:
+            rd.install_location = install_location_text(d, loc_paths)
+        apply_bound_fields(rd, bound_fields.get(d.id))
         out.append(rd)
     return out
 
@@ -221,12 +248,21 @@ async def create_device(
             models.Device.category_id == body.category_id,
             models.Device.code == body.code))) is not None:
         raise HTTPException(400, "该(节点,分类)下已存在相同设备编号")
+    location_id = None
+    if body.location_id is not None:
+        loc = await _resolve_device_location(db, body.location_id, await _project_root_of(db, node.id))
+        if not loc.is_active:
+            raise HTTPException(400, "该位置已停用，不能选作安装位置")
+        location_id = loc.id
     dev = models.Device(
         project_node_id=body.project_node_id,
         category_id=body.category_id,
         template_id=None,  # 手工建档不走模板；批量生成走 /devices/batch（DeviceBatchIn）
         code=body.code, name=body.name, model=body.model,
-        serial_no=body.serial_no, install_location=body.install_location,
+        serial_no=body.serial_no,
+        # 绑定位置树后旧文本清空（展示/打印按 location_id 实时派生）；未绑定沿用旧文本入参
+        install_location=(None if location_id is not None else body.install_location),
+        location_id=location_id,
         status=COMMISSIONING_PENDING, remark=body.remark, created_by=user.id,
     )
     db.add(dev)
@@ -340,6 +376,21 @@ async def update_device(
 ):
     dev = await _get_device(db, device_id)
     await _require_node_write(db, user, dev.project_node_id)
+    # 🔴 2026-12-16（R-0416）：绑定实物码期间，名称/型号/序列号来自实物码（实时派生），
+    #    设备台账**不能反向编辑**这三项；试图改成与实物码不同的值 ⇒ 400（可读文案）。
+    #    未绑定（未装/外部/拆下后）照旧可自由编辑。
+    locked = ("name", "model", "serial_no")
+    if any(f in body.model_fields_set for f in locked):
+        bf = (await bound_fields_map(db, [dev.id])).get(dev.id)
+        if bf:
+            labels = {"name": "名称", "model": "型号", "serial_no": "序列号"}
+            for f in locked:
+                if f in body.model_fields_set and getattr(body, f) != bf.get(f):
+                    raise HTTPException(
+                        400,
+                        f"{labels[f]}来自实物码 {bf.get('asset_code')}，不能反向修改；"
+                        "如需修改请在库存台账维护实物码/物料资料，或先拆下实物码",
+                    )
     if body.name is not None:
         dev.name = body.name
     if body.model is not None:
@@ -348,6 +399,18 @@ async def update_device(
         dev.serial_no = body.serial_no
     if body.install_location is not None:
         dev.install_location = body.install_location
+    # 安装位置树（2026-12-16）：三态 —— 不传=不改；传 null=清除（连旧文本）；传 id=绑定（清旧文本）
+    if "location_id" in body.model_fields_set:
+        if body.location_id is None:
+            dev.location_id = None
+            dev.install_location = None
+        else:
+            loc = await _resolve_device_location(
+                db, body.location_id, await _project_root_of(db, dev.project_node_id))
+            if loc.id != dev.location_id and not loc.is_active:
+                raise HTTPException(400, "该位置已停用，不能选作安装位置")
+            dev.location_id = loc.id
+            dev.install_location = None
     if body.is_active is not None:
         # 🔴 2026-10-10：作废设备的启停**不可达**（不变式 `is_void ⇒ not is_active`）。
         #    这里拦的是**直调 PATCH**（绕过前端按钮）⇒ 不拦就会出现「作废且启用」这种

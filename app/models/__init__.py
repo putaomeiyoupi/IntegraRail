@@ -46,7 +46,7 @@ from .numbering import NumberAllocation, NumberingTemplate, NumberingTemplateAud
 from .printing import PrintBatch, PrintBatchRecord, PrintLog, PrintTemplate
 from .commissioning import (
     CommissioningCategory, CommissioningDeviceAsset, CommissioningDeviceStageState,
-    CommissioningPermissionAudit,
+    CommissioningLocation, CommissioningPermissionAudit,
     CommissioningRecord, CommissioningRecordItem, CommissioningStage, CommissioningStageAudit,
     CommissioningTemplate, CommissioningTemplateMaterial, Device, ProjectNode,
     UserProjectPermission, UserProjectStagePermission,

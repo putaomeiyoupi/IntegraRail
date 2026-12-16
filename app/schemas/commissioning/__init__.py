@@ -7,6 +7,10 @@ from .node import (  # noqa: F401
     CommissioningCategoryUpdate, CommissioningCategoryRead,
 )
 
+from .location import (  # noqa: F401
+    CommissioningLocationCreate, CommissioningLocationUpdate, CommissioningLocationRead,
+)
+
 from .template import (  # noqa: F401
     TemplateItemDef, CommissioningTemplateCreate, SharedTemplateCreate, TemplateCopyIn,
     TemplateBatchCopyIn, TemplateBatchCopyItem, TemplateBatchCopyResult, CommissioningTemplateUpdate,
@@ -55,6 +59,9 @@ __all__ = [
     "CommissioningCategoryCreate",
     "CommissioningCategoryUpdate",
     "CommissioningCategoryRead",
+    "CommissioningLocationCreate",
+    "CommissioningLocationUpdate",
+    "CommissioningLocationRead",
     "TemplateItemDef",
     "CommissioningTemplateCreate",
     "SharedTemplateCreate",

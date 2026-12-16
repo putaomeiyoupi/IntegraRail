@@ -3,14 +3,14 @@
 // 依赖 common.js（window.$ / esc / escA / api / toast / openModal / confirmOverlay / fmt / up）、
 //        auth.js（hasPerm / isAdminUser / currentUser）、http.js（api / apiFile / up）
 // 入口：门户卡片 → App.showCommissioning() → Commissioning.render()
-// 页面：index.html #commissioningView（三个子页签：台账 devices / 模板分类 templates / 统计 stats）
+// 页面：index.html #commissioningView（五个子页签：台账 devices / 模板分类 templates / 位置 locations / 统计 stats / 打印 print）
 //   ⚠️ 原第四个「权限管理 acl」页签已于 2026-09-26 撤除（R-0135 ①）⇒ 迁移到「用户管理 → 资源授权 → 调试管理节点」
 (function (global) {
   'use strict';
 
   const W = 'commissioning:write', R = 'commissioning:read', RP = 'commissioning:report';
   const S = {
-    tab: 'devices',            // devices | templates | stats
+    tab: 'devices',            // devices | templates | locations | stats | print
     nodes: [],                 // 可见项目树（扁平）
     cats: [],                  // 当前项目分类树
     tpls: [],                  // 模板缓存（按需加载）
@@ -32,10 +32,20 @@
     stageSumm: {},             // 台账设备列表：批量阶段摘要 {device_id: {stages:[...], no_stage_hint}}（§12.10.1 点串）
     treeQ: '',                 // 台账左树搜索词
     treeFold: {},              // 台账左树折叠态（{nodeId:true}=折叠）
+    devLocs: [],               // 台账页：当前项目的位置树（扁平；位置筛选用，2026-12-16）
+    devLocId: null,            // 台账页：位置筛选选点（null=不限；子树语义）
+    devLocFold: {},            // 台账页：位置树折叠态
+    devLocQ: '',               // 台账页：位置树搜索词
     // ⚠️ 2026-10-09：`S.users` 字段已删（它**只为**「调试人（内部账号）」下拉服务）。
     catFold: {},               // 模板页分类树折叠态
     catQ: '',                  // 模板页分类树搜索词
     catTreeH: null,            // 模板页分类树盒高 px（= 全展开自然高、封顶 520；折叠/搜索不改盒高 ⇒ 右栏不跳变）
+    // 位置树（2026-12-16）：挂在项目根下的第三棵树；每项目一棵，一期不绑设备/模板
+    locProjectId: null,        // 位置页选中的项目根 id（null=未选，必选后才加载）
+    locs: [],                  // 当前项目位置树（扁平）
+    locSel: null,              // 选中的位置节点 id
+    locFold: {},               // 位置树折叠态
+    locQ: '',                  // 位置树搜索词
     stats: [],                 // 统计结果缓存
     statsNodeId: null,         // 统计：项目树选点（🔴 R-0219 起**必选**，null=未选 ⇒ 不出结果；
                              //    选中即整棵子树汇总，恒传 rollup=1 ⇒ 只出该节点一行）
@@ -61,6 +71,10 @@
     statsTreeQ: '',            // 统计页项目树搜索词
     statsCatFold: {},          // 统计页分类树折叠
     statsCatQ: '',             // 统计页分类树搜索词
+    statsLocs: [],             // 统计页：当前项目位置树（扁平；位置筛选/分组维，2026-12-16）
+    statsLocId: null,          // 统计页：位置选点（null=不限；非空=按位置子树筛选 + 按具体位置分行）
+    statsLocFold: {},          // 统计页位置树折叠
+    statsLocQ: '',             // 统计页位置树搜索词
   };
 
   function canWrite() { return hasPerm(W); }
@@ -204,6 +218,16 @@
     const list = await api('/commissioning/categories?project_id=' + projectId);
     S.cats = Array.isArray(list) ? list : [];
   }
+  async function loadDevLocs(projectId) {
+    try {
+      const list = await api('/commissioning/locations?project_id=' + projectId);
+      S.devLocs = Array.isArray(list) ? list : [];
+    } catch (e) { S.devLocs = []; }
+  }
+  async function loadLocs(projectId) {
+    const list = await api('/commissioning/locations?project_id=' + projectId);
+    S.locs = Array.isArray(list) ? list : [];
+  }
   async function loadTpls(catId) {
     const list = await api('/commissioning/templates' + (catId ? '?category_id=' + catId : ''));
     S.tpls = Array.isArray(list) ? list : [];
@@ -220,6 +244,7 @@
     const tabs = [
       ['devices', '调试台账', true],
       ['templates', '模板与分类', true],
+      ['locations', '位置', true],
       ['stats', '统计报表', hasPerm(RP) || adm],
       // 打印：放在统计报表右侧（使用者 2026-10-19 定）。页签本身不额外设码 ——
       // 记录打印只需 read；报告在模块内按 commissioning:report 禁用「调试报告」。
@@ -239,6 +264,7 @@
     if (!main) return;
     if (tab === 'devices') return renderDevices(main);
     if (tab === 'templates') return renderTemplates(main);
+    if (tab === 'locations') return renderLocations(main);
     if (tab === 'stats') return renderStats(main);
     if (tab === 'print') {
       // 打印模块按需加载（不进首屏包）。失败必须**可见提示**，不能白屏。
@@ -284,6 +310,8 @@
     const proj = S.nodes.find(x => x.id === S.projectId) || roots_[0];
     if (proj) S.projectId = proj.id;
     await ensureCats();
+    await loadDevLocs(S.projectId);
+    if (S.devLocId != null && !S.devLocs.some(l => l.id === S.devLocId)) S.devLocId = null;
 
     // 🔴 2026-10-10：下面整块 `main.innerHTML` 会**销毁并重建** `#cs_tree`（新元素）⇒
     //    滚动位置归零。切项目（`treePick` 的 `switchProj` 分支）、切页签、点"刷新"都会走这里
@@ -311,14 +339,16 @@
       '<div class="muted u-fs11 u-mt6">点节点名 = 按该子树筛选（含子层）。' +
       (canWrite() ? '「＋子 / 改名 / 删」维护树结构。' : '') + '</div>' +
       '</div>' +
-      // —— 右：系统分类树（树形选择筛选设备）——
+      // —— 中：系统分类树（树形选择筛选设备）——
       devCatTreeHtml() +
+      // —— 右：位置树（树形选择筛选设备，2026-12-16）——
+      devLocTreeHtml() +
       '</div>' +
-      // ===== 下半部：设备列表（由上面两棵树筛选）=====
+      // ===== 下半部：设备列表（由上面三棵树筛选）=====
       '<div class="u-mt14">' +
       '<div class="d-flex u-g8 u-aic u-fww u-mb8">' +
       '<span class="sec-title u-m0">调试台账 · 设备列表</span>' +
-      '<span class="muted u-fs12">' + esc(scopeLabel()) + '</span>' +
+      '<span class="muted u-fs12" id="cs_scope_label">' + esc(scopeLabel()) + '</span>' +
       '<span class="fx1"></span>' +
       (canWrite() ? '<button class="sm" data-act="Commissioning.openBatch">批量生成设备</button>' : '') +
       (canWrite() ? '<button class="sm ghost" data-act="Commissioning.openManual">手工建档</button>' : '') +
@@ -337,13 +367,22 @@
       if (t) t.scrollTop = _keepTreeTop;
     }
     renderDevCatTree();
-    // 两棵树盒高一次测到位（= 全展开高度）⇒ 之后折叠/展开/搜索只换盒内行、不改盒高
+    renderDevLocTree();
+    // 三棵树盒高一次测到位（= 全展开高度）⇒ 之后折叠/展开/搜索只换盒内行、不改盒高
     // ⇒ 左卡片不随树高塌/涨，整行（含右栏）与下方设备列表不跳变（见 fixTreeBoxHeight）。
     projTreeFixHeight();
     devCatTreeFixHeight();
+    devLocTreeFixHeight();
     await refreshDevices();
   }
 
+  /** 列表刷新时同步「范围说明 + 筛选栏（chip/下拉）」——否则选树后 chip 与范围文字滞留旧值。 */
+  function refreshDevFilterMeta() {
+    const sc = document.getElementById('cs_scope_label');
+    if (sc) sc.textContent = scopeLabel();
+    const fb = document.getElementById('cs_filter_bar');
+    if (fb) fb.outerHTML = filterBarHtml();
+  }
   /** 右栏标题旁的当前筛选范围说明。 */
   function scopeLabel() {
     const parts = [];
@@ -360,6 +399,10 @@
     } else {
       parts.push('全部分类');
     }
+    if (S.devLocId != null) {
+      const l = S.devLocs.find(x => x.id === S.devLocId);
+      parts.push('位置：' + (l ? _locPickPath(S.devLocs, l.id) : ('#' + S.devLocId)) + '（含子层）');
+    }
     return parts.filter(Boolean).join(' · ');
   }
 
@@ -368,14 +411,18 @@
       ? '<span class="pill clearable" ' +
         'title="清除分类筛选" data-act="Commissioning.devCatClear">分类：' + esc(catPath(S.catId)) + ' ✕</span>'
       : '';
-    return '<div class="d-flex u-g8 u-aic u-fww u-mb8">' +
+    const locChip = S.devLocId != null
+      ? '<span class="pill clearable" ' +
+        'title="清除位置筛选" data-act="Commissioning.devLocClear">位置：' + esc(_locPickPath(S.devLocs, S.devLocId)) + ' ✕</span>'
+      : '';
+    return '<div class="d-flex u-g8 u-aic u-fww u-mb8" id="cs_filter_bar">' +
       // 左：分类 chip + 状态筛选
       // 🔴 2026-10-10：四个下拉统一加 `u-wauto u-fx0a`（按内容宽度 + 不参与 flex 收缩）。
       //    根因：全局 `input,select{width:100%}`（index.css:183）在 flex 行里**默认会被压窄**
       //    ⇒ 选项文字被裁（使用者截图：「启用停用：全」/「在册作废：全」，尾部「部」看不见）。
       //    `u-wauto`(width:auto) + `u-fx0a`(flex:0 0 auto) 两者缺一不可：只给 width:auto 仍会被
       //    flex 收缩压回去，只给 flex:0 0 auto 则 width:100% 仍让基线取满宽。
-      '<div class="d-flex u-g8 u-aic">' + catChip +
+      '<div class="d-flex u-g8 u-aic">' + catChip + locChip +
       '<select class="u-wauto u-fx0a" name="cs_status" aria-label="调试状态" data-act="Commissioning.setStatus" data-ev="change" data-args="[&quot;$value&quot;]">' +
       '<option value="">全部状态</option>' +
       '<option value="pending"' + (S.status === 'pending' ? ' selected' : '') + '>待调试</option>' +
@@ -488,7 +535,11 @@
     S.nodeId = isRootNode(n) ? null : nid;
     S.devSel = {};
     S.devPage = 1; // 切节点 = 换数据集，页码必须回第 1 页
-    if (switchProj) { S.catId = null; S.cats = []; await renderDevices($('#cs_main')); }
+    if (switchProj) {
+      S.catId = null; S.cats = [];
+      S.devLocId = null; S.devLocs = []; S.devLocFold = {}; S.devLocQ = '';
+      await renderDevices($('#cs_main'));
+    }
     else { renderTreeNodeRows(); await refreshDevices(); }
   }
   function isRootNode(n) { return n.parent_id == null; }
@@ -507,6 +558,7 @@
     if (S.nodeId != null) q.push('node_id=' + S.nodeId + '&include_subtree=true');
     else if (S.projectId) q.push('node_id=' + S.projectId + '&include_subtree=true');
     if (S.catId) q.push('category_id=' + S.catId);
+    if (S.devLocId != null) q.push('location_id=' + S.devLocId);   // 位置子树筛选（2026-12-16）
     if (S.frozen !== '') q.push('frozen=' + S.frozen);
     if (S.status) q.push('status=' + S.status);
     // 🔴 2026-10-10：两个正交筛选进查询串（列表与点串共用 ⇒ 天然对齐）。
@@ -537,6 +589,7 @@
       S.stageSumm = {};
       (Array.isArray(summ) ? summ : []).forEach(it => { S.stageSumm[it.device_id] = it; });
       renderDevTable(el);
+      refreshDevFilterMeta();   // 范围说明 + 分类/位置 chip 同步（2026-12-16）
       // R-0351：列表刷新后同步「冻结迁移…」按钮的台数与禁用态。
       // ⚠️ 刻意不 await：计数是旁路信息，不能拖慢列表首屏；它自带 catch，不会冒泡。
       syncRelocateBtn();
@@ -1066,7 +1119,7 @@
       '<label for="cs_m_code">设备编号（同(节点,分类)下唯一）</label><input id="cs_m_code" placeholder="如 FW-001" />' +
       '<label for="cs_m_name">名称</label><input id="cs_m_name" />' +
       '<div class="grid cols-2"><div><label for="cs_m_model">型号</label><input id="cs_m_model" /></div><div><label for="cs_m_serial">序列号</label><input id="cs_m_serial" /></div></div>' +
-      '<label for="cs_m_loc">安装位置</label><input id="cs_m_loc" placeholder="默认无，可在调试提交时填写" />' +
+      '<label for="cs_m_loc">安装位置</label><div class="combo"><input id="cs_m_loc" class="combo-input u-cp" readonly placeholder="点击选择位置（可空）" autocomplete="off" title="点击选择该项目位置树中的位置（单选任意节点）" data-act="Commissioning.pickManualLoc" /></div>' +
       '<label for="cs_m_remark">备注</label><textarea id="cs_m_remark"></textarea>' +
       // 🔴 2026-10-23：调试指南（PDF，可选）—— 建档成功后一次请求挂到这台设备。
       '<div class="fw600 u-mt8 u-cmuted u-fs12">调试指南（PDF，可选）</div>' +
@@ -1082,6 +1135,12 @@
       '<div class="d-flex u-row-end u-gap10">' +
       '<button class="ghost sm" data-act="closeModal">取消</button>' +
       '<button class="sm" data-act="Commissioning.submitManual">保存</button></div>', '680px');
+    // 换项目树节点 ⇒ 之前选的位置可能不属于新项目，清掉重选
+    const mNodeSel = $('#cs_m_node');
+    if (mNodeSel) mNodeSel.addEventListener('change', () => {
+      const inp = $('#cs_m_loc');
+      if (inp) { inp.value = ''; inp.dataset.locId = ''; }
+    });
     await _fillGuidePool('cs_m_guide_pool');
   }
   async function submitManual() {
@@ -1092,9 +1151,11 @@
       name: $('#cs_m_name').value.trim() || null,
       model: $('#cs_m_model').value.trim() || null,
       serial_no: $('#cs_m_serial').value.trim() || null,
-      install_location: $('#cs_m_loc').value.trim() || null,
       remark: $('#cs_m_remark').value.trim() || null,
     };
+    // 安装位置（2026-12-16）：点选了位置树节点才提交 location_id；未选 = 不绑位置（可后补）
+    const mLocInp = $('#cs_m_loc');
+    if (mLocInp && mLocInp.dataset.locId) body.location_id = +mLocInp.dataset.locId;
     if (!body.project_node_id) { _manualErr('请选择项目树叶子节点'); return; }
     if (!body.category_id) { _manualErr('请选择系统分类（叶子）'); return; }
     if (!body.code) { _manualErr('请填写设备编号'); return; }
@@ -1256,12 +1317,27 @@
   }
   function openDeviceEdit(did) {
     const d = (S.devs || []).find(x => x.id === did); if (!d) return;
+    // 2026-12-16（R-0416）：已绑定实物码（存在在装段）时，名称/型号/序列号唯一真源 = 实物码，
+    //   弹窗只读（disabled，灰显）+ 顶部来源说明；后端 PATCH 同样拦截反向修改。
+    //   未绑定（未装/外部/拆下后）三项照旧可编辑。
+    const boundCode = (d.asset_summary && d.asset_summary.asset_code) || '';
+    const ro = boundCode ? ' disabled title="来自实物码 ' + escAttr(boundCode) + '（只读）"' : '';
+    const boundNote = boundCode
+      ? '<div class="muted u-para">实物码：' + esc(boundCode) + '（已绑定）—— 名称/型号/序列号取自实物码，不能在这里反向修改；' +
+        '如需修改请在库存台账维护实物码/物料资料，或先拆下实物码。</div>'
+      : '';
     openModal('<h3>编辑设备台账</h3>' +
       '<div class="muted u-para">编号：' + esc(d.code) + '（宿主/编号不可直接修改；冻结迁移请用「迁移」）</div>' +
-      '<label>名称</label><input id="cs_d_name" value="' + escAttr(d.name) + '" />' +
-      '<div class="grid cols-2"><div><label>型号</label><input id="cs_d_model" value="' + escAttr(d.model) + '" /></div>' +
-      '<div><label>序列号</label><input id="cs_d_serial" value="' + escAttr(d.serial_no) + '" /></div></div>' +
-      '<label>安装位置</label><input id="cs_d_loc" value="' + escAttr(d.install_location) + '" />' +
+      boundNote +
+      '<label>名称</label><input id="cs_d_name" value="' + escAttr(d.name) + '"' + ro + ' />' +
+      '<div class="grid cols-2"><div><label>型号</label><input id="cs_d_model" value="' + escAttr(d.model) + '"' + ro + ' /></div>' +
+      '<div><label>序列号</label><input id="cs_d_serial" value="' + escAttr(d.serial_no) + '"' + ro + ' /></div></div>' +
+      '<label for="cs_d_loc">安装位置</label>' +
+      '<div class="combo"><input id="cs_d_loc" class="combo-input u-cp" readonly value="' + escAttr(d.install_location || '') + '"' +
+      ' placeholder="点击选择位置" autocomplete="off" title="点击选择当前项目位置树中的位置（单选任意节点）"' +
+      ' data-act="Commissioning.pickDeviceLoc" data-args="' + escA(JSON.stringify([did])) + '"' +
+      ' data-loc-id="' + (d.location_id != null ? d.location_id : '') + '" /></div>' +
+      '<div class="muted u-fs11 u-mt4">点击选择当前项目位置树中的任意节点（单选；停用位置不可选）</div>' +
       '<div class="grid cols-2"><div><label>启用</label><select id="cs_d_active"><option value="true"' + (d.is_active ? ' selected' : '') + '>启用</option>' +
       '<option value="false"' + (d.is_active ? '' : ' selected') + '>停用</option></select></div></div>' +
       '<label>备注</label><textarea id="cs_d_remark">' + esc(d.remark || '') + '</textarea>' +
@@ -1270,14 +1346,25 @@
       '<button class="sm" data-act="Commissioning.submitDeviceEdit" data-args="' + escA(JSON.stringify([did])) + '">保存</button></div>');
   }
   async function submitDeviceEdit(did) {
+    const cur = (S.devs || []).find(x => x.id === did) || {};
+    const bound = !!(cur.asset_summary && cur.asset_summary.asset_code);
     const body = {
-      name: $('#cs_d_name').value.trim() || null,
-      model: $('#cs_d_model').value.trim() || null,
-      serial_no: $('#cs_d_serial').value.trim() || null,
-      install_location: $('#cs_d_loc').value.trim() || null,
       is_active: $('#cs_d_active').value === 'true',
       remark: $('#cs_d_remark').value.trim() || null,
     };
+    // 2026-12-16（R-0416）：绑定实物码期间三项来自实物码（只读），不随 PATCH 提交；
+    //   避免把原值原样发回去碰「与派生值不同」判定。未绑定照旧提交。
+    if (!bound) {
+      body.name = $('#cs_d_name').value.trim() || null;
+      body.model = $('#cs_d_model').value.trim() || null;
+      body.serial_no = $('#cs_d_serial').value.trim() || null;
+    }
+    // 安装位置（2026-12-16）：只有本次弹窗里点选/清除过才提交 location_id（三态：id / null）；
+    // 没动过则不传 ⇒ 旧文本或原绑定保持不变（避免点开弹窗保存名字就把旧手填位置冲掉）。
+    const locInp = $('#cs_d_loc');
+    if (locInp && locInp.dataset.touched === '1') {
+      body.location_id = locInp.dataset.locId ? +locInp.dataset.locId : null;
+    }
     try {
       await api('/commissioning/devices/' + did, { method: 'PATCH', body: JSON.stringify(body) });
       toast('已保存', true); closeModal();
@@ -2986,6 +3073,75 @@
     renderDevCatTree();
     await refreshDevices();
   }
+  // ---- 台账页：位置树（树形选择，用于按位置子树筛选设备；2026-12-16）----
+  function devLocTreeHtml() {
+    return '<div class="lb-col-tree u-col1">' +
+      '<div class="d-flex u-g8 u-aic u-fww u-mb8">' +
+      '<b class="u-fs14">位置</b>' +
+      '<span class="muted u-fs12">点名=按位置子树筛设备</span>' +
+      '<span class="fx1"></span>' +
+      '<button class="ghost sm" data-act="Commissioning.devLocFoldAll" data-args="[false]">全部展开</button>' +
+      '<button class="ghost sm" data-act="Commissioning.devLocFoldAll" data-args="[true]">全部折叠</button>' +
+      '</div>' +
+      '<input type="search" id="cs_dev_loc_q" class="libtag-q u-w100" placeholder="搜索位置…"' +
+      ' data-act="Commissioning.devLocSearch" data-ev="input" data-args="[&quot;$value&quot;]" value="' + escAttr(S.devLocQ) + '">' +
+      '<div id="cs_dev_loc_tree" class="u-mt6 u-oa u-treepane"></div>' +
+      '<div class="muted u-fs11 u-mt6">点位置名 = 选中并按该位置（含子层）筛选设备（再点一次取消）；位置维护在「位置」页签。</div>' +
+      '</div>';
+  }
+  function buildDevLocTreeRows(foldMap, qRaw) {
+    const fold = foldMap || S.devLocFold;
+    const q = ((qRaw == null ? S.devLocQ : qRaw) || '').trim();
+    const rows = csRowsOf(S.devLocs, fold, q).map(row => {
+      const n = row.n;
+      return csRowHtml(row, {
+        q: q, sel: S.devLocId === n.id, folded: !!fold[n.id],
+        tri: 'Commissioning.devLocToggle', onName: 'Commissioning.devLocPick',
+        title: _locPickPath(S.devLocs, n.id) + (n.is_active ? '' : '（已停用）'),
+        flag: n2 => (n2.parent_id == null) ? '<span class="libtag-flag">顶级</span>' : '',
+        nameExtra: n2 => {
+          const b = [];
+          if (!n2.is_active) b.push('<span class="libtag-flag">停用</span>');
+          if (n2.code) b.push('<span class="libtag-flag">' + esc(n2.code) + '</span>');
+          return b.length ? ' ' + b.join(' ') : '';
+        },
+        actions: () => '',
+      });
+    }).join('');
+    return rows || '<div class="muted u-p12">' + (q ? '无匹配位置'
+      : (S.devLocs.length ? '暂无位置' : '该项目暂无位置（可在「位置」页签创建）')) + '</div>';
+  }
+  function renderDevLocTree() {
+    const el = $('#cs_dev_loc_tree'); if (el) window.Tree.rowsInto(el, buildDevLocTreeRows());
+  }
+  function devLocTreeFixHeight() {
+    const el = $('#cs_dev_loc_tree'); if (!el) return;
+    fixTreeBoxHeight(el, buildDevLocTreeRows({}, ''), Math.round(window.innerHeight * 0.34), 160);
+  }
+  async function devLocPick(lid) {
+    S.devLocId = (S.devLocId === lid) ? null : lid;   // 再点一次取消
+    renderDevLocTree();
+    await refreshDevices();
+  }
+  function devLocToggle(lid) {
+    if (S.devLocFold[lid]) delete S.devLocFold[lid]; else S.devLocFold[lid] = true;
+    renderDevLocTree();
+  }
+  function devLocSearch(v) {
+    S.devLocQ = (v || '').trim();
+    renderDevLocTree();
+  }
+  function devLocFoldAll(collapse) {
+    const kids = {};
+    S.devLocs.forEach(l => { if (l.parent_id != null) (kids[l.parent_id] = kids[l.parent_id] || []).push(l); });
+    S.devLocs.forEach(l => { if (kids[l.id]) { if (collapse) S.devLocFold[l.id] = true; else delete S.devLocFold[l.id]; } });
+    renderDevLocTree();
+  }
+  async function devLocClear() {
+    S.devLocId = null;
+    renderDevLocTree();
+    await refreshDevices();
+  }
   function devCatToggle(cid) {
     if (S.catFold[cid]) delete S.catFold[cid]; else S.catFold[cid] = true;
     renderDevCatTree();
@@ -3093,6 +3249,407 @@
       toast('已删除', true);
       if (S.tplCatId === cid) S.tplCatId = null;
       await afterCatMutation();
+    } catch (e) { toast(e.message); }
+  }
+
+  // ================= 安装位置选择浮层（2026-12-16：设备编辑 / 手工建档共用） =================
+  // 点「安装位置」输入框 → 弹出当前项目的位置树（含**全部顶级根**，一个项目可有多个顶级
+  // 位置根/多棵位置树；同系统分类树），可任选任意节点但只能单选一个。
+  // 返回 Promise：{id, path} 选中 | {cleared:true} 清除 | null 取消。
+  let _locPickCtl = null;
+  function _locPickPath(list, lid) {
+    const byId = new Map((list || []).map(x => [x.id, x]));
+    const l = byId.get(lid);
+    if (!l) return '#' + lid;
+    const chain = [l.name];
+    let cur = l, guard = 0;
+    while (cur && cur.parent_id != null && guard < 100) {
+      const p = byId.get(cur.parent_id);
+      if (!p) break;
+      chain.unshift(p.name);
+      cur = p;
+      guard++;
+    }
+    return chain.join(' / ');
+  }
+  function _locPickRowsHtml(list, selectedId, qRaw) {
+    const q = (qRaw || '').trim();
+    const rows = window.Tree.rowsOf(list, {
+      sort: (a, b) => (a.sort_order || 0) - (b.sort_order || 0) || a.id - b.id,
+      folded: () => false,
+      q: q
+    });
+    if (!rows.length) {
+      return '<div class="muted u-p12">' +
+        (q ? '无匹配位置' : '该项目还没有位置节点，请先到「位置」页签创建。') + '</div>';
+    }
+    return rows.map(row => {
+      const n = row.n;
+      const sel = n.id === selectedId;
+      return '<div class="libtag-row tall wrap' + (sel ? ' sel' : '') + '" data-lvl="' + (row.d + 1) + '"' +
+        ' data-loc-id="' + n.id + '" data-locpick="pick" title="' + escAttr(_locPickPath(list, n.id)) + '">' +
+        '<span class="libtag-blank"></span>' +
+        window.Tree.dot(row.hasKids, row.hasKids ? '分支位置' : '叶子位置') +
+        '<span class="libtag-namewrap fx1 d-flex u-aic u-g6 u-minw0">' +
+        '<span class="libtag-name u-cp"><span class="libtag-name-txt">' + esc(n.name) + '</span></span></span>' +
+        (n.is_active ? '' : '<span class="libtag-flag">停用</span>') +
+        (n.code ? '<span class="libtag-flag">' + esc(n.code) + '</span>' : '') +
+        (n.node_type ? '<span class="libtag-flag">' + esc(n.node_type) + '</span>' : '') +
+        '</div>';
+    }).join('');
+  }
+  async function openLocationPicker(projectRootId, selectedId) {
+    if (projectRootId == null) { toast('无法确定设备所属项目'); return null; }
+    let list;
+    try {
+      list = await api('/commissioning/locations?project_id=' + projectRootId);
+    } catch (e) { toast(e.message); return null; }
+    list = Array.isArray(list) ? list : [];
+    if (_locPickCtl) _locPickCtl.finish(null);   // 单例：同时只允许一个选择浮层
+    return new Promise(resolve => {
+      const el = document.createElement('dialog');
+      el.className = 'cf-modal';
+      el.setAttribute('data-testid', 'loc-pick-overlay');
+      el.innerHTML =
+        '<div class="cf-box loc-pick-box">' +
+        '<div class="d-flex u-g8 u-aic u-fww u-mb6"><b class="u-fs14">选择安装位置</b>' +
+        '<span class="muted u-fs12">当前项目的位置树（可任选一个节点，单选）</span></div>' +
+        '<input type="search" id="cs_locpick_q" class="libtag-q u-w100" placeholder="搜索位置…" autocomplete="off" />' +
+        '<div id="cs_locpick_tree" class="loc-pick-tree"></div>' +
+        '<div class="d-flex u-g8 u-aic u-mt10">' +
+        '<button class="ghost sm" data-locpick="clear" type="button">清除位置</button>' +
+        '<span class="fx1"></span>' +
+        '<button class="ghost sm" data-locpick="cancel" type="button">取消</button></div></div>';
+      const treeEl = el.querySelector('#cs_locpick_tree');
+      const qEl = el.querySelector('#cs_locpick_q');
+      const paint = () => window.Tree.rowsInto(treeEl, _locPickRowsHtml(list, selectedId, qEl.value));
+      let done = false;
+      const finish = v => {
+        if (done) return;
+        done = true;
+        if (typeof el.close === 'function' && el.open) el.close(); else el.removeAttribute('open');
+        el.remove();
+        if (_locPickCtl && _locPickCtl.el === el) _locPickCtl = null;
+        resolve(v);
+      };
+      el.addEventListener('close', () => { if (!done) finish(null); });
+      el.addEventListener('click', e => {
+        const t = e.target;
+        const act = t && t.closest ? t.closest('[data-locpick]') : null;
+        if (!act) return;
+        const kind = act.getAttribute('data-locpick');
+        if (kind === 'cancel') { finish(null); return; }
+        if (kind === 'clear') { finish({ cleared: true }); return; }
+        if (kind === 'pick') {
+          const row = act.closest('[data-loc-id]');
+          const id = row ? +row.getAttribute('data-loc-id') : null;
+          const l = list.find(x => x.id === id);
+          if (!l) return;
+          if (!l.is_active) { toast('该位置已停用，不能选作安装位置'); return; }
+          finish({ id: l.id, path: _locPickPath(list, l.id) });
+        }
+      });
+      qEl.addEventListener('input', paint);
+      document.body.appendChild(el);
+      if (typeof el.showModal === 'function') el.showModal(); else el.setAttribute('open', '');
+      _locPickCtl = { el, finish };
+      paint();
+      qEl.focus();
+    });
+  }
+  /** 编辑设备台账：点击安装位置输入框 → 选当前设备所属项目的位置树节点（单选任意节点）。 */
+  async function pickDeviceLoc(did) {
+    const d = (S.devs || []).find(x => x.id === did);
+    const inp = $('#cs_d_loc');
+    if (!d || !inp) return;
+    const rootId = rootOf(d.project_node_id);
+    if (rootId == null) { toast('无法确定该设备所属项目'); return; }
+    const curId = inp.dataset.locId ? +inp.dataset.locId : null;
+    const res = await openLocationPicker(rootId, curId);
+    if (!res) return;
+    if (res.cleared) {
+      inp.value = ''; inp.dataset.locId = ''; inp.dataset.touched = '1';
+    } else {
+      inp.value = res.path || ''; inp.dataset.locId = String(res.id); inp.dataset.touched = '1';
+    }
+  }
+  /** 手工建档设备：按所选项目树叶子节点所属项目弹位置树。 */
+  async function pickManualLoc() {
+    const nodeSel = $('#cs_m_node');
+    const inp = $('#cs_m_loc');
+    if (!inp) return;
+    const nid = nodeSel ? +nodeSel.value : null;
+    if (!nid) { toast('请先选择项目树叶子节点'); return; }
+    const rootId = rootOf(nid);
+    if (rootId == null) { toast('无法确定所选节点所属项目'); return; }
+    const curId = inp.dataset.locId ? +inp.dataset.locId : null;
+    const res = await openLocationPicker(rootId, curId);
+    if (!res) return;
+    if (res.cleared) { inp.value = ''; inp.dataset.locId = ''; }
+    else { inp.value = res.path || ''; inp.dataset.locId = String(res.id); }
+  }
+
+  // ================= 位置树（2026-12-16 新增：挂项目根下的第三棵树） =================
+  /** 位置页：先选项目根（必选，未选不请求），再展示/维护该项目的位置树。
+   *  布局与「模板与分类」页同款（左树右卡片）；行渲染复用 csRowsOf / csRowHtml。 */
+  async function renderLocations(main) {
+    try {
+      await loadNodes();
+    } catch (e) {
+      main.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+      return;
+    }
+    const roots_ = roots();
+    if (S.locProjectId != null && !roots_.some(r => r.id === S.locProjectId)) S.locProjectId = null;
+    if (S.locProjectId != null) {
+      try {
+        await loadLocs(S.locProjectId);
+      } catch (e) {
+        main.innerHTML = '<p class="err">' + esc(e.message) + '</p>';
+        return;
+      }
+      if (S.locSel != null && !S.locs.some(l => l.id === S.locSel)) S.locSel = null;
+    } else {
+      S.locs = []; S.locSel = null;
+    }
+    main.innerHTML =
+      '<div class="d-flex u-g8 u-aic u-fww u-mb10">' +
+      '<span class="sec-title u-m0">位置</span>' +
+      '<label class="muted u-fs12" for="cs_loc_project">项目</label>' +
+      '<select id="cs_loc_project" data-act="Commissioning.pickLocProject" data-ev="change" data-args="[&quot;$value&quot;]">' +
+      '<option value="">请选择项目</option>' +
+      roots().map(r => '<option value="' + r.id + '"' + (S.locProjectId === r.id ? ' selected' : '') + '>' + escAttr(r.name) + '</option>').join('') +
+      '</select>' +
+      (S.locProjectId != null && canWrite()
+        ? '<button class="sm" data-act="Commissioning.openLocModal" data-args="[null]">＋ 顶级位置</button>' : '') +
+      '<span class="fx1"></span>' +
+      '<button class="sm ghost" data-act="Commissioning.renderLocations" data-args="[&quot;$qs:#cs_main&quot;]">刷新</button></div>' +
+      (S.locProjectId == null
+        ? '<div class="card"><div class="muted u-p12">请先选择一个项目（项目树根），再维护该项目的位置树。</div></div>'
+        : '<div class="grid aside u-aside380x460">' +
+          locTreePanelHtml() +
+          '<div class="card" id="cs_loc_detail">' + locDetailHtml() + '</div></div>');
+    window.Tree.applyIndent(main);
+    locTreeFixHeight();
+  }
+  function pickLocProject(id) {
+    S.locProjectId = id ? +id : null;
+    S.locSel = null; S.locs = []; S.locFold = {}; S.locQ = '';
+    renderLocations($('#cs_main'));
+  }
+  async function reloadLocations() {
+    if (S.locProjectId != null) await loadLocs(S.locProjectId);
+    await renderLocations($('#cs_main'));
+  }
+  function locPath(lid) {
+    const l = S.locs.find(x => x.id === lid);
+    if (!l) return '#' + lid;
+    const chain = [l.name];
+    let cur = l, guard = 0;
+    while (cur && cur.parent_id != null && guard < 20) {
+      const p = S.locs.find(x => x.id === cur.parent_id);
+      if (!p) break;
+      chain.unshift(p.name);
+      cur = p;
+      guard++;
+    }
+    return chain.join(' / ');
+  }
+  function locTreePanelHtml() {
+    return '<div class="card">' +
+      '<div class="d-flex u-g8 u-aic u-fww u-mb6">' +
+      '<b class="u-fs14">位置树</b>' +
+      '<span class="muted u-fs12">记录项目位置信息</span>' +
+      '<span class="fx1"></span>' +
+      '<button class="ghost sm" data-act="Commissioning.locFoldAll" data-args="[false]">全部展开</button>' +
+      '<button class="ghost sm" data-act="Commissioning.locFoldAll" data-args="[true]">全部折叠</button>' +
+      '</div>' +
+      '<input type="search" id="cs_loc_q" class="libtag-q u-w100" placeholder="搜索位置…" value="' + escAttr(S.locQ) + '"' +
+      ' data-act="Commissioning.locSearch" data-ev="input" data-args="[&quot;$value&quot;]">' +
+      '<div id="cs_loc_tree" class="u-mt6 u-be u-r8 u-p6 u-mh520 u-oa">' + buildLocTreeRows() + '</div>' +
+      '<div class="muted u-fs11 u-mt6">点位置名 = 查看详情；' +
+      (canWrite()
+        ? '「＋子 / 编辑 / 删」维护位置树；含子位置时「删」置灰。'
+        : '当前账号为只读。') + '</div>' +
+      '</div>';
+  }
+  function buildLocTreeRows(foldMap, qRaw) {
+    const fold = foldMap || S.locFold;
+    const q = ((qRaw == null ? S.locQ : qRaw) || '').trim();
+    const rows = csRowsOf(S.locs, fold, q).map(row => {
+      const n = row.n;
+      const isSel = S.locSel === n.id;
+      return csRowHtml(row, {
+        q: q, sel: isSel, folded: !!fold[n.id],
+        tri: 'Commissioning.locToggle', onName: 'Commissioning.locNameClick',
+        title: locPath(n.id) + '　编码 ' + (n.code || '—') + '；类型 ' + (n.node_type || '—') +
+               (n.is_active ? '' : '；已停用'),
+        flag: n => (n.parent_id == null) ? '<span class="libtag-flag">顶级</span>' : '',
+        nameExtra: n => {
+          const b = [];
+          if (n.code) b.push('<span class="libtag-flag" title="位置编码">' + esc(n.code) + '</span>');
+          if (!n.is_active) b.push('<span class="libtag-flag" title="已停用：不能在其下新增子位置">停用</span>');
+          return b.length ? ' ' + b.join(' ') : '';
+        },
+        actions: n => canWrite()
+          ? (n.is_active
+              ? '<button class="ghost sm u-p2x8" title="在「' + escAttr(n.name) + '」下加子位置" data-act="Commissioning.openLocModal" data-args="' + escA(JSON.stringify([n.id])) + '">＋子</button>'
+              : '<button class="ghost sm u-p2x8" disabled title="该位置已停用，不能在其下新增子位置">＋子</button>') +
+            '<button class="ghost sm u-p2x8" title="编辑位置" data-act="Commissioning.openLocEdit" data-args="' + escA(JSON.stringify([n.id])) + '">编辑</button>' +
+            (n.has_children
+              ? '<button class="ghost sm u-p2x8" disabled title="无法删除：含子位置，请先清空">删</button>'
+              : '<button class="ghost sm u-p2x8" title="删除位置" data-act="Commissioning.deleteLoc" data-args="' + escA(JSON.stringify([n.id])) + '">删</button>')
+          : '',
+      });
+    }).join('');
+    return rows || '<div class="muted u-p12">' +
+      (q ? '无匹配位置' : (canWrite() ? '暂无位置，点上方「＋ 顶级位置」创建。' : '暂无位置。')) + '</div>';
+  }
+  function locTreeFixHeight() {
+    const el = $('#cs_loc_tree'); if (!el) return;
+    fixTreeBoxHeight(el, buildLocTreeRows({}, ''), 520, 120);
+  }
+  function locToggle(lid) {
+    if (S.locFold[lid]) delete S.locFold[lid]; else S.locFold[lid] = true;
+    const el = $('#cs_loc_tree'); if (el) window.Tree.rowsInto(el, buildLocTreeRows());
+  }
+  function locSearch(v) {
+    S.locQ = (v || '').trim();
+    const el = $('#cs_loc_tree'); if (el) window.Tree.rowsInto(el, buildLocTreeRows());
+  }
+  function locFoldAll(collapse) {
+    const kids = {};
+    S.locs.forEach(l => { if (l.parent_id != null) (kids[l.parent_id] = kids[l.parent_id] || []).push(l); });
+    S.locs.forEach(l => { if (kids[l.id]) { if (collapse) S.locFold[l.id] = true; else delete S.locFold[l.id]; } });
+    const el = $('#cs_loc_tree'); if (el) window.Tree.rowsInto(el, buildLocTreeRows());
+  }
+  function locNameClick(lid) {
+    // 选中即看详情（同模板页 catNameClick 口径：点已选中行不取消，避免详情卡莫名消失）
+    S.locSel = lid;
+    const el = $('#cs_loc_tree'); if (el) window.Tree.rowsInto(el, buildLocTreeRows());
+    const d = $('#cs_loc_detail'); if (d) d.innerHTML = locDetailHtml();
+  }
+  function locDetailHtml() {
+    const l = S.locSel != null ? S.locs.find(x => x.id === S.locSel) : null;
+    if (!l) {
+      return '<div class="muted u-para">' + (S.locs.length ? '点左侧位置名查看详情。' : '该项目尚无位置节点。') + '</div>';
+    }
+    const kidCnt = S.locs.filter(x => x.parent_id === l.id).length;
+    return '<div class="d-flex u-g8 u-aic u-fww u-mb8">' +
+      '<b class="u-fs14">' + esc(l.name) + '</b>' +
+      '<span class="pill' + (l.is_active ? ' ok' : '') + '">' + (l.is_active ? '启用' : '停用') + '</span>' +
+      '<span class="fx1"></span>' +
+      (canWrite()
+        ? (l.is_active ? '<button class="sm ghost" data-act="Commissioning.openLocModal" data-args="' + escA(JSON.stringify([l.id])) + '">＋子位置</button>' : '') +
+          '<button class="sm ghost" data-act="Commissioning.openLocEdit" data-args="' + escA(JSON.stringify([l.id])) + '">编辑</button>' +
+          (kidCnt
+            ? '<button class="sm ghost" disabled title="含 ' + kidCnt + ' 个子位置，不能删除">删除</button>'
+            : '<button class="sm ghost" data-act="Commissioning.deleteLoc" data-args="' + escA(JSON.stringify([l.id])) + '">删除</button>')
+        : '') +
+      '</div>' +
+      '<div class="muted u-fs12 u-mb6" title="' + escAttr(locPath(l.id)) + '">路径：' + esc(locPath(l.id)) + '</div>' +
+      '<div class="grid cols-2">' +
+      '<div><div class="muted u-fs12">位置编码</div><div class="u-mb6">' + esc(l.code || '—') + '</div></div>' +
+      '<div><div class="muted u-fs12">类型</div><div class="u-mb6">' + esc(l.node_type || '—') + '</div></div>' +
+      '<div><div class="muted u-fs12">排序</div><div class="u-mb6">' + (l.sort_order || 0) + '</div></div>' +
+      '<div><div class="muted u-fs12">子位置</div><div class="u-mb6">' + kidCnt + ' 个</div></div>' +
+      '</div>' +
+      '<div class="muted u-fs12">备注</div><div>' + (l.remark ? esc(l.remark) : '—') + '</div>';
+  }
+  /** 位置「类型」候选 = 本项目位置树已录入的 node_type（去重 + 自然排序；仿 materials.js
+   *  「单位」组合框先例：候选来自已保存条目 ⇒ 首次为空，录入后下次自动出现，可继续输入新值）。 */
+  function locTypeChoices() {
+    return uniq(S.locs.map(l => l.node_type)).toSorted((a, b) => naturalCompare(a, b));
+  }
+  /** 绑定类型输入 + 下拉候选（.combo 结构与行为照抄 materials.js::bindCombos）：
+   *  聚焦显示全部候选、输入按子串过滤、点选回填；不强制从候选中选（仍可输入新类型）。 */
+  function bindLocTypeCombo(inputId, boxId) {
+    const inp = $("#" + inputId), box = $("#" + boxId);
+    if (!inp || !box) return;
+    const choices = locTypeChoices();
+    function render(q) {
+      const list = (q ? choices.filter(o => o.toLowerCase().includes(q.toLowerCase())) : choices)
+        .toSorted((a, b) => naturalCompare(a, b));
+      if (!list.length) { box.style.display = "none"; return; }
+      box.innerHTML = list.map(o => '<div class="combo-item" data-v="' + escAttr(o) + '">' + esc(o) + '</div>').join("");
+      box.style.display = "block";
+    }
+    inp.addEventListener("focus", () => render(""));
+    inp.addEventListener("input", () => render(inp.value || ""));
+    box.addEventListener("mousedown", e => {
+      const it = e.target.closest(".combo-item");
+      if (it) { inp.value = it.getAttribute("data-v"); box.style.display = "none"; }
+    });
+  }
+  function openLocModal(parentId) {
+    openModal('<h3>' + (parentId != null ? '在「' + esc(locPath(parentId)) + '」下加子位置' : '新建顶级位置（位置树根）') + '</h3>' +
+      '<label>位置名称</label><input id="cs_l_name" />' +
+      '<div class="grid cols-2"><div><label>位置编码（可空）</label><input id="cs_l_code" /></div>' +
+      '<div><label>类型（可空，选择或输入）</label><div class="combo"><input id="cs_l_type" class="combo-input" placeholder="选择或输入（可空）" autocomplete="off"><div id="cs_l_type_box" class="combo-list"></div></div></div></div>' +
+      '<label>排序</label><input id="cs_l_sort" type="number" value="0" />' +
+      '<label>备注</label><textarea id="cs_l_remark"></textarea>' +
+      '<div class="d-flex u-row-end u-gap10">' +
+      '<button class="ghost sm" data-act="closeModal">取消</button>' +
+      '<button class="sm" data-act="Commissioning.submitLoc" data-args="' + escAttr(JSON.stringify([(parentId || null)])) + '">保存</button></div>');
+    bindLocTypeCombo("cs_l_type", "cs_l_type_box");
+  }
+  async function submitLoc(parentId) {
+    const name = $('#cs_l_name').value.trim();
+    if (!name) { toast('请填写位置名称'); return; }
+    const body = {
+      project_id: S.locProjectId,
+      parent_id: parentId,
+      name: name,
+      code: $('#cs_l_code').value.trim() || null,
+      node_type: $('#cs_l_type').value.trim() || null,
+      sort_order: +$('#cs_l_sort').value || 0,
+      remark: $('#cs_l_remark').value.trim() || null,
+    };
+    try {
+      await api('/commissioning/locations', { method: 'POST', body: JSON.stringify(body) });
+      toast('已创建位置', true); closeModal();
+      await reloadLocations();
+    } catch (e) { toast(e.message); }
+  }
+  function openLocEdit(lid) {
+    const l = S.locs.find(x => x.id === lid); if (!l) return;
+    openModal('<h3>编辑位置</h3>' +
+      '<label>名称</label><input id="cs_le_name" value="' + escAttr(l.name) + '" />' +
+      '<div class="grid cols-2"><div><label>位置编码（可空）</label><input id="cs_le_code" value="' + escAttr(l.code || '') + '" /></div>' +
+      '<div><label>类型（可空，选择或输入）</label><div class="combo"><input id="cs_le_type" class="combo-input" value="' + escAttr(l.node_type || '') + '" placeholder="选择或输入（可空）" autocomplete="off"><div id="cs_le_type_box" class="combo-list"></div></div></div></div>' +
+      '<div class="grid cols-2"><div><label>排序</label><input id="cs_le_sort" type="number" value="' + (l.sort_order || 0) + '" /></div>' +
+      '<div><label>启用</label><select id="cs_le_active"><option value="true"' + (l.is_active ? ' selected' : '') + '>启用</option>' +
+      '<option value="false"' + (l.is_active ? '' : ' selected') + '>停用</option></select></div></div>' +
+      '<label>备注</label><textarea id="cs_le_remark">' + esc(l.remark || '') + '</textarea>' +
+      '<div class="d-flex u-row-end u-gap10">' +
+      '<button class="ghost sm" data-act="closeModal">取消</button>' +
+      '<button class="sm" data-act="Commissioning.submitLocEdit" data-args="' + escA(JSON.stringify([lid])) + '">保存</button></div>');
+    bindLocTypeCombo("cs_le_type", "cs_le_type_box");
+  }
+  async function submitLocEdit(lid) {
+    const body = {
+      name: $('#cs_le_name').value.trim() || null,
+      code: $('#cs_le_code').value.trim() || null,
+      node_type: $('#cs_le_type').value.trim() || null,
+      sort_order: +$('#cs_le_sort').value || 0,
+      is_active: $('#cs_le_active').value === 'true',
+      remark: $('#cs_le_remark').value.trim() || null,
+    };
+    try {
+      await api('/commissioning/locations/' + lid, { method: 'PATCH', body: JSON.stringify(body) });
+      toast('已保存', true); closeModal();
+      await reloadLocations();
+    } catch (e) { toast(e.message); }
+  }
+  async function deleteLoc(lid) {
+    const l = S.locs.find(x => x.id === lid); if (!l) return;
+    const ok = await confirmOverlay('删除位置「' + l.name + '」？\n仅当无子位置时可删。');
+    if (!ok) return;
+    try {
+      await api('/commissioning/locations/' + lid, { method: 'DELETE' });
+      toast('已删除', true);
+      if (S.locSel === lid) S.locSel = null;
+      await reloadLocations();
     } catch (e) { toast(e.message); }
   }
 
@@ -4166,7 +4723,7 @@
   }
 
   // ================= 统计（五栏筛选：项目树 / 分类树 / 状态 / 阶段 / 模板） =================
-  const STAT_DIM_LABEL = { status: '状态', node: '项目节点', category: '系统分类', template: '模板', stage: '调试阶段' };
+  const STAT_DIM_LABEL = { status: '状态', node: '项目节点', category: '系统分类', template: '模板', stage: '调试阶段', location: '位置' };
   // 🔴 2026-10-21（`R-0217`）：「状态」**降级为纯筛选**（不再是分组维度）⇒ 第三项是该状态的
   //    **精确定义**（悬浮说明用）。口径 = **设备最终状态**（`devices.status` 汇总位）：
   //    该设备**参与的**阶段全过才算「调试完成」；参与的阶段里有没过即「未通过」；其余为「待调试」。
@@ -4198,6 +4755,7 @@
     const dims = [];
     if (S.statsNodeId != null) dims.push('node');
     if (S.statsCatId != null) dims.push('category');
+    if (S.statsLocId != null) dims.push('location');   // 2026-12-16：选位置=范围筛选(子树)+按具体位置分行
     if (S.statsStages.length) dims.push('stage');
     if (S.statsTpls.length) dims.push('template');
     return dims.length ? dims : ['node'];
@@ -4223,12 +4781,12 @@
   function statsOutHint() {
     if (statsKouJingOk()) return '设置筛选后点查询。';
     const miss = [];
-    if (S.statsNodeId == null) miss.push('在左栏点选一个<b>项目节点</b>（必选）');
-    if (S.statsCatId == null) miss.push('在分类树点选一个<b>系统分类</b>（必选）');
+    if (S.statsNodeId == null) miss.push('<b>项目节点</b>');
+    if (S.statsCatId == null) miss.push('<b>系统分类</b>');
     if (!S.statsStatuses.length && !S.statsStages.length) {
-      miss.push('选一套<b>统计口径</b>：勾「<b>状态</b>」（按全阶段是否通过统计）<b>或</b>勾「<b>调试阶段</b>」（分阶段统计）—— 两者不能同时用，也必须选一个');
+      miss.push('<b>统计口径</b>（<b>状态</b> 或 <b>调试阶段</b>，二选一）');
     }
-    return '先完成四项必选：<br />· ' + miss.join('<br />· ');
+    return '待完成必选：' + miss.join(' + ') + '<span class="muted">（在筛选卡片中点选/勾选）</span>';
   }
   /** 口径失效（刚被取消）⇒ **结果区作废**：换成口径提示，不留上一套口径的旧表。
    *  ⚠️ 与 R-0216「筛选改动不自动重查」不冲突：那条讲的是**筛选**；这里是**口径没了 ⇒ 旧表作废**。
@@ -4258,7 +4816,7 @@
     return JSON.stringify({
       s: S.statsStatuses.toSorted(), v: S.statsVoidKinds.toSorted(),
       t: S.statsTpls.toSorted(), g: S.statsStages.toSorted(),
-      n: S.statsNodeId, c: S.statsCatId,
+      n: S.statsNodeId, c: S.statsCatId, l: S.statsLocId,
     });
   }
   /** 「查询」按钮的**未应用筛选**标记：改过筛选未查询 ⇒ 按钮转描边态 + 文案「查询 ●」。
@@ -4276,6 +4834,35 @@
     btn.textContent = dirty ? '查询 ●' : '查询';
   }
 
+  async function loadStatsLocs(projectId) {
+    try {
+      const list = await api('/commissioning/locations?project_id=' + projectId);
+      S.statsLocs = Array.isArray(list) ? list : [];
+    } catch (e) { S.statsLocs = []; }
+  }
+  function statsLocRowsHtml() {
+    const q = (S.statsLocQ || '').trim();
+    return csRowsOf(S.statsLocs, S.statsLocFold, q).map(row => {
+      const n = row.n;
+      return csRowHtml(row, {
+        q: q, sel: S.statsLocId === n.id, folded: !!S.statsLocFold[n.id],
+        tri: 'Commissioning.statsLocToggle', onName: 'Commissioning.statsLocClick',
+        title: _locPickPath(S.statsLocs, n.id) + (n.is_active ? '' : '（已停用）'),
+        flag: nd => nd.parent_id == null ? '<span class="libtag-flag">顶级</span>' : '',
+        nameExtra: nd => {
+          const b = [];
+          if (!nd.is_active) b.push('<span class="libtag-flag">停用</span>');
+          if (nd.code) b.push('<span class="libtag-flag">' + esc(nd.code) + '</span>');
+          return b.length ? ' ' + b.join(' ') : '';
+        },
+        actions: () => '',
+      });
+    }).join('') || '<div class="muted u-p12">' + (q ? '无匹配位置'
+      : (S.statsLocs.length ? '暂无位置' : '当前项目暂无位置')) + '</div>';
+  }
+  function renderStatsLocRows() {
+    const el = document.getElementById('cs_stats_loc_rows'); if (el) window.Tree.rowsInto(el, statsLocRowsHtml());
+  }
   /** 当前项目的全量模板（category_id 归属当前项目分类）。 */
   function statsProjTpls() {
     const catIds = new Set(S.cats.map(c => c.id));
@@ -4299,6 +4886,8 @@
     if (!S.nodes.length) { main.innerHTML = '<div class="muted u-para">暂无项目数据</div>'; return; }
     if (!S.nodes.some(n => rootOf(n.id) === S.projectId)) S.projectId = roots()[0].id;   // 直达本页且未选项目 → 默认第一个根项目
     if (!S.cats.length) await loadCats(S.projectId);
+    await loadStatsLocs(S.projectId);   // 位置树（2026-12-16：位置筛选/统计维度）
+    if (S.statsLocId != null && !S.statsLocs.some(l => l.id === S.statsLocId)) S.statsLocId = null;
     // v3.0 阶段字典（R-0161 刀 4）：统计页「调试阶段」栏的数据源；⚠️ loadStages 失败会置空
     //   `S.stages`（自身 try/catch 吞掉），栏位退化为「暂无启用中的阶段」，不会抛到本函数外。
     await loadStages(S.projectId);
@@ -4331,9 +4920,13 @@
       // 🔴 2026-10-21（`R-0219`）：再加两项必选（项目节点 / 系统分类）⇒ **四项必选**：
       //    ① 项目节点 ② 系统分类 ③「状态」或「调试阶段」二选一（互斥）。
       //    顺带写明「父节点只出汇总行」的新口径（后端 `rollup=1`）。
-      '<span class="muted u-fs12">必选四项：点选<b>项目节点</b>与<b>系统分类</b>，再勾「调试阶段」（分阶段统计）'
-      + '<b>或</b>「状态」（按全阶段是否通过统计）之一（两套统计口径<b>不能同时用</b>，也必须选一个）；缺一项即不出结果。'
-      + '选中父节点时<b>只出该节点的汇总行</b>，不展开子节点</span>' +
+      // 2026-12-16（使用者：「统计报表页面还是感觉很拥挤」）：顶部长说明压成一行短提示（完整口径放 title 悬浮），
+      //   保留「不能同时用」「不出结果」关键措辞（e2e 断言依赖可见文本）。
+      '<span class="muted u-fs12" title="必选四项：点选项目节点与系统分类，再勾「调试阶段」（分阶段统计）'
+      + '或「状态」（按全阶段是否通过统计）之一（两套统计口径不能同时用，也必须选一个）；缺一项即不出结果。'
+      + '选中父节点时只出该节点的汇总行，不展开子节点">'
+      + '必选：<b>项目节点</b> + <b>系统分类</b> + 「<b>调试阶段</b>」或「<b>状态</b>」二选一（<b>不能同时用</b>；'
+      + '缺一项即<b>不出结果</b>）；父节点只出汇总行</span>' +
       '<span class="fx1"></span>' +
       // 2026-09-11（用户报「查询按钮没在最右边、统计口径下拉太长」）：
       //   ① `select` **必须显式限宽** —— `index.css:129` 有全局 `input,select,textarea{width:100%}`，
@@ -4481,6 +5074,16 @@
       '" title="' + escAttr(title) + '">已选 ' + n + '</span>' +
       '<button class="ghost sm u-p2x8" data-act="' + act + '"' + (n ? '' : ' disabled') +
       ' title="' + (n ? '清空本栏已选' : '暂无已选') + '">清空</button></div>';
+    // 2026-12-16（使用者反馈「项目节点、系统分类、位置三个板块的按钮排版外观跳变」）：
+    //   这三栏的「取消选点」原本**按需**追加到底部「全部展开/全部折叠」同一行 ⇒ 选点后三键挤在一行窄栏里
+    //   放不下、按钮文字被压成竖排（全部展/开），按钮行忽高忽矮、整卡外观跳变。
+    //   ⇒ 照 `colOps` 定式改为头部下方**恒显一行**「已选/未选 + 取消选点（未选时 disabled 占位）」，
+    //   底部恒为「全部展开/全部折叠」两键 ⇒ 选点前后零跳变（与调试模板/调试阶段栏同构）。
+    const treeOps = (sel, act, curId) =>
+      '<div class="d-flex u-g8 u-aic u-mb6"><span class="libtag-flag' + (sel ? ' excl' : '') +
+      '" title="' + (sel ? '已选点（点名=选中；可点右侧取消）' : '尚未选点') + '">' + (sel ? '已选' : '未选') + '</span>' +
+      '<button class="ghost sm u-p2x8" data-act="' + act + '" data-args="' + escA(JSON.stringify([curId])) + '"' +
+      (sel ? '' : ' disabled') + ' title="' + (sel ? '取消选点' : '尚未选点') + '">取消选点</button></div>';
     const tplHead = colHead('调试模板', S.statsCatId != null ? '所选分类子树下' : '全部分类') +
       colOps(S.statsTpls.length, '跨分类累积的已选模板总数', 'Commissioning.statsTplsClear', 'tpl');
     // —— 5) 阶段复选（R-0161 刀 4）：勾选 = 筛选 + 分组维度；仅列当前项目启用中的阶段 ——
@@ -4509,6 +5112,7 @@
       '<div class="cs-stat-cols">' +
       // 栏 1：项目树
       '<div class="card">' + colHead('项目节点', '必选·点名=子树汇总') +
+      treeOps(S.statsNodeId != null, 'Commissioning.statsTreeNodeClick', S.statsNodeId) +
       '<input type="search" id="cs_stats_tree_q" name="stats_node_q" aria-label="搜索统计节点" class="libtag-q u-w100" placeholder="搜索节点…" value="' + escAttr(S.statsTreeQ) + '"' +
       ' data-act="Commissioning.statsTreeSearch" data-ev="input" data-args="[&quot;$value&quot;]">' +
       '<div class="u-oa cs-treebox" id="cs_stats_proj_rows"></div>' +
@@ -4516,17 +5120,24 @@
       //    贴卡片底缘（各卡被 stretch 拉高时，按钮不会悬在半空）。⚠️ 别与 `u-mt6` 叠用
       //    （同设 margin-top，同特异性下后定义者胜 ⇒ 静默失效，正是门禁 cascade 守卫抓的形态）。
       '<div class="d-flex u-g8 u-mta"><button class="ghost sm u-p2x8" data-act="Commissioning.statsTreeFoldAll" data-args="[false]">全部展开</button>' +
-      '<button class="ghost sm u-p2x8" data-act="Commissioning.statsTreeFoldAll" data-args="[true]">全部折叠</button>' +
-      (S.statsNodeId != null ? '<button class="ghost sm u-p2x8" data-act="Commissioning.statsTreeNodeClick" data-args="' + escA(JSON.stringify([S.statsNodeId])) + '">取消选点</button>' : '') + '</div></div>' +
+      '<button class="ghost sm u-p2x8" data-act="Commissioning.statsTreeFoldAll" data-args="[true]">全部折叠</button></div></div>' +
       // 栏 2：分类树
       '<div class="card">' + colHead('系统分类', '必选·点名=子树汇总') +
+      treeOps(S.statsCatId != null, 'Commissioning.statsCatClick', S.statsCatId) +
       '<input type="search" id="cs_stats_cat_q" name="stats_cat_q" aria-label="搜索统计分类" class="libtag-q u-w100" placeholder="搜索分类…" value="' + escAttr(S.statsCatQ) + '"' +
       ' data-act="Commissioning.statsCatSearch" data-ev="input" data-args="[&quot;$value&quot;]">' +
       '<div class="u-oa cs-treebox" id="cs_stats_cat_rows"></div>' +
       '<div class="d-flex u-g8 u-mta"><button class="ghost sm u-p2x8" data-act="Commissioning.statsCatFoldAll" data-args="[false]">全部展开</button>' +
-      '<button class="ghost sm u-p2x8" data-act="Commissioning.statsCatFoldAll" data-args="[true]">全部折叠</button>' +
-      (S.statsCatId != null ? '<button class="ghost sm u-p2x8" data-act="Commissioning.statsCatClick" data-args="' + escA(JSON.stringify([S.statsCatId])) + '">取消选点</button>' : '') + '</div></div>' +
-      // 栏 3：状态复选（R-0217 起**纯筛选**，不再作分组维度；与「调试阶段」互斥）
+      '<button class="ghost sm u-p2x8" data-act="Commissioning.statsCatFoldAll" data-args="[true]">全部折叠</button></div></div>' +
+      // 栏 3：位置树（2026-12-16）：可选；点选位置=按位置子树筛选 + 按具体位置分行（统计维度）
+      '<div class="card">' + colHead('位置', '可选·点名=按位置子树筛+按位置分行') +
+      treeOps(S.statsLocId != null, 'Commissioning.statsLocClick', S.statsLocId) +
+      '<input type="search" id="cs_stats_loc_q" name="stats_loc_q" aria-label="搜索统计位置" class="libtag-q u-w100" placeholder="搜索位置…" value="' + escAttr(S.statsLocQ) + '"' +
+      ' data-act="Commissioning.statsLocSearch" data-ev="input" data-args="[&quot;$value&quot;]">' +
+      '<div class="u-oa cs-treebox" id="cs_stats_loc_rows"></div>' +
+      '<div class="d-flex u-g8 u-mta"><button class="ghost sm u-p2x8" data-act="Commissioning.statsLocFoldAll" data-args="[false]">全部展开</button>' +
+      '<button class="ghost sm u-p2x8" data-act="Commissioning.statsLocFoldAll" data-args="[true]">全部折叠</button></div></div>' +
+      // 栏 4：状态复选（R-0217 起**纯筛选**，不再作分组维度；与「调试阶段」互斥）
       '<div class="card">' + colHead('状态', '按设备整体结论筛',
         S.statsStatuses.length ? '<span class="libtag-flag">已选 ' + S.statsStatuses.length + '</span>' : '') +
       '<div class="u-mt2">' + statusRows +
@@ -4571,6 +5182,7 @@
       '</div>';
     renderStatsProjRows();
     renderStatsCatRows();
+    renderStatsLocRows();
     statsMarkQueryBtn();   // R-0216：筛选改过未查询 ⇒ 「查询」按钮显示未应用标记
   }
 
@@ -4581,7 +5193,9 @@
     S.statsNodeId = (S.statsNodeId === nid) ? null : nid;   // 再点一次取消
     if (root !== S.projectId) {
       S.projectId = root; S.statsCatId = null; S.cats = []; S.statsCatFold = {}; S.statsCatQ = '';
+      S.statsLocId = null; S.statsLocs = []; S.statsLocFold = {}; S.statsLocQ = '';
       await loadCats(root);
+      await loadStatsLocs(root);
       // 切项目后重拉模板；失败同样**不得**标记已缓存（理由见 renderStats 内注释）
       try {
         S.statsAllTpls = await api('/commissioning/templates');
@@ -4623,6 +5237,20 @@
   function statsCatFoldAll(collapse) {
     const kids = {}; S.cats.forEach(c => { if (c.parent_id != null) (kids[c.parent_id] = kids[c.parent_id] || []).push(c); });
     S.cats.forEach(c => { if (kids[c.id]) { if (collapse) S.statsCatFold[c.id] = true; else delete S.statsCatFold[c.id]; } });
+    renderStatsPanel();
+  }
+  function statsLocClick(lid) {
+    S.statsLocId = (S.statsLocId === lid) ? null : lid;   // 再点一次取消（可选筛选；不自动查询）
+    renderStatsPanel();
+  }
+  function statsLocToggle(lid) {
+    if (S.statsLocFold[lid]) delete S.statsLocFold[lid]; else S.statsLocFold[lid] = true;
+    renderStatsPanel();
+  }
+  function statsLocSearch(v) { S.statsLocQ = (v || '').trim(); renderStatsLocRows(); }
+  function statsLocFoldAll(collapse) {
+    const kids = {}; S.statsLocs.forEach(l => { if (l.parent_id != null) (kids[l.parent_id] = kids[l.parent_id] || []).push(l); });
+    S.statsLocs.forEach(l => { if (kids[l.id]) { if (collapse) S.statsLocFold[l.id] = true; else delete S.statsLocFold[l.id]; } });
     renderStatsPanel();
   }
   function statsStatusToggle(v) {
@@ -4719,6 +5347,7 @@
     //    所以前端必须**显式恒传** —— 否则父节点一选就退回旧形状。
     q.push('rollup=1');
     if (S.statsCatId != null) q.push('category_id=' + S.statsCatId);
+    if (S.statsLocId != null) q.push('location_id=' + S.statsLocId);
     if (S.statsStatuses.length) q.push('status=' + S.statsStatuses.join(','));
     if (S.statsTpls.length) q.push('template_ids=' + S.statsTpls.join(','));
     if (S.statsStages.length) q.push('stage_ids=' + S.statsStages.join(','));
@@ -4735,6 +5364,7 @@
         api('/commissioning/stats/excluded?' + [
           S.statsNodeId != null ? 'node_id=' + S.statsNodeId : '',
           S.statsCatId != null ? 'category_id=' + S.statsCatId : '',
+          S.statsLocId != null ? 'location_id=' + S.statsLocId : '',
         ].filter(x => x).join('&')).catch(() => null),
       ]);
       S.statsData = data; S.statsDimsUsed = dims;
@@ -4818,6 +5448,10 @@
     }
     if (dims.length === 1 && dims[0] === 'category') {
       const rows = (data || []).map(x => rowHtml(esc(x.category_name || ('#' + x.category_id)), x)).join('');
+      return wrap(rows || emptyRow);
+    }
+    if (dims.length === 1 && dims[0] === 'location') {
+      const rows = (data || []).map(x => rowHtml(esc(x.location_name || '(未设置位置)'), x)).join('');
       return wrap(rows || emptyRow);
     }
     // 阶段单维（R-0161 刀 4）：一行 = 一阶段 + 紧随其后一行小计「本阶段需调试 N 台」（§12.9.1 方案 A）。
@@ -4921,6 +5555,7 @@
     // 台账
     setCat, setFrozen, setStatus, setActiveState, setVoidState, refreshDevices, renderDevices,
     devCatPick, devCatToggle, devCatSearch, devCatFoldAll, devCatClear, renderDevCatTree,
+    devLocPick, devLocToggle, devLocSearch, devLocFoldAll, devLocClear, renderDevLocTree,
     treeSearch, treeToggle, treeFoldAll, treePick, renderTreeNodeRows,
     openNodeModal, submitNode, openNodeEdit, submitNodeEdit, deleteNode,
     openBatch, batchCatChange, batchNodeChange, submitBatch, batchPreview, openManual, submitManual,
@@ -4940,6 +5575,11 @@
     renderTemplates, pickTplProject, pickCat,
     catToggle, catSearch, catFoldAll, catNameClick,
     openCatModal, submitCat, openCatEdit, submitCatEdit, deleteCat,
+    // 位置树（2026-12-16）
+    renderLocations, pickLocProject, reloadLocations, openLocModal, submitLoc,
+    openLocEdit, submitLocEdit, deleteLoc, locToggle, locSearch, locFoldAll, locNameClick,
+    // 设备安装位置选择浮层（2026-12-16）
+    pickDeviceLoc, pickManualLoc,
     openTplModal, tplItemAdd, tplItemDel, tplPreAdd, tplPreDel, submitTpl, deleteTpl,
     tplMatSearch, tplMatToggle, tplMatRemove, tplMatClear,
     // R-0161 刀 5：模板项「所属阶段」= 矩阵勾选表（行=调试项 / 列=阶段 / 格=勾选 + 列头批量）
@@ -4956,12 +5596,14 @@
     // 统计
     renderStats, statsTreeNodeClick, statsTreeToggle, statsTreeSearch, statsTreeFoldAll,
     statsCatClick, statsCatToggle, statsCatSearch, statsCatFoldAll,
+    statsLocClick, statsLocToggle, statsLocSearch, statsLocFoldAll, renderStatsLocRows,
     statsStatusToggle, statsTplToggle, statsTplsClear, statsMetricSet, runStats,
     statsStageToggle, statsStagesClear, statsVoidKindToggle,
   };
   // logout 兜底清理（auth.js 调）
   global.CommissioningReset = function () {
-    Object.assign(S, { tab: 'devices', nodes: [], cats: [], tpls: [], sharedTpls: [], sharedSel: [], projectId: null, nodeId: null, catId: null, frozen: '', status: '', activeState: '', voidState: '', devSel: {}, treeQ: '', treeFold: {}, catFold: {}, catQ: '', devs: [], stats: [], statsMetric: 'device', statsData: null, statsDimsUsed: null, statsNodeId: null, statsCatId: null, statsStatuses: [], statsTpls: [], statsAllTpls: null, statsTplsProject: null, statsTreeFold: {}, statsTreeQ: '', statsCatFold: {}, statsCatQ: '', tplCatId: null, statsStages: [],
+    if (_locPickCtl) _locPickCtl.finish(null);   // 安装位置浮层随登出/切视图收口
+    Object.assign(S, { tab: 'devices', nodes: [], cats: [], tpls: [], sharedTpls: [], sharedSel: [], projectId: null, nodeId: null, catId: null, frozen: '', status: '', activeState: '', voidState: '', devSel: {}, treeQ: '', treeFold: {}, devLocs: [], devLocId: null, devLocFold: {}, devLocQ: '', catFold: {}, catQ: '', locProjectId: null, locs: [], locSel: null, locFold: {}, locQ: '', devs: [], stats: [], statsMetric: 'device', statsData: null, statsDimsUsed: null, statsNodeId: null, statsCatId: null, statsStatuses: [], statsTpls: [], statsAllTpls: null, statsTplsProject: null, statsTreeFold: {}, statsTreeQ: '', statsCatFold: {}, statsCatQ: '', statsLocs: [], statsLocId: null, statsLocFold: {}, statsLocQ: '', tplCatId: null, statsStages: [],
       // 🔴 2026-10-21（`R-0218`）：在册状态默认 = ['active']（=「仅启用」，与 UI 勾选态一致）。
       //    ⚠️ 顺带补齐三个**跨登录残留**字段（此前不在 reset 名单里 ⇒ 登出后残留给下一个用户）：
       //    `statsApplied`（R-0216 的未应用标记快照）/ `statsExcluded` / `statsExcludedShown`

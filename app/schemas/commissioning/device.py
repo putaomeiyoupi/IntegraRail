@@ -23,6 +23,7 @@ class DeviceCreate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=100)
     serial_no: Optional[str] = Field(default=None, max_length=100)
     install_location: Optional[str] = Field(default=None, max_length=200)
+    location_id: Optional[int] = None  # 安装位置树节点（2026-12-16；与 install_location 二选一，给了位置即清文本）
     remark: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -63,6 +64,8 @@ class DeviceUpdate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=100)
     serial_no: Optional[str] = Field(default=None, max_length=100)
     install_location: Optional[str] = Field(default=None, max_length=200)
+    # 安装位置树节点（2026-12-16）：三态（靠 model_fields_set）—— 不传=不改；传 null=清除（连旧文本一并清）；传 id=绑定。
+    location_id: Optional[int] = None
     is_active: Optional[bool] = None
     remark: Optional[str] = Field(default=None, max_length=2000)
 
@@ -104,7 +107,8 @@ class DeviceRead(ORMModel):
     name: Optional[str] = None
     model: Optional[str] = None
     serial_no: Optional[str] = None
-    install_location: Optional[str] = None
+    install_location: Optional[str] = None   # 已绑定位置树时 = 位置全路径（后端实时派生）；否则 = 旧文本
+    location_id: Optional[int] = None       # 安装位置树节点（2026-12-16；null=未绑定）
     items: list = Field(default_factory=list)      # 调试项快照（生成时复制模板 items，与模板解耦）
     preconditions: list = Field(default_factory=list)  # 前置条件快照（v2.4：生成时复制模板 preconditions）
     status: str = "pending"        # pending | passed | failed

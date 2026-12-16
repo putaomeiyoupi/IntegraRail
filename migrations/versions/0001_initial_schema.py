@@ -1,4 +1,8 @@
-"""initial schema (squashed)
+"""initial schema (squashed · 2026-12-16 第三次压平)
+
+2026-11-09 一压（120→1）→ 2026-11-28 二压（14→1）→ 2026-12-16 三压（0003~0037 并入）。
+0038~0040 为 v1.19.0 新增（上次发版 v1.18.0 之后）保留为正常迁移，确保已部署库从 0037 原地升级。
+新库 upgrade 本文件 → 0002 空桥接（revision=旧 head 0037_retire_sellable_qty）→ 0038~0040 → head 0040_location_code_unique。
 
 Revision ID: 0001_squashed
 Revises: 
@@ -1034,7 +1038,7 @@ def upgrade() -> None:
     sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
     sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
     sa.CheckConstraint("mode IN ('one_step', 'two_step')", name='ck_wto_movement_mode'),
-    sa.CheckConstraint("movement_type IN ('procurement', 'delivery', 'transfer')", name='ck_wto_movement_type'),
+    sa.CheckConstraint("movement_type IN ('procurement', 'delivery', 'transfer', 'return')", name='ck_wto_movement_type'),
     sa.ForeignKeyConstraint(['created_by'], ['users.id'], name='fk_wto_created_by', ondelete='SET NULL'),
     sa.ForeignKeyConstraint(['from_warehouse_id'], ['warehouses.id'], name='fk_wto_from_wh', ondelete='RESTRICT'),
     sa.ForeignKeyConstraint(['received_by'], ['users.id'], name='fk_wto_received_by', ondelete='SET NULL'),
@@ -1702,19 +1706,12 @@ def upgrade() -> None:
     op.create_foreign_key('fk_po_supply_shipment', 'purchase_orders', 'supply_shipments',
                           ['supply_shipment_id'], ['id'], ondelete='RESTRICT')
     op.create_index('ix_po_supply_shipment', 'purchase_orders', ['supply_shipment_id'], unique=False)
-    op.add_column('purchase_orders', sa.Column('procurement_mode', sa.String(length=16),
-                                               nullable=False, server_default=sa.text("'whole'")))
-    op.create_check_constraint('ck_purchase_orders_procurement_mode', 'purchase_orders',
-                               "procurement_mode IN ('whole','component')")
     op.add_column('purchase_arrivals', sa.Column('purchase_order_id', sa.Integer(), nullable=True))
     op.create_foreign_key('fk_parr_purchase_order', 'purchase_arrivals', 'purchase_orders',
                           ['purchase_order_id'], ['id'], ondelete='RESTRICT')
     op.create_index('ix_parr_purchase_order', 'purchase_arrivals', ['purchase_order_id'], unique=False)
 
-    # —— 0006：组件模式的数量换算比例快照 ——
-    op.add_column('purchase_orders', sa.Column('component_qty_per', sa.Numeric(14, 4), nullable=True))
-    op.create_check_constraint('ck_po_component_qty_per_positive', 'purchase_orders',
-                               'component_qty_per IS NULL OR component_qty_per > 0')
+    # —— 采购订单组件模式两列 + 两个 CHECK 已在三次压平按净效果移除（0035 已删）——
 
     # —— 0009/0010：可售量（终态 = NOT NULL + default 0）——
     op.add_column('supply_items', sa.Column('sellable_qty', sa.NUMERIC(precision=14, scale=4),
@@ -1737,6 +1734,338 @@ def upgrade() -> None:
     sa.CheckConstraint('qty_per_snapshot > 0', name='ck_sas_qty_per_positive')
     )
     op.create_index('ix_sas_purchase_arrival', 'supply_arrival_sources', ['purchase_arrival_id'], unique=False)
+
+    # ==================== 2026-12-16 三次压平：0003~0037 的净效果 ====================
+    # 旧链 0003~0037 的**净新增**（二次压平口径延续）；0038~0040（v1.19.0 新增）保留为正常迁移。
+    # 只含净效果，不拼接历史步骤：
+    #   · 0024 加两列 + 0025 收紧 + 0026 删两列 → 净零，不存在；
+    #   · 0035 删掉的 purchase_orders.procurement_mode / component_qty_per 已从上方压平段移除；
+    #   · 数据型迁移（0003/0004 权限回填、0023 合同同步、0028/0029 回填、0037 清零）
+    #     不进基线；种子在下方 _SEEDS 写终态（permission_templates 已含 material:* / module:material）；
+    #   · 被改写的约束写终态（ck_wto_movement_type +return、inventory_assets 状态枚举 +待检/拆解）。
+
+    # —— 0005：物资记账模式 ——
+    op.add_column('materials', sa.Column('tracking_mode', sa.String(length=16),
+                                         nullable=False, server_default=sa.text("'quantity'")))
+
+    # —— 0006：一物一码资产台账 / 件号序列 / 标签补打 / 单据关联 ——
+    op.create_table('asset_code_seq',
+    sa.Column('id', sa.Integer(), autoincrement=False, nullable=False),
+    sa.Column('next_seq', sa.BigInteger(), server_default=sa.text('1'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.CheckConstraint('id = 1', name='ck_asset_code_seq_single'),
+    sa.CheckConstraint('next_seq >= 1', name='ck_asset_code_seq_positive'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_table('inventory_assets',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('asset_code', sa.String(length=32), nullable=False),
+    sa.Column('material_id', sa.Integer(), nullable=False),
+    sa.Column('material_code_snapshot', sa.String(length=40), nullable=False),
+    sa.Column('warehouse_id', sa.Integer(), nullable=True),
+    sa.Column('location_id', sa.Integer(), nullable=True),
+    sa.Column('status', sa.String(length=24), server_default=sa.text("'in_stock'"), nullable=False),
+    sa.Column('unit_cost', sa.NUMERIC(precision=18, scale=4), server_default=sa.text('0'), nullable=False),
+    sa.Column('vendor_serial', sa.String(length=120), nullable=True),
+    sa.Column('label_status', sa.String(length=16), server_default=sa.text("'pending'"), nullable=False),
+    sa.Column('confirmed_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('inbound_doc_type', sa.String(length=20), nullable=True),
+    sa.Column('inbound_doc_id', sa.Integer(), nullable=True),
+    sa.Column('inbound_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('outbound_doc_type', sa.String(length=20), nullable=True),
+    sa.Column('outbound_doc_id', sa.Integer(), nullable=True),
+    sa.Column('outbound_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('customer_id', sa.Integer(), nullable=True),
+    sa.Column('contract_id', sa.Integer(), nullable=True),
+    sa.Column('inbound_purchase_contract_id', sa.Integer(), nullable=True),
+    sa.Column('allocated_supply_contract_id', sa.Integer(), nullable=True),
+    sa.Column('parent_asset_id', sa.Integer(), nullable=True),
+    sa.Column('remark', sa.Text(), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.CheckConstraint("status IN ('in_stock','in_transit','delivered','consumed','missing','scrapped','pending_inspection','disassembled')", name='ck_ia_status'),
+    sa.CheckConstraint("label_status IN ('pending','printed','confirmed')", name='ck_ia_label'),
+    sa.ForeignKeyConstraint(['material_id'], ['materials.id'], name='fk_ia_material', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['warehouse_id'], ['warehouses.id'], name='fk_ia_warehouse', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['location_id'], ['warehouse_locations.id'], name='fk_ia_location', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['customer_id'], ['customers.id'], name='fk_ia_customer', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['contract_id'], ['supply_contracts.id'], name='fk_ia_contract', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['inbound_purchase_contract_id'], ['purchase_contracts.id'], name='fk_ia_in_purchase', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['allocated_supply_contract_id'], ['supply_contracts.id'], name='fk_ia_alloc_supply', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['parent_asset_id'], ['inventory_assets.id'], name='fk_ia_parent', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('asset_code', name='uq_inventory_assets_code')
+    )
+    op.create_index('ix_ia_material', 'inventory_assets', ['material_id'], unique=False)
+    op.create_index('ix_ia_wh_status', 'inventory_assets', ['warehouse_id', 'status'], unique=False)
+    op.create_index('ix_ia_parent', 'inventory_assets', ['parent_asset_id'], unique=False)
+    op.create_index('uq_ia_vendor_serial', 'inventory_assets', ['material_id', 'vendor_serial'], unique=True, postgresql_where=sa.text("vendor_serial IS NOT NULL AND vendor_serial <> ''"))
+    op.create_table('wh_doc_assets',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('doc_type', sa.String(length=20), nullable=False),
+    sa.Column('doc_id', sa.Integer(), nullable=False),
+    sa.Column('doc_item_id', sa.Integer(), nullable=True),
+    sa.Column('asset_id', sa.Integer(), nullable=False),
+    sa.Column('role', sa.String(length=16), server_default=sa.text("'deliver'"), nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.CheckConstraint("role IN ('produce','deliver','consume','return')", name='ck_wda_role'),
+    sa.ForeignKeyConstraint(['asset_id'], ['inventory_assets.id'], name='fk_wda_asset', ondelete='RESTRICT'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_wda_doc', 'wh_doc_assets', ['doc_type', 'doc_id'], unique=False)
+    op.create_index('ix_wda_asset', 'wh_doc_assets', ['asset_id'], unique=False)
+    op.create_table('asset_label_reprints',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('asset_id', sa.Integer(), nullable=False),
+    sa.Column('reprinted_by', sa.Integer(), nullable=True),
+    sa.Column('reprinted_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('note', sa.String(length=200), nullable=True),
+    sa.ForeignKeyConstraint(['asset_id'], ['inventory_assets.id'], name='fk_alr_asset', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['reprinted_by'], ['users.id'], name='fk_alr_user', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_alr_asset', 'asset_label_reprints', ['asset_id'], unique=False)
+    op.add_column('stock_moves', sa.Column('entry_origin', sa.String(length=16),
+                                           nullable=False, server_default=sa.text("'manual'")))
+    op.add_column('stock_moves', sa.Column('purchase_contract_id', sa.Integer(), nullable=True))
+    op.add_column('stock_moves', sa.Column('supply_contract_id', sa.Integer(), nullable=True))
+    op.create_check_constraint('ck_sm_entry_origin', 'stock_moves',
+                               "entry_origin IN ('auto','manual','system')")
+    op.create_index('ix_sm_purchase_contract', 'stock_moves', ['purchase_contract_id'], unique=False)
+    op.create_index('ix_sm_supply_contract', 'stock_moves', ['supply_contract_id'], unique=False)
+
+    # —— 0007 + 0027：项目节点挂供货合同（终态可空）——
+    op.add_column('project_nodes', sa.Column('contract_id', sa.Integer(), nullable=True))
+    op.create_foreign_key('fk_pn_contract', 'project_nodes', 'supply_contracts',
+                          ['contract_id'], ['id'], ondelete='RESTRICT')
+    op.create_index('ix_pn_contract', 'project_nodes', ['contract_id'], unique=False)
+
+    # —— 0008：资产去向与交付确认字段（追加到 inventory_assets 尾部）——
+    op.add_column('inventory_assets', sa.Column('project_node_id', sa.Integer(), nullable=True))
+    op.add_column('inventory_assets', sa.Column('delivery_confirmed_at', sa.DateTime(timezone=True), nullable=True))
+    op.add_column('inventory_assets', sa.Column('delivery_confirmed_by', sa.Integer(), nullable=True))
+    op.add_column('inventory_assets', sa.Column('delivery_note', sa.String(length=500), nullable=True))
+    op.create_foreign_key('fk_ia_project_node', 'inventory_assets', 'project_nodes',
+                          ['project_node_id'], ['id'], ondelete='SET NULL')
+    op.create_foreign_key('fk_ia_confirmed_by', 'inventory_assets', 'users',
+                          ['delivery_confirmed_by'], ['id'], ondelete='SET NULL')
+    op.create_index('ix_ia_project_node', 'inventory_assets', ['project_node_id'], unique=False)
+
+    # —— 0012 + 0013：盘点现场扫码/人工记录 ——
+    op.create_table('wh_stocktake_assets',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('order_id', sa.Integer(), nullable=False),
+    sa.Column('asset_id', sa.Integer(), nullable=True),
+    sa.Column('scanned_code', sa.String(length=40), nullable=False),
+    sa.Column('scan_method', sa.String(length=10), server_default=sa.text("'scan'"), nullable=False),
+    sa.Column('scanned_by', sa.Integer(), nullable=True),
+    sa.Column('scanned_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('resolved_action', sa.String(length=30), nullable=True),
+    sa.Column('resolved_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('note', sa.String(length=200), nullable=True),
+    sa.Column('scanned_location_id', sa.Integer(), nullable=True),
+    sa.CheckConstraint("scan_method IN ('scan','manual')", name='ck_wsa_method'),
+    sa.ForeignKeyConstraint(['order_id'], ['wh_stocktake_orders.id'], name='fk_wsa_order', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['asset_id'], ['inventory_assets.id'], name='fk_wsa_asset', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['scanned_by'], ['users.id'], name='fk_wsa_user', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['scanned_location_id'], ['warehouse_locations.id'], name='fk_wsa_location', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('order_id', 'scanned_code', name='uq_wsa_order_code')
+    )
+    op.create_index('ix_wsa_order', 'wh_stocktake_assets', ['order_id'], unique=False)
+    op.create_index('ix_wsa_asset', 'wh_stocktake_assets', ['asset_id'], unique=False)
+
+    # —— 0014 + 0020 + 0034：组装 / 拆分单据（加工费、同合同转换）——
+    op.create_table('assembly_orders',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('order_no', sa.String(length=60), nullable=False),
+    sa.Column('type', sa.String(length=16), nullable=False),
+    sa.Column('warehouse_id', sa.Integer(), nullable=False),
+    sa.Column('product_material_id', sa.Integer(), nullable=False),
+    sa.Column('qty', sa.NUMERIC(precision=14, scale=4), nullable=False),
+    sa.Column('status', sa.String(length=16), server_default=sa.text("'draft'"), nullable=False),
+    sa.Column('total_cost', sa.NUMERIC(precision=14, scale=4), server_default=sa.text('0'), nullable=False),
+    sa.Column('output_cost', sa.NUMERIC(precision=14, scale=4), server_default=sa.text('0'), nullable=False),
+    sa.Column('cost_diff_amount', sa.NUMERIC(precision=14, scale=4), server_default=sa.text('0'), nullable=False),
+    sa.Column('posted_by', sa.Integer(), nullable=True),
+    sa.Column('posted_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('remark', sa.Text(), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('labor_cost', sa.NUMERIC(precision=14, scale=4), server_default=sa.text('0'), nullable=False),
+    sa.Column('labor_note', sa.String(length=200), nullable=True),
+    sa.Column('is_conversion', sa.Boolean(), server_default=sa.text('false'), nullable=False),
+    sa.CheckConstraint("type IN ('assemble','disassemble')", name='ck_ao_type'),
+    sa.CheckConstraint("status IN ('draft','posted','void')", name='ck_ao_status'),
+    sa.CheckConstraint('qty > 0', name='ck_ao_qty'),
+    sa.ForeignKeyConstraint(['warehouse_id'], ['warehouses.id'], name='fk_ao_wh', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['product_material_id'], ['materials.id'], name='fk_ao_product', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['posted_by'], ['users.id'], name='fk_ao_user', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('order_no', name='uq_ao_no')
+    )
+    op.create_index('ix_ao_wh', 'assembly_orders', ['warehouse_id'], unique=False)
+    op.create_index('ix_ao_product', 'assembly_orders', ['product_material_id'], unique=False)
+    op.create_table('assembly_lines',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('order_id', sa.Integer(), nullable=False),
+    sa.Column('direction', sa.String(length=8), nullable=False),
+    sa.Column('material_id', sa.Integer(), nullable=False),
+    sa.Column('asset_id', sa.Integer(), nullable=True),
+    sa.Column('qty', sa.NUMERIC(precision=14, scale=4), nullable=False),
+    sa.Column('unit_cost', sa.NUMERIC(precision=14, scale=6), server_default=sa.text('0'), nullable=False),
+    sa.Column('amount', sa.NUMERIC(precision=14, scale=4), server_default=sa.text('0'), nullable=False),
+    sa.CheckConstraint("direction IN ('in','out')", name='ck_al_dir'),
+    sa.ForeignKeyConstraint(['order_id'], ['assembly_orders.id'], name='fk_al_order', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['material_id'], ['materials.id'], name='fk_al_material', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['asset_id'], ['inventory_assets.id'], name='fk_al_asset', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_al_order', 'assembly_lines', ['order_id'], unique=False)
+
+    # —— 0015 + 0016：资产成本变更历史（索引终态升序）——
+    op.create_table('asset_cost_changes',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('asset_id', sa.Integer(), nullable=False),
+    sa.Column('old_cost', sa.NUMERIC(precision=14, scale=6), nullable=False),
+    sa.Column('new_cost', sa.NUMERIC(precision=14, scale=6), nullable=False),
+    sa.Column('diff', sa.NUMERIC(precision=14, scale=6), nullable=False),
+    sa.Column('source_type', sa.String(length=30), nullable=False),
+    sa.Column('source_id', sa.Integer(), nullable=True),
+    sa.Column('source_no', sa.String(length=60), nullable=True),
+    sa.Column('changed_by', sa.Integer(), nullable=True),
+    sa.Column('changed_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('note', sa.String(length=200), nullable=True),
+    sa.ForeignKeyConstraint(['asset_id'], ['inventory_assets.id'], name='fk_acc_asset', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['changed_by'], ['users.id'], name='fk_acc_user', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_acc_asset', 'asset_cost_changes', ['asset_id', 'changed_at'], unique=False)
+
+    # —— 0019：物资参考价 ——
+    op.add_column('materials', sa.Column('ref_price', sa.NUMERIC(precision=14, scale=4), nullable=True))
+    op.add_column('materials', sa.Column('ref_price_base', sa.NUMERIC(precision=14, scale=4), nullable=True))
+    op.add_column('materials', sa.Column('ref_price_at', sa.DateTime(timezone=True), nullable=True))
+
+    # —— 0021：疑似重复核实 ——
+    op.create_table('stock_overlap_reviews',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('move_id_auto', sa.Integer(), nullable=False),
+    sa.Column('move_id_manual', sa.Integer(), nullable=False),
+    sa.Column('status', sa.String(length=20), server_default=sa.text("'pending'"), nullable=False),
+    sa.Column('note', sa.String(length=300), nullable=True),
+    sa.Column('reviewed_by', sa.Integer(), nullable=True),
+    sa.Column('reviewed_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.CheckConstraint("status IN ('pending', 'duplicate', 'both_ok')", name='ck_sor_status'),
+    sa.ForeignKeyConstraint(['move_id_auto'], ['stock_moves.id'], name='fk_sor_auto', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['move_id_manual'], ['stock_moves.id'], name='fk_sor_manual', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['reviewed_by'], ['users.id'], name='fk_sor_user', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('move_id_auto', 'move_id_manual', name='uq_sor_pair')
+    )
+    op.create_index('ix_sor_status', 'stock_overlap_reviews', ['status'], unique=False)
+
+    # —— 0028：合同初始签订金额基线 ——
+    op.add_column('supply_contracts', sa.Column('signed_amount', sa.NUMERIC(precision=18, scale=2),
+                                                nullable=False, server_default="0"))
+    op.add_column('purchase_contracts', sa.Column('signed_amount', sa.NUMERIC(precision=18, scale=2),
+                                                  nullable=False, server_default="0"))
+
+    # —— 0029：供货下单履约方式三态 ——
+    op.add_column('supply_shipments', sa.Column('fulfillment_plan', sa.String(length=20), nullable=True))
+
+    # —— 0030：数量物料库存预留 ——
+    op.create_table('stock_reservations',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('material_id', sa.Integer(), nullable=False),
+    sa.Column('warehouse_id', sa.Integer(), nullable=False),
+    sa.Column('supply_item_id', sa.Integer(), nullable=False),
+    sa.Column('supply_shipment_id', sa.Integer(), nullable=False),
+    sa.Column('qty', sa.NUMERIC(precision=18, scale=4), nullable=False),
+    sa.Column('status', sa.String(length=20), server_default=sa.text("'active'"), nullable=False),
+    sa.Column('consumed_transfer_id', sa.Integer(), nullable=True),
+    sa.Column('created_by', sa.Integer(), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('updated_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.ForeignKeyConstraint(['material_id'], ['materials.id'], name='fk_sr_material', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['warehouse_id'], ['warehouses.id'], name='fk_sr_warehouse', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['supply_item_id'], ['supply_items.id'], name='fk_sr_item', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['supply_shipment_id'], ['supply_shipments.id'], name='fk_sr_shipment', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['consumed_transfer_id'], ['transfer_records.id'], name='fk_sr_transfer', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['created_by'], ['users.id'], name='fk_sr_created_by', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_sr_material_wh_status', 'stock_reservations',
+                    ['material_id', 'warehouse_id', 'status'], unique=False)
+    op.create_index('ix_sr_shipment', 'stock_reservations', ['supply_shipment_id'], unique=False)
+
+    # —— 0032 + 0033：同合同 SKU 转换（JSONB）——
+    op.create_table('supply_sku_conversions',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('contract_id', sa.Integer(), nullable=False),
+    sa.Column('assembly_order_id', sa.Integer(), nullable=False),
+    sa.Column('from_item_id', sa.Integer(), nullable=False),
+    sa.Column('to_item_id', sa.Integer(), nullable=False),
+    sa.Column('from_qty', sa.NUMERIC(precision=18, scale=4), nullable=False),
+    sa.Column('to_qty', sa.NUMERIC(precision=18, scale=4), nullable=False),
+    sa.Column('from_arrival_ids', postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+    sa.Column('to_arrival_id', sa.Integer(), nullable=True),
+    sa.Column('status', sa.String(length=20), server_default=sa.text("'completed'"), nullable=False),
+    sa.Column('created_by', sa.Integer(), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('voided_at', sa.DateTime(timezone=True), nullable=True),
+    sa.ForeignKeyConstraint(['contract_id'], ['supply_contracts.id'], name='fk_sku_conv_contract', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['assembly_order_id'], ['assembly_orders.id'], name='fk_sku_conv_assembly', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['from_item_id'], ['supply_items.id'], name='fk_sku_conv_from', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['to_item_id'], ['supply_items.id'], name='fk_sku_conv_to', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['to_arrival_id'], ['supply_shipments.id'], name='fk_sku_conv_arrival', ondelete='SET NULL'),
+    sa.ForeignKeyConstraint(['created_by'], ['users.id'], name='fk_sku_conv_user', ondelete='SET NULL'),
+    sa.PrimaryKeyConstraint('id')
+    )
+    op.create_index('ix_sku_conv_contract', 'supply_sku_conversions', ['contract_id'], unique=False)
+
+    # —— 0036：实物码 × 调试（模板↔物料、件级装配段、设备/记录字段）——
+    op.create_table('commissioning_template_materials',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('template_id', sa.Integer(), nullable=False),
+    sa.Column('material_id', sa.Integer(), nullable=False),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.ForeignKeyConstraint(['template_id'], ['commissioning_templates.id'], name='fk_ctm_template', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['material_id'], ['materials.id'], name='fk_ctm_material', ondelete='RESTRICT'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('template_id', 'material_id', name='uq_ctm_pair')
+    )
+    op.create_index('ix_ctm_material', 'commissioning_template_materials', ['material_id'], unique=False)
+    op.create_table('commissioning_device_assets',
+    sa.Column('id', sa.Integer(), nullable=False),
+    sa.Column('device_id', sa.Integer(), nullable=False),
+    sa.Column('asset_id', sa.Integer(), nullable=False),
+    sa.Column('seq', sa.Integer(), nullable=False),
+    sa.Column('installed_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.Column('installed_by', sa.Integer(), nullable=False),
+    sa.Column('removed_at', sa.DateTime(timezone=True), nullable=True),
+    sa.Column('removed_by', sa.Integer(), nullable=True),
+    sa.Column('remove_reason', sa.Text(), nullable=True),
+    sa.Column('note', sa.Text(), nullable=True),
+    sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
+    sa.ForeignKeyConstraint(['device_id'], ['devices.id'], name='fk_cda_device', ondelete='CASCADE'),
+    sa.ForeignKeyConstraint(['asset_id'], ['inventory_assets.id'], name='fk_cda_asset', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['installed_by'], ['users.id'], name='fk_cda_installed_by', ondelete='RESTRICT'),
+    sa.ForeignKeyConstraint(['removed_by'], ['users.id'], name='fk_cda_removed_by', ondelete='RESTRICT'),
+    sa.PrimaryKeyConstraint('id'),
+    sa.UniqueConstraint('device_id', 'seq', name='uq_cda_seq')
+    )
+    op.create_index('uq_cda_device_open', 'commissioning_device_assets', ['device_id'], unique=True, postgresql_where=sa.text('removed_at IS NULL'))
+    op.create_index('uq_cda_asset_open', 'commissioning_device_assets', ['asset_id'], unique=True, postgresql_where=sa.text('removed_at IS NULL'))
+    op.create_index('ix_cda_device', 'commissioning_device_assets', ['device_id', 'seq'], unique=False)
+    op.create_index('ix_cda_asset', 'commissioning_device_assets', ['asset_id', 'installed_at'], unique=False)
+    op.add_column('devices', sa.Column('asset_external', sa.Boolean(),
+                                       nullable=False, server_default=sa.text('false')))
+    op.add_column('commissioning_records', sa.Column('device_asset_id', sa.Integer(), nullable=True))
+    op.create_foreign_key('fk_cr_device_asset', 'commissioning_records', 'commissioning_device_assets',
+                          ['device_asset_id'], ['id'], ondelete='SET NULL')
+    op.create_index('ix_cr_device_asset', 'commissioning_records', ['device_asset_id'], unique=False)
+
     # ==================== 压平段结束 ====================
 
     _bind = op.get_bind()
@@ -2179,6 +2508,33 @@ EXECUTE FUNCTION ssr_supply_item_chain_ok()""",
         r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON wh_transfer_items FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
         # wh_transfer_orders / trg_audit_change
         r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON wh_transfer_orders FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # —— 2026-12-16 三次压平：0003~0040 新增表的审计触发器 ——
+        # asset_code_seq / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON asset_code_seq FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # inventory_assets / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON inventory_assets FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # wh_doc_assets / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON wh_doc_assets FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # asset_label_reprints / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON asset_label_reprints FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # wh_stocktake_assets / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON wh_stocktake_assets FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # assembly_orders / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON assembly_orders FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # assembly_lines / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON assembly_lines FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # asset_cost_changes / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON asset_cost_changes FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # stock_overlap_reviews / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON stock_overlap_reviews FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # stock_reservations / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON stock_reservations FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # supply_sku_conversions / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON supply_sku_conversions FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # commissioning_template_materials / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON commissioning_template_materials FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
+        # commissioning_device_assets / trg_audit_change
+        r"""CREATE TRIGGER trg_audit_change AFTER INSERT OR DELETE OR UPDATE ON commissioning_device_assets FOR EACH ROW EXECUTE FUNCTION ssr_audit_change()""",
     ]
     for _sql in _TRIGGERS:
         _bind.exec_driver_sql(_sql)
@@ -2252,14 +2608,15 @@ EXECUTE FUNCTION ssr_supply_item_chain_ok()""",
         "INSERT INTO numbering_templates (\"id\", \"template_key\", \"label\", \"prefix\", \"format\", \"is_default\", \"updated_by\", \"created_at\", \"updated_at\") VALUES (17, 'WT', '调拨单号', 'WT', '{PREFIX}-{SEQ:3}', TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
         "INSERT INTO numbering_templates (\"id\", \"template_key\", \"label\", \"prefix\", \"format\", \"is_default\", \"updated_by\", \"created_at\", \"updated_at\") VALUES (18, 'WS', '盘点单号', 'WS', '{PREFIX}-{SEQ:3}', TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
         "INSERT INTO numbering_templates (\"id\", \"template_key\", \"label\", \"prefix\", \"format\", \"is_default\", \"updated_by\", \"created_at\", \"updated_at\") VALUES (19, 'WAREHOUSE', '仓库编码', 'WH', '{PREFIX}{SEQ:3}', TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
-        "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (1, '商务专员', '系统内置：与演示账号 demo1 权限一致', '[\"commissioning:read\", \"commissioning:report\", \"commissioning:write\", \"dashboard:view\", \"match:write\", \"module:commissioning\", \"module:contract\", \"party:read\", \"supply:read\", \"supply:write\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
-        "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (2, '采购专员', '系统内置：与演示账号 demo2 权限一致', '[\"dashboard:view\", \"match:write\", \"module:contract\", \"party:read\", \"purchase:read\", \"purchase:write\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
+        "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (1, '商务专员', '系统内置：与演示账号 demo1 权限一致', '[\"commissioning:read\", \"commissioning:report\", \"commissioning:write\", \"dashboard:view\", \"match:write\", \"module:commissioning\", \"module:contract\", \"party:read\", \"supply:read\", \"supply:write\", \"material:read\", \"module:material\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
+        "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (2, '采购专员', '系统内置：与演示账号 demo2 权限一致', '[\"dashboard:view\", \"match:write\", \"module:contract\", \"party:read\", \"purchase:read\", \"purchase:write\", \"material:read\", \"module:material\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
         "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (3, '财务专员', '系统内置：与演示账号 demo3 权限一致', '[\"dashboard:view\", \"match:write\", \"module:contract\", \"purchase:read\", \"supply:read\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
-        "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (4, '只读查看员', '系统内置：与演示账号 demo4 权限一致', '[\"commissioning:read\", \"dashboard:view\", \"module:commissioning\", \"module:contract\", \"party:read\", \"purchase:read\", \"supply:read\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
+        "INSERT INTO permission_templates (\"id\", \"name\", \"description\", \"permissions\", \"is_system\", \"created_by\", \"created_at\", \"updated_at\") VALUES (4, '只读查看员', '系统内置：与演示账号 demo4 权限一致', '[\"commissioning:read\", \"dashboard:view\", \"module:commissioning\", \"module:contract\", \"party:read\", \"purchase:read\", \"supply:read\", \"material:read\", \"module:material\"]'::jsonb, TRUE, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz) ON CONFLICT DO NOTHING",
         "INSERT INTO audit_archive_config (\"id\", \"enabled_at\", \"cold_db_name\", \"hot_days\", \"paused_at\", \"last_run_at\", \"created_by\", \"updated_by\", \"updated_at\", \"auto_enabled\", \"auto_hour\", \"last_auto_at\", \"cold_mode\", \"cold_host\", \"cold_port\", \"cold_user\", \"cold_password_enc\", \"conn_changed_at\", \"verified_at\") VALUES (1, NULL, NULL, 180, NULL, NULL, NULL, NULL, '2026-11-09T13:26:29.087155+00:00'::timestamptz, FALSE, 3, NULL, 'same_instance', NULL, NULL, NULL, NULL, NULL, NULL) ON CONFLICT DO NOTHING",
         "INSERT INTO library_tags (\"id\", \"parent_id\", \"name\", \"created_at\", \"updated_at\", \"exclusive\") VALUES (1, NULL, '调试资料', '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz, TRUE) ON CONFLICT DO NOTHING",
         "INSERT INTO library_tags (\"id\", \"parent_id\", \"name\", \"created_at\", \"updated_at\", \"exclusive\") VALUES (2, 1, '调试记录', '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz, FALSE) ON CONFLICT DO NOTHING",
         "INSERT INTO library_tags (\"id\", \"parent_id\", \"name\", \"created_at\", \"updated_at\", \"exclusive\") VALUES (3, 1, '调试指南', '2026-11-09T13:26:29.087155+00:00'::timestamptz, '2026-11-09T13:26:29.087155+00:00'::timestamptz, FALSE) ON CONFLICT DO NOTHING",
+        "INSERT INTO asset_code_seq (\"id\", \"next_seq\", \"updated_at\") VALUES (1, 1, '2026-12-16T12:00:00+00:00'::timestamptz) ON CONFLICT DO NOTHING",
     ]
     for _sql in _SEEDS:
         _bind.exec_driver_sql(_sql)
@@ -2275,6 +2632,32 @@ EXECUTE FUNCTION ssr_supply_item_chain_ok()""",
 
 
 def downgrade() -> None:
+    # —— 2026-12-16 三次压平新增对象（先拆外键/列，再按依赖倒序删表）——
+    op.drop_column('devices', 'asset_external')
+    op.drop_index('ix_cr_device_asset', table_name='commissioning_records')
+    op.drop_constraint('fk_cr_device_asset', 'commissioning_records', type_='foreignkey')
+    op.drop_column('commissioning_records', 'device_asset_id')
+    op.drop_column('supply_shipments', 'fulfillment_plan')
+    op.drop_column('purchase_contracts', 'signed_amount')
+    op.drop_column('supply_contracts', 'signed_amount')
+    op.drop_index('ix_sm_supply_contract', table_name='stock_moves')
+    op.drop_index('ix_sm_purchase_contract', table_name='stock_moves')
+    op.drop_constraint('ck_sm_entry_origin', 'stock_moves', type_='check')
+    op.drop_column('stock_moves', 'supply_contract_id')
+    op.drop_column('stock_moves', 'purchase_contract_id')
+    op.drop_column('stock_moves', 'entry_origin')
+    op.drop_index('ix_pn_contract', table_name='project_nodes')
+    op.drop_constraint('fk_pn_contract', 'project_nodes', type_='foreignkey')
+    op.drop_column('project_nodes', 'contract_id')
+    for _col in ('ref_price_at', 'ref_price_base', 'ref_price', 'tracking_mode'):
+        op.drop_column('materials', _col)
+    for _t in (
+        'commissioning_device_assets', 'commissioning_template_materials',
+        'supply_sku_conversions', 'stock_reservations', 'stock_overlap_reviews',
+        'asset_cost_changes', 'assembly_lines', 'assembly_orders', 'wh_stocktake_assets',
+        'asset_label_reprints', 'wh_doc_assets', 'inventory_assets', 'asset_code_seq',
+    ):
+        op.drop_table(_t)
     # ### commands auto generated by Alembic - please adjust! ###
     op.drop_index(op.f('ix_commissioning_record_items_record_id'), table_name='commissioning_record_items')
     op.drop_table('commissioning_record_items')

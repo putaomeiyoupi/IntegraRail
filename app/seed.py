@@ -129,6 +129,7 @@ _RESET_TABLES: tuple = (
     "inventory_assets",   # 资产台账（FK→project_nodes/warehouses/materials/customers/contracts/users）
     "user_project_permission",   # 项目节点级授权（FK→users/project_nodes）
     "commissioning_categories",   # 调试分类（FK→project_nodes）
+    "commissioning_locations",    # 位置树（2026-12-16；FK→project_nodes + 自引用）
     "commissioning_stages",   # 调试阶段（FK→project_nodes）
     "devices",   # 调试设备（FK→project_nodes）
     "wh_outbound_orders",   # 出库单（FK→project_nodes）

@@ -23,8 +23,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import models, schemas
 from ..constants import COMMISSIONING_PASSED
 from ..commissioning_perm import ACCESS_READ, build_project_acl_from_db
+from ..commissioning_device_fields import bound_fields_map
 from ..database import get_db
 from ..permissions import ADMIN_CODE, has_permission, require_any
+from .comm_location import install_location_text, location_path_map
 
 router = APIRouter(prefix="/commissioning/print", tags=["调试管理-打印"])
 
@@ -146,6 +148,12 @@ async def print_options(
     if vis is not None:
         dev_q = dev_q.where(models.Device.project_node_id.in_(vis))
     devs = (await db.execute(dev_q.order_by(models.Device.code))).scalars().all()
+    loc_paths = await location_path_map(db, [d.location_id for d in devs if d.location_id is not None])
+    # 2026-12-16（R-0416）：在装实物码期间名称/型号/序列号取自实物码（实时派生）
+    bound_fields = await bound_fields_map(db, [d.id for d in devs])
+    def _dev_field(d, key):
+        bf = bound_fields.get(d.id)
+        return bf.get(key) if bf else getattr(d, key)
 
     node_name = {n.id: n.name for n in all_nodes}
     cat_ids = {d.category_id for d in devs}
@@ -178,8 +186,8 @@ async def print_options(
 
     dev_out = [
         schemas.PrintOptionsDevice(
-            id=d.id, code=d.code, name=d.name, model=d.model,
-            install_location=d.install_location,
+            id=d.id, code=d.code, name=_dev_field(d, "name"), model=_dev_field(d, "model"),
+            install_location=install_location_text(d, loc_paths),
             category_name=cat_name.get(d.category_id),
             category_id=d.category_id,
             template_id=d.template_id,
@@ -398,6 +406,13 @@ async def print_payload(
         seg_dev_ids = {s.device_id for s in segs}
         devs = [d for d in devs if d.id in seg_dev_ids]
         dev_ids = [d.id for d in devs]
+
+    loc_paths = await location_path_map(db, [d.location_id for d in devs if d.location_id is not None])
+    # 2026-12-16（R-0416）：在装实物码期间设备名称/型号/序列号取自实物码（实时派生）
+    bound_fields = await bound_fields_map(db, [d.id for d in devs])
+    def _dev_field(d, key):
+        bf = bound_fields.get(d.id)
+        return bf.get(key) if bf else getattr(d, key)
 
     # 所选设备的**全部**装配段 —— 一次批量。这里有两个必须分开的概念：
     #   ① `segs_by_dev` = 该设备的**全部**段：判「当前件 = seq 最大」要用它，
@@ -620,7 +635,7 @@ async def print_payload(
             sig = _signature(defs)        # 项签名 = 设备 × 阶段（同模板不同阶段本就不同）
             sig_map[(dev.id, sid)] = sig
             base = dict(
-                device_id=dev.id, device_code=dev.code, device_name=dev.name,
+                device_id=dev.id, device_code=dev.code, device_name=_dev_field(dev, "name"),
                 stage_id=sid, stage_name=st.name,
             )
 
@@ -636,7 +651,7 @@ async def print_payload(
                 # R-0320：base 是 dict[str, object]（dict() 字面量推断），解包给 Pydantic
                 #   模型时类型信息丢失 —— TypedDict 能解决但为一行构造引入类型定义不划算。
                 not_done.append(schemas.PrintNotDoneOut(
-                    reason="no_record", **base))  # type: ignore[arg-type]
+                    reason="no_record", **base))
                 continue
 
             if body.mode == "record":
@@ -667,8 +682,9 @@ async def print_payload(
                         signature=sig,
                     )
                 g.devices.append(schemas.PrintDeviceOut(
-                    id=dev.id, code=dev.code, name=dev.name, model=dev.model,
-                    install_location=dev.install_location,
+                    id=dev.id, code=dev.code,
+                    name=_dev_field(dev, "name"), model=_dev_field(dev, "model"),
+                    install_location=install_location_text(dev, loc_paths),
                     project_name=proj_name,
                     template_id=dev.template_id,
                     template_name=(tpl_names.get(dev.template_id) if dev.template_id is not None else None),
@@ -682,7 +698,7 @@ async def print_payload(
 
             # ---- report ----
             if not defs:
-                not_done.append(schemas.PrintNotDoneOut(reason="no_items", **base))  # type: ignore[arg-type]
+                not_done.append(schemas.PrintNotDoneOut(reason="no_items", **base))
                 continue
 
             # 🔴 2026-10-20（`R-0208`）：**逐项取「最新一条」**，不再取「最后一次 passed」。
@@ -700,7 +716,7 @@ async def print_payload(
                 # ⚠️ 文案/枚举沿用 `last_failed`（schema 的 Literal 契约），但**语义已变**：
                 #   现在是「有项的最新一次结果不是通过」，不再指「最后一轮整体未过」。
                 not_done.append(schemas.PrintNotDoneOut(
-                    reason="last_failed", **base, detail=failed[:MAX_DETAIL_NAMES]))  # type: ignore[arg-type]
+                    reason="last_failed", **base, detail=failed[:MAX_DETAIL_NAMES]))
                 continue
 
             picked: List[schemas.PrintItemOut] = []
@@ -721,7 +737,7 @@ async def print_payload(
                 # 走到这里 = 有项**从未被提交过**（不是"数据不自洽"了 ——
                 # `R-0208` 允许分轮提交，部分项本轮/往轮没测是**正常状态**）。
                 not_done.append(schemas.PrintNotDoneOut(
-                    reason="missing_items", **base, detail=missing[:MAX_DETAIL_NAMES]))  # type: ignore[arg-type]
+                    reason="missing_items", **base, detail=missing[:MAX_DETAIL_NAMES]))
                 continue
 
             key = (dev.template_id, sid, grp_seg)
@@ -734,8 +750,9 @@ async def print_payload(
                     signature=sig,
                 )
             g.devices.append(schemas.PrintDeviceOut(
-                id=dev.id, code=dev.code, name=dev.name, model=dev.model,
-                install_location=dev.install_location,
+                id=dev.id, code=dev.code,
+                name=_dev_field(dev, "name"), model=_dev_field(dev, "model"),
+                install_location=install_location_text(dev, loc_paths),
                 template_id=dev.template_id,
                 template_name=(tpl_names.get(dev.template_id) if dev.template_id is not None else None),
                 project_name=proj_name,

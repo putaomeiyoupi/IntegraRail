@@ -89,6 +89,7 @@ class DeviceReadLite(BaseModel):
     id: int
     code: str
     name: Optional[str] = None
+    model: Optional[str] = None          # 2026-12-16（R-0416）：绑定实物码时来自物料规格
     status: str = "pending"
     serial_no: Optional[str] = None
     asset_external: bool = False
