@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -216,6 +217,97 @@ async def save_settings(
     cfg = await _get_or_create(db)
     await _apply_settings(db, cfg, payload, current_user)
     await db.commit()
+    await db.refresh(cfg)
+    return _cfg_dict(cfg)
+
+
+class EnableAtomicBody(BaseModel):
+    """启用 + 完整设置**原子提交**入参（WP13-C：全字段必填、无默认覆盖）。
+
+    ⚠️ 不复用 `SettingsBody` 的默认值做「半更新」：所有设置字段必填（密码除外——前端永不
+    回显已存密码，`cold_password=None` 表示沿用已存密码），避免默认值把已存 remote 配置
+    打回同实例（2026-11-09 的旧坑）。设置与 `enabled_at` 在**同一 app 库事务**提交；
+    冷库建库/建表为事务外幂等副作用，失败则配置不变、重试安全。
+    """
+
+    cold_mode: str
+    cold_db_name: str
+    cold_host: Optional[str] = None
+    cold_port: Optional[int] = None
+    cold_user: Optional[str] = None
+    cold_password: Optional[str] = None
+    hot_days: int
+    auto_enabled: bool
+    auto_hour: int
+    confirm: bool
+
+
+@router.post("/enable-atomic", summary="原子启用审计冷库归档（设置 + enabled_at 同一事务）")
+async def enable_atomic(
+    payload: EnableAtomicBody,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """WP13-C：单请求原子启用 —— 先完成全部校验与冷库准备，再「写设置 + 置 enabled_at」一次提交。
+
+    失败（权限/必填/连接不可达/冷库准备失败）时，应用库配置**完全不变**（无半更新）。
+    旧 `PUT /settings` + `POST /enable` 为兼容既有调用保留；前端启用改走本端点。
+    """
+    _admin_only(current_user)
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="必须勾选「我确认启用后不可取消」才能启用")
+    cfg = await db.get(models.AuditArchiveConfig, 1)
+    if cfg is not None and cfg.enabled_at is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="审计分库已启用，不可重复启用、也不可取消；如需停止搬运请用「暂停归档」",
+        )
+    if not (payload.cold_db_name or "").strip():
+        raise HTTPException(status_code=400, detail="必须先填写冷库名")
+    if payload.cold_mode not in COLD_MODE_CHOICES:
+        raise HTTPException(status_code=400, detail=f"冷库形态只允许 {list(COLD_MODE_CHOICES)}")
+    if payload.cold_mode == "remote" and (not (payload.cold_host or "").strip()
+                                          or not (payload.cold_user or "").strip()):
+        raise HTTPException(status_code=400, detail="独立实例模式需填写主机与用户名")
+
+    created_row = cfg is None
+    if cfg is None:
+        cfg = models.AuditArchiveConfig(id=1, hot_days=payload.hot_days, cold_mode="same_instance")
+        db.add(cfg)
+    # 1) 在内存/未提交事务里应用完整设置（含 validate_db_name / 保留期 / 小时 / 端口校验）
+    settings_body = SettingsBody(
+        cold_mode=payload.cold_mode, cold_db_name=payload.cold_db_name,
+        cold_host=payload.cold_host, cold_port=payload.cold_port,
+        cold_user=payload.cold_user, cold_password=payload.cold_password,
+        hot_days=payload.hot_days, auto_enabled=payload.auto_enabled,
+        auto_hour=payload.auto_hour, confirm_conn_change=False,
+    )
+    await _apply_settings(db, cfg, settings_body, current_user)
+    # 2) 冷库建库/建表（幂等外部副作用；失败即抛 400，未提交的配置修改随回滚丢弃）
+    try:
+        await ensure_cold_database(settings.database_url, cfg)
+        await ensure_cold_tables(settings.database_url, cfg)
+    except ColdConfigError as exc:
+        if created_row:
+            await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PermissionError as exc:
+        if created_row:
+            await db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        if created_row:
+            await db.rollback()
+        raise HTTPException(status_code=400, detail=f"冷库准备失败：{type(exc).__name__}: {exc}") from exc
+    # 3) 设置 + enabled_at 同一事务一次提交
+    cfg.enabled_at = datetime.now(timezone.utc)
+    cfg.created_by = current_user.id
+    cfg.updated_by = current_user.id
+    try:
+        await db.commit()
+    except Exception:
+        await db.rollback()
+        raise
     await db.refresh(cfg)
     return _cfg_dict(cfg)
 

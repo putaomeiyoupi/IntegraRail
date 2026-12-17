@@ -714,11 +714,12 @@ async function arcEnable(){
   if(body.cold_mode==="remote" && (!body.cold_host || !body.cold_user)){
     if(msg) msg.innerHTML='<span class="err">独立实例模式需填写主机与用户名</span>'; return;
   }
-  if(msg) msg.textContent="启用中（会创建冷库并建表，可能需要几秒）…";
+  if(msg) msg.textContent="启用中（校验并准备冷库后，一次性保存设置并启用）…";
   try{
-    await api("/audits/archive/settings", { method:"PUT", body: JSON.stringify(body) });
-    // 设置已在上一行保存；/enable 只收 confirm（2026-11-09 起不再接受设置字段）
-    await api("/audits/archive/enable", { method:"POST", body: JSON.stringify({ confirm:true }) });
+    // WP13-C：单请求原子启用（设置 + enabled_at 同一事务；失败不改任何配置）
+    await api("/audits/archive/enable-atomic", {
+      method: "POST", body: JSON.stringify(Object.assign({}, body, { confirm: true })),
+    });
     toast("审计分库已启用（不可撤销，只能暂停）");
     renderAuditArchive();
   }catch(e){ if(msg) msg.innerHTML=`<span class="err">${esc((e&&e.message)||e)}</span>`; }

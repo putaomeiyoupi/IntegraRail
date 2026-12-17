@@ -85,15 +85,21 @@ async def delete_attachment(
     current_user: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除单条附件（同时删除物理文件）。权限按附件归属动态校验。"""
+    """删除单条附件（同时删除物理文件）。权限按附件归属动态校验。
+
+    标签级 ACL 写闸（D7=A / WP8，与 `update_attachment` 改标签同口径）：
+    - `LIB_OWNER_TYPES`（library）与 `ARCHIVE_OWNER_TYPES`（material / supply_shipment /
+      purchase_arrival 等已归档业务附件）均须对文件每个标签有写授权；
+    - 未打标签的业务附件不进入标签 ACL 分支（沿用开放语义），仍受业务侧归属写闸约束。
+    """
     att = await db.get(models.Attachment, att_id)
     if not att:
         raise HTTPException(status_code=404, detail="附件不存在")
     await _ensure_attachment_access(
         request, current_user, db, att.owner_type, att.owner_id, need_write=True
     )
-    if att.owner_type in LIB_OWNER_TYPES:
-        # 标签级 ACL（写）：删除须对文件每个标签有写授权（防删除看不见的文件）
+    if att.owner_type in LIB_OWNER_TYPES or att.owner_type in ARCHIVE_OWNER_TYPES:
+        # 标签级 ACL（写）：删除须对文件每个标签有写授权（防删除看不见/无写权的归档文件）
         await _require_file_tag_access(
             db, current_user, owner_type=att.owner_type,
             read_tags=[t.id for t in (att.tags or [])],

@@ -1,4 +1,8 @@
-"""物资分类主数据接口（2026-09-01 树形化：单亲树 + 跨父同名，按供货合同隔离）。
+"""供货合同分类接口（合同级；2026-09-01 树形化：单亲树 + 跨父同名，按供货合同隔离）。
+
+数据归属 = 供货合同子树（`categories.contract_id` 必填），不是全局物资主数据。
+权限 = 合同级 `supply:read`（查询）/ `supply:write`（增改删）+ 合同级 ACL（`_ensure_contract_scope`）；
+**不依赖 `party:*`**（WP3 收口）。
 
 分类主数据从「全局共享」下沉为「合同级」（contract_id），再树形化（parent_id 自引用）：
 - 每个下级有且只有一个上级：parent_id 单值结构天然满足；
@@ -18,13 +22,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError
 
 from ..database import get_db
-from ..permissions import require_permission, has_permission, ADMIN_CODE
+from ..permissions import has_permission, ADMIN_CODE
 from ..contract_acl import ContractType, get_user_contract_perms, effective_contract_codes
 from ..deps import get_current_user
 from ..cate_levels import MAX_CATE_LEVEL, CATE_LABELS  # 分类层级容量「单一真源」
 from .. import models, schemas
 
-router = APIRouter(prefix="/categories", tags=["物资分类主数据"])
+router = APIRouter(prefix="/categories", tags=["供货合同分类"])
 
 
 async def _ensure_contract_scope(db: AsyncSession, request: Request, user: models.User,
@@ -43,8 +47,7 @@ async def _ensure_contract_scope(db: AsyncSession, request: Request, user: model
         raise HTTPException(status_code=403, detail=f"无权访问该供货合同的分类（缺 {need}）")
 
 
-@router.get("", response_model=List[schemas.CategoryRead],
-            dependencies=[Depends(require_permission("party:read"))])
+@router.get("", response_model=List[schemas.CategoryRead])
 async def list_categories(request: Request,
                           contract_id: int,
                           level: Optional[int] = None,
@@ -74,8 +77,7 @@ async def list_categories(request: Request,
     return rows
 
 
-@router.post("", response_model=schemas.CategoryRead,
-             dependencies=[Depends(require_permission("party:write"))])
+@router.post("", response_model=schemas.CategoryRead)
 async def create_category(
     request: Request,payload: schemas.CategoryCreate,
 
@@ -131,8 +133,7 @@ async def create_category(
     return cat
 
 
-@router.patch("/{cat_id}", response_model=schemas.CategoryRead,
-              dependencies=[Depends(require_permission("party:write"))])
+@router.patch("/{cat_id}", response_model=schemas.CategoryRead)
 async def update_category(
     request: Request,cat_id: int, payload: schemas.CategoryUpdate,
 
@@ -167,7 +168,7 @@ async def update_category(
     return cat
 
 
-@router.delete("/{cat_id}", dependencies=[Depends(require_permission("party:write"))])
+@router.delete("/{cat_id}")
 async def delete_category(
     request: Request,cat_id: int,
 

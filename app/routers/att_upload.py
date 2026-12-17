@@ -67,8 +67,11 @@ async def upload_attachments(
     批内每个文件会为**每个 owner 各建一行** —— 字节只传一次、物理文件也只落一份，
     100 台设备 = **1 次 HTTP 请求**（此前是 100 次全量上传）。
 
-    权限按附件归属动态校验（material→party:write，supply_shipment→所属合同 supply:write，
-    purchase_arrival→所属合同 purchase:write），缺对应权限返回 403。
+    权限按附件归属动态校验（`_ensure_attachment_access` 为唯一真源）：`material` →
+    `material:read/write`；`library` → `library:*`；`commissioning_*` → `commissioning:*`
+    + 项目节点 ACL；`supply_shipment` / `supply_transfer` / `purchase_arrival` /
+    `purchase_signoff` → 所属合同的合同级 ACL（`supply:*` / `purchase:*`）；`asset` →
+    `warehouse:read/write`。缺对应权限返回 403。
     ⚠️ 多目标时**逐个**校验：任一个目标无权即整批 403（不做"部分成功"，
     否则用户无从判断到底哪台挂上了）。
     tags：可选，逗号分隔的标签 id（资料库 owner_type 场景；对批内所有文件生效）。

@@ -450,6 +450,7 @@ async function uNewUser(){
         <span><span class="t">${esc(m.label)}</span><span class="c">${esc(m.code)}</span></span>
       </label>`).join("")}
     </div>
+    <div class="muted u-fs11 u-mt6">单模块账号可独立使用对应模块；供需匹配岗需同时授予供货/采购读权限（supply:read / purchase:read）。</div>
     <div id="nu_err" class="err"></div>
     <div class="u-mt14 u-row-end u-df" >
       <button class="ghost sm" data-act="closeModal">取消</button>
@@ -766,6 +767,7 @@ const UM_MODULES = [
 ];
 
 global._moduleScope = null;   // {module 码: {gates:[...], groups:[...]}}，懒加载缓存
+global._permBundles = null;   // {modules:{mod:{read,operate,sensitive}}, system:[], sensitive:[]}，懒加载缓存
 global._umMemo = {};          // pfx -> {模块准入码: [因它关闭而被取消勾选的权限码]}（未保存的"暂存"）
 global._umOrig = { up: [], tp: [] };      // 进入时的**界面值**快照（脏标记基准）
 global._umRaw  = { up: [], tp: [] };      // 服务端原值（保存前提示「会一并移除 N 项」用）
@@ -780,6 +782,75 @@ async function loadModuleScope(){
   catch(e){ console.warn("[users] 模块口径加载失败（准入表会退化为无闸门提示）", e); }
   global._moduleScope = (r && typeof r === "object") ? r : {};
   return global._moduleScope;
+}
+
+async function loadPermissionBundles(){
+  if(global._permBundles) return global._permBundles;
+  let r = null;
+  try{ r = await api("/permissions/bundles"); }
+  catch(e){ console.warn("[users] 模块包数据加载失败，回退为逐项权限表", e); }
+  global._permBundles = (r && typeof r === "object" && r.modules) ? r : null;
+  return global._permBundles;
+}
+
+/** 某模块三态按钮的 HTML（data-um-bstate 供 e2e/同步使用；码/包组成全部来自接口）。 */
+function umBundleBtnHtml(mod, st, txt){
+  return `<button type="button" class="um-segbtn" data-um-bstate="${escA(st)}"
+    data-act="Users.edBundleClick" data-args="${escA(JSON.stringify([mod, st, '$el']))}">${esc(txt)}</button>`;
+}
+
+/** 模块权限包（三态 + 敏感动作 + 系统管理）：只用接口返回的包组成，不写死层-2码。 */
+function edBundleHtml(pfx, perms, locked){
+  const pb = global._permBundles;
+  if(!pb) return "";
+  const has = c => (perms||[]).indexOf(c) >= 0;
+  const cards = UM_MODULES.map(m=>{
+    const b = (pb.modules||{})[m.code] || {read:[],operate:[],sensitive:[]};
+    const sens = (b.sensitive||[]).map(c=>`<label class="um-sensrow">
+        <input type="checkbox" data-um-sens="${escA(c)}" ${has(c)?"checked":""} ${locked?"disabled":""}
+          ${has(m.code)?"":"disabled"} aria-label="敏感动作 ${escA(permLabel(c))}"
+          data-act="Users.edSensitiveClick" data-ev="change" data-args="[&quot;$el&quot;]">
+        <span class="um-sens-txt">⚠ ${esc(permLabel(c))} <span class="um-mono">${esc(c)}</span></span></label>`).join("");
+    return `<div class="um-bundle" data-um-bundle="${escA(m.code)}">
+      <div class="um-bundle-hd"><b>${esc(m.name)}</b>
+        <span class="muted u-fs12">${esc(m.desc)}</span>
+        <span class="fx1"></span>
+        <span class="pill ${has(m.code)?"ok":"warn"}" data-um-bsum-pill="${escA(m.code)}"></span>
+      </div>
+      <div class="um-seg" role="group" aria-label="${escA(m.name)}权限包">
+        ${umBundleBtnHtml(m.code,"none","不可见")}
+        ${umBundleBtnHtml(m.code,"read","只读")}
+        ${umBundleBtnHtml(m.code,"operate","可操作")}
+        <span class="um-bsum" data-um-bsum="${escA(m.code)}"></span>
+      </div>
+      <div class="um-sens" data-um-sensbox="${escA(m.code)}">
+        <span class="um-sens-hd">敏感动作（需单独勾选，不随「可操作」自动授予）：</span>
+        ${sens || '<span class="muted u-fs12">无</span>'}
+        <span class="muted u-fs12 um-senshint" data-um-senshint="${escA(m.code)}"></span>
+      </div>
+    </div>`;
+  }).join("");
+  const sysRows = (pb.system||[]).map(c=>`<label class="um-sysrow">
+      <input type="checkbox" data-um-system="${escA(c)}" ${has(c)?"checked":""} ${locked?"disabled":""}
+        aria-label="${escA(permLabel(c))}" data-act="Users.edSystemClick" data-ev="change" data-args="[&quot;$el&quot;]">
+      <span>${esc(permLabel(c))} <span class="um-mono">${esc(c)}</span></span></label>`).join("");
+  return `<div class="um-layer"><span class="um-num">0</span><b>模块权限包 —— 选模块就能用（默认按需授权，未授即不可见）</b>
+      <span class="fx1"></span>${locked?'<span class="pill warn">系统内置·不可编辑</span>':""}</div>
+    <p class="muted u-fs12 u-lh17 u-mb8">「可操作」只给该模块的常规功能；<b>过账 / 调账 / 档案 / 阶段编排 / 系统管理</b>默认不打包，需在下方单独勾选。
+      底层仍存现有细粒度权限码（无迁移、后端判定不变）；权限不足时既有请求仍会被后端 403 拦截。
+      <br><b>单模块账号可独立使用对应模块全部功能</b>（跨模块只读走最小候选接口）；<b>供需匹配岗</b>（match:write）需同时授予供货/采购读权限（supply:read / purchase:read）。</p>
+    <div class="um-bundles">${cards}</div>
+    <div class="um-sysbox"><b>系统管理（独立显式勾选，不进任何模块包）</b>
+      <div class="um-sysrows">${sysRows || '<span class="muted u-fs12">无</span>'}</div></div>`;
+}
+
+/** 旧两层表（准入 + 逐项权限）：收进「高级」折叠区；无模块包数据时直接展开作为回退。 */
+function edAdvancedHtml(pfx, perms, locked){
+  const body = edL1Html(pfx, perms, locked) + edL2Html(pfx, perms, locked);
+  if(!global._permBundles){
+    return `<div class="err u-mb8">模块包数据加载失败，已回退为逐项权限表。</div>${body}`;
+  }
+  return `<details class="um-adv"><summary>高级：逐项权限（专业）</summary>${body}</details>`;
 }
 
 /** 分组名 -> 模块访问码（供下半表把「模块未准入」的分组压暗）。 */
@@ -996,7 +1067,7 @@ function edL2Html(pfx, perms, locked){
     const n = g.items.filter(p=>has(p.code)).length;
     const head = `<tr class="um-grp"><td colspan="3">${esc(g.t)}
       <span class="pill" data-um-gc="${escA(g.t)}">已勾 ${n} / ${g.items.length}</span>
-      ${off?`<span class="pill warn">模块未准入</span>`:""}</td></tr>`;
+      ${mod?`<span class="pill warn${off?"":" hidden"}" data-um-off="${escA(g.t)}">模块未准入</span>`:""}</td></tr>`;
     const rows = g.items.map(p=>`<tr class="${off?"um-off":""}" data-um-row="${escA(g.t)}">
       <td class="tac"><input type="checkbox" class="u-wauto" name="um_perm" data-um-code="${escA(p.code)}"
         ${has(p.code)?"checked":""} ${(locked||off)?"disabled":""} aria-label="${escA(p.label||p.code)}"
@@ -1115,6 +1186,13 @@ function edSync(pfx){
     let n = 0;
     rs.forEach(tr=>{ const c = tr.querySelector("input[data-um-code]"); if(c && c.checked) n++; });
     el.textContent = "已勾 " + n + " / " + rs.length;
+    // 组头「模块未准入」徽标同样按**当前开关态**同步：初始渲染只算对进场那一刻，
+    // 交互里关/开准入必须跟着显隐（2026-12-16：只开调试管理时仍停在「只有资料库未准入」的旧态）。
+    const pill = p.querySelector('[data-um-off="'+gname+'"]');
+    if(pill){
+      const mod = umGroupModule(gname);
+      pill.classList.toggle("hidden", !(mod && !swOn(mod)));
+    }
   });
   const l2 = document.getElementById(pfx+"_l2cnt");
   if(l2) l2.textContent = "已勾 " + sel + " / " + umTotalCodes() + " 个码";
@@ -1126,7 +1204,123 @@ function edSync(pfx){
     tip.textContent = sb.scrollHeight > sb.clientHeight + 1
       ? (UM_MODULES.length + " 个准入开关在上半（不滚动）· 下面这 " + rows + " 项在本区内滚动") : "";
   }
+  edBundleSync(pfx);
   edSyncDirty(pfx);
+}
+
+/** 按底层 checkbox 派生模块包三态/摘要/敏感可用性（只更新派生 DOM，不重建面板）。 */
+function edBundleSync(pfx){
+  const p = edRoot(pfx);
+  const pb = global._permBundles;
+  if(!p || !pb) return;
+  const locked = !!global._edLocked[pfx];
+  const box = c => { const el = p.querySelector('[data-um-code="'+c+'"]'); return !!(el && el.checked); };
+  const swOn = c => { const el = p.querySelector('[data-um-mod="'+c+'"]'); return !!(el && el.checked); };
+  UM_MODULES.forEach(m=>{
+    const card = p.querySelector('[data-um-bundle="'+m.code+'"]');
+    if(!card) return;
+    const b = (pb.modules||{})[m.code] || {read:[],operate:[],sensitive:[]};
+    const read = b.read||[], operate = b.operate||[], sensitive = b.sensitive||[];
+    const members = read.concat(operate, sensitive);
+    const owned = members.filter(box);
+    const modOn = swOn(m.code);
+    const sensOn = sensitive.filter(box);
+    let state = "none";
+    if(modOn || owned.length){
+      if(operate.some(box)) state = "operate";
+      else if(read.some(box) || modOn) state = "read";
+      else state = "read";
+    }
+    const std = state === "operate" ? new Set(read.concat(operate)) : (state === "read" ? new Set(read) : new Set());
+    let partial = false;
+    if(state !== "none"){
+      if(!modOn || owned.length !== std.size) partial = true;
+      else { for(const c of std){ if(!box(c)){ partial = true; break; } } }
+    }
+    card.querySelectorAll("[data-um-bstate]").forEach(btn=>{
+      const st = btn.getAttribute("data-um-bstate");
+      btn.classList.toggle("on", st === state);
+      btn.disabled = locked;
+    });
+    const pill = card.querySelector("[data-um-bsum-pill]");
+    if(pill){
+      const zh = state === "operate" ? "可操作" : (state === "read" ? "只读" : "不可见");
+      pill.textContent = zh + (partial ? " · 部分/自定义" : "") + (sensOn.length ? " · 敏感 " + sensOn.length + " 项" : "");
+      pill.className = "pill " + (state === "none" ? "warn" : (partial || sensOn.length ? "" : "ok"));
+    }
+    const sum = card.querySelector("[data-um-bsum]");
+    if(sum){
+      const stxt = owned.length ? ("已选：" + owned.map(c=>permLabel(c)).join("、")) : "未选任何权限";
+      sum.textContent = stxt;
+      sum.title = stxt;
+    }
+    card.querySelectorAll("[data-um-sens]").forEach(ck=>{
+      const c = ck.getAttribute("data-um-sens");
+      ck.checked = box(c);
+      ck.disabled = locked || !modOn;
+    });
+    const hint = card.querySelector("[data-um-senshint]");
+    if(hint) hint.textContent = (state === "none" && sensitive.length) ? "先选「只读」或「可操作」才能勾选敏感动作" : "";
+  });
+  p.querySelectorAll("[data-um-system]").forEach(ck=>{
+    const c = ck.getAttribute("data-um-system");
+    ck.checked = box(c);
+    ck.disabled = locked;
+  });
+}
+
+/** 模块三态按钮：确定性写入目标集（不可见=清空含敏感；只读=准入+只读包；可操作=准入+只读+操作包，敏感保持现状）。 */
+function edBundleClick(mod, target, el){
+  const pfx = edPfxOf(el);
+  if(!pfx) return;
+  if(global._edLocked[pfx]) return;
+  const p = edRoot(pfx);
+  const pb = global._permBundles;
+  const b = pb && pb.modules && pb.modules[mod];
+  if(!p || !b) return;
+  // 注意：这里**不能**因 `disabled` 跳过 —— 模块切到可见前其成员码行是禁用态（derived 禁用），
+  // 若只改 module 开关就会留下「准入开了但读/操作码没勾」的半截包；locked 已在上面挡住。
+  const set = (sel, v) => { const el2 = p.querySelector(sel); if(el2) el2.checked = v; };
+  const wantMod = target !== "none";
+  set('[data-um-mod="'+mod+'"]', wantMod);
+  (b.read||[]).forEach(c=>set('[data-um-code="'+c+'"]', target === "read" || target === "operate"));
+  (b.operate||[]).forEach(c=>set('[data-um-code="'+c+'"]', target === "operate"));
+  if(target !== "operate"){
+    (b.sensitive||[]).forEach(c=>set('[data-um-code="'+c+'"]', false));
+  }
+  const memo = global._umMemo[pfx] || (global._umMemo[pfx] = {});
+  memo[mod] = [];
+  edSync(pfx);
+}
+
+/** 敏感动作开关：直接改底层 checkbox（先保证准入与隐含读码存在）。 */
+function edSensitiveClick(el){
+  const pfx = edPfxOf(el);
+  if(!pfx) return;
+  const p = edRoot(pfx);
+  const mod = el.closest ? el.closest("[data-um-bundle]") : null;
+  const modCode = mod ? mod.getAttribute("data-um-bundle") : null;
+  const c = el.getAttribute("data-um-sens");
+  const box = p && p.querySelector('[data-um-code="'+c+'"]');
+  if(!box) return;
+  if(el.checked){
+    if(modCode){ const sw = p.querySelector('[data-um-mod="'+modCode+'"]'); if(sw) sw.checked = true; }
+    const read = umReadImplied(c);
+    if(read){ const r = p.querySelector('[data-um-code="'+read+'"]'); if(r) r.checked = true; }
+  }
+  box.checked = !!el.checked;
+  edSync(pfx);
+}
+
+/** 系统管理码开关：镜像到底层 checkbox。 */
+function edSystemClick(el){
+  const pfx = edPfxOf(el);
+  if(!pfx) return;
+  const p = edRoot(pfx);
+  const c = el.getAttribute("data-um-system");
+  const box = p && p.querySelector('[data-um-code="'+c+'"]');
+  if(box) box.checked = !!el.checked;
+  edSync(pfx);
 }
 
 /** 任一处勾选 / 开关变化后的统一入口。
@@ -1194,6 +1388,7 @@ async function upInit(){
   try{
     await loadPermCatalog();
     await loadModuleScope();
+    await loadPermissionBundles();
     const res = await api("/users");
     global._uUsers = Array.isArray(res) ? res : [];
   }catch(e){
@@ -1304,8 +1499,8 @@ function upPanelHtml(){
         title="${escA(noteTitle)}">${esc(noteText)}</span>
       ${tplSel}
     </div>
-    ${edL1Html("up", perms, locked)}
-    ${edL2Html("up", perms, locked)}
+    ${edBundleHtml("up", perms, locked)}
+    ${edAdvancedHtml("up", perms, locked)}
     <div class="d-flex u-row-center u-g8 u-mt12 save-bar">
       <span class="pill warn hidden" id="up_dirty">未保存的更改</span>
       <span class="inline-msg" id="up_err"></span>
@@ -1456,6 +1651,7 @@ async function tplTabInit(){
   try{
     await loadPermCatalog();
     await loadModuleScope();
+    await loadPermissionBundles();
     await tplLoad();
   }catch(e){
     box.innerHTML = `<div class="card u-mb0"><div class="err">加载失败：${esc(e&&e.message?e.message:String(e))}</div></div>`;
@@ -1570,8 +1766,8 @@ function tplPanelHtml(){
         <input id="tp_desc" value="${escA(global._umMeta.desc)}" placeholder="选填，说明适用场景"
           data-act="Users.tplOnMeta" data-ev="input" data-args="[&quot;desc&quot;,&quot;$value&quot;]"></div>
     </div>
-    ${edL1Html("tp", perms, locked)}
-    ${edL2Html("tp", perms, locked)}
+    ${edBundleHtml("tp", perms, locked)}
+    ${edAdvancedHtml("tp", perms, locked)}
     <div class="d-flex u-row-center u-g8 u-mt12">
       <span class="pill warn hidden" id="tp_dirty">未保存的更改</span>
       <span class="inline-msg" id="tp_err"></span>
@@ -1692,6 +1888,10 @@ global.Users = {
     setSubTab,
     openAcl,
     loadModuleScope,
+    loadPermissionBundles,
+    edBundleClick,
+    edSensitiveClick,
+    edSystemClick,
     umCodeModule,
     umModCodes,
     edL2Groups,

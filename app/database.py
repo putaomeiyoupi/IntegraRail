@@ -116,7 +116,13 @@ async def get_db(request: Request):
                 )
             except Exception:  # noqa: BLE001
                 pass          # 审计上下文写不进去也要放行（否则全站写入被审计拖死）
-        yield session
+        try:
+            yield session
+        except Exception:
+            # WP13-D：显式回滚，不再依赖 `async with SessionLocal()` 退出时的隐式行为；
+            # handler 写后抛 4xx/异常时目标表不得留下部分写入。
+            await session.rollback()
+            raise
 
 
 async def begin_snapshot_read(db: AsyncSession) -> None:

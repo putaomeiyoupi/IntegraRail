@@ -24,7 +24,7 @@ from ..contract_rules import (
     item_edit_state,
     item_edit_state_for,
 )
-from ..permissions import require_permission, has_permission, ADMIN_CODE
+from ..permissions import require_permission, require_any, has_permission, ADMIN_CODE
 from ..contract_acl import (
     require_contract_permission,
     ContractType,
@@ -39,6 +39,7 @@ from ..contract_acl_service import delete_contract_cascade_permissions
 from ..print_guard import refuse_if_printed
 from ..helpers import (
     assert_fresh,
+    code_natural_order,
     fill_creator,
     like_contains,
     paginate,
@@ -201,6 +202,31 @@ async def create_supply_contract(
     read = await build_supply_contract_read(db, contract)
     read.can_write = True  # 本端点要求 supply:write，创建者必然可写
     return read
+
+
+@router.get("/options/customers", dependencies=[Depends(require_any("supply:read", "supply:write"))])
+async def supply_customer_options(
+    q: str = Query("", description="按编码/名称模糊搜索"),
+    limit: int = Query(500, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """供货合同新建/编辑的客户最小候选（WP11-B：纯合同账号不依赖 party:read）。
+
+    仅返回启用客户的 `id / code / name`；合同写权限校验仍由合同端点自身负责。
+    ⚠️ 必须定义在 `/supply-contracts/{cid}` 路径参数路由之前（否则 `options` 会被当成 cid）。
+    """
+    stmt = select(models.Customer).where(models.Customer.is_active.is_(True))
+    kw = (q or "").strip()
+    if kw:
+        pat = like_contains(kw)
+        stmt = stmt.where(or_(
+            models.Customer.code.ilike(pat, escape="\\"),
+            models.Customer.name.ilike(pat, escape="\\"),
+        ))
+    rows = (await db.execute(
+        stmt.order_by(*code_natural_order(models.Customer.code)).limit(limit)
+    )).scalars().all()
+    return [{"id": int(c.id), "code": c.code, "name": c.name} for c in rows]
 
 
 @router.get("/{cid}", response_model=schemas.SupplyContractRead)

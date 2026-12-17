@@ -6,12 +6,17 @@ from decimal import Decimal
 
 # R-0320：Decimal 与 float 直接比较会让 mypy 推断退化，也违反金额精度纪律（§⑱）
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy import func, select, text, update as sa_update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..constants import ASSET_IN_STOCK, FULFILLMENT_PENDING, FULFILLMENT_PURCHASE, FULFILLMENT_STOCK
+from pydantic import ValidationError
+
+from ..config import MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, MAX_UPLOAD_TOTAL_BYTES
+from ..constants import (
+    ASSET_IN_STOCK, CLEAN_DONE, FULFILLMENT_PENDING, FULFILLMENT_PURCHASE, FULFILLMENT_STOCK,
+)
 from .. import supply_sku_conversion, supply_stock_arrival
 from ..database import get_db
 from .. import models, schemas, number_checks
@@ -29,11 +34,13 @@ from ..helpers import fill_creator, fill_warehouse_names, paginate, require_ware
 from .. import warehouse_links as links
 from .. import warehouse_service as wh_service
 from .. import warehouse_movement as wh_movement
-from .. import asset_service, stock_reservation
+from .. import asset_service, attachment_store, stock_reservation
+from ..ingest import worker as ingest_worker
 from ..arrival_reverse_db import release_sources_for_shipment  # v6：作废自动到货单时释放来源
 from ..storage import (
     storage_key_for_content,
     sha256_hex,
+    delete_by_key,
     open_bytes,
     save_bytes,
     exists as storage_exists,
@@ -536,13 +543,8 @@ async def _shipment_validate_base(
     return contract, item, kind, ord_rec
 
 
-async def _shipment_commit_and_read(
-    db: AsyncSession,
-    ship: models.SupplyShipment,
-    cid: int,
-    unmatched: bool,
-) -> schemas.SupplyShipmentRead:
-    """唯一提交点 + 完整性约束降级 + 读回填充（creator / 自动出库单 / unmatched）。"""
+async def _shipment_commit(db: AsyncSession, ship: models.SupplyShipment, cid: int) -> None:
+    """唯一提交点 + 完整性约束降级（原子端点共用；提交后刷新 ship）。"""
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -559,7 +561,14 @@ async def _shipment_commit_and_read(
         logger.exception("创建下单/到货记录违反数据库约束（sqlstate=%s, contract_id=%s）", sqlstate, cid)
         raise HTTPException(status_code=400, detail="数据不满足数据库约束，写入被拒绝，请检查填写内容后重试")
     await db.refresh(ship)
-    # 回填「下单账号」（created_by 对应用户名），供打印单据展示
+
+
+async def _shipment_read_after_commit(
+    db: AsyncSession,
+    ship: models.SupplyShipment,
+    unmatched: bool,
+) -> schemas.SupplyShipmentRead:
+    """提交后读回填充（creator / 自动出库单 / unmatched）。"""
     ret = schemas.SupplyShipmentRead.model_validate(ship)
     if ship.created_by is not None:
         username = await db.scalar(
@@ -569,6 +578,17 @@ async def _shipment_commit_and_read(
     await links.fill_live_docs(db, [ret], links.SOURCE_SUPPLY_ARRIVAL)  # 自动生成的出库单
     ret.unmatched = unmatched
     return ret
+
+
+async def _shipment_commit_and_read(
+    db: AsyncSession,
+    ship: models.SupplyShipment,
+    cid: int,
+    unmatched: bool,
+) -> schemas.SupplyShipmentRead:
+    """纯 JSON 创建路径：唯一提交点 + 读回填充。"""
+    await _shipment_commit(db, ship, cid)
+    return await _shipment_read_after_commit(db, ship, unmatched)
 
 
 async def _shipment_check_purchase_item(
@@ -631,40 +651,17 @@ def _resolve_fulfillment_plan(payload: schemas.SupplyShipmentCreate, kind: str) 
     return fp
 
 
-@router.post("/{cid}/shipments", response_model=schemas.SupplyShipmentRead, summary="下单/到货跟踪")
-async def create_shipment(
+async def _create_shipment_core(
+    db: AsyncSession,
     cid: int,
     payload: schemas.SupplyShipmentCreate,
-    db: AsyncSession = Depends(get_db),
-    current_user: models.User = Depends(make_contract_dep("supply:write")),
-    perms_map: dict = Depends(get_user_contract_perms),
-):
-    """下单/到货跟踪（kind=order 计入已下单，kind=arrive 计入已到货）。
+    current_user: models.User,
+    perms_map: dict,
+) -> tuple[models.SupplyShipment, bool]:
+    """创建供货下单/到货的**校验 + 落库（不提交）** 核心（原子附件端点共用）。
 
-    当 payload.purchase_item_id 非空时，额外在**同一个事务**内联动写入：
-      ③ purchase_orders          新增一条采购下单（单号 PO-xxx 自动分配）
-      ④ purchase_items.ordered_qty  原子累加
-      ⑤ purchase_orders.supply_shipment_id 写联动关系（匹配表已删）
-    连同原有的 ① supply_shipments、② supply_items.delivered_qty，共 5 处写入。
-
-    事务约束（务必保持）：
-      - 全函数**只有末尾一次 await db.commit()**；
-      - **禁止**调用 purchase.create_order() / matching.create_match()——它们各自带
-        commit()，函数级复用会提前提交、破坏回滚保证，故此处采用内联实现；
-      - 所有校验都在任何 db.add 之前完成（快速失败，避免脏 session）；
-      - 任一步抛 HTTPException 即未提交，get_db 的 async with 退出时自动 ROLLBACK，
-        5 处写入全部撤销、逐表零残留。
-
-    权限决策：
-      - 本接口入口（供货合同级）依赖 ``supply:write``（见函数签名 ``make_contract_dep``），
-        不追加 ``match:write``：理由见历史注释——匹配记录是系统自动产物，且 admin 天然拥有
-        match:write，给角色单独放开 supply:write 时不应出现「能下单但保存 403」的怪象。
-      - **跨合同 ACL（2026-08-16 补充）**：入口仅校验了供货合同的 supply:write，但联动会
-        向**用户传入采购明细所属的采购合同**写入采购下单 / 累加 ordered_qty / 建供需匹配
-        （正向联动），以及向匹配溯源的采购合同写入采购到货（反向联动）。这两处跨合同写
-        现在统一在写前调用 ``_ensure_purchase_write`` 校验目标采购合同的 effective
-        ``purchase:write``，杜绝「有 supply:write 但无 purchase:write 的用户向任意采购
-        合同注入数据」的合同级 ACL 绕过。super-admin（user:manage）直通，不影响演示。
+    事务约束：全函数**不 commit**；调用方在唯一提交点提交。
+    所有校验在任何 ``db.add`` 之前完成（快速失败，避免脏 session）。
     """
     contract, item, kind, ord_rec = await _shipment_validate_base(db, cid, payload)
     plan, po_mode = await _shipment_plan_purchase(
@@ -718,7 +715,174 @@ async def create_shipment(
     )
     # 全流程唯一提交点。allocate_no 在此之前抢到的「按前缀行锁」也在这一刻释放。
     # ⚠️ 严禁在此之前插入任何额外 commit()，否则会提前放锁、使 #1 的并发方案失效。
+    return ship, unmatched
+
+
+
+
+@router.post("/{cid}/shipments", response_model=schemas.SupplyShipmentRead, summary="下单/到货跟踪")
+async def create_shipment(
+    cid: int,
+    payload: schemas.SupplyShipmentCreate,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+    perms_map: dict = Depends(get_user_contract_perms),
+):
+    """下单/到货跟踪（kind=order 计入已下单，kind=arrive 计入已到货）。
+
+    当 payload.purchase_item_id 非空时，额外在**同一个事务**内联动写入：
+      ③ purchase_orders          新增一条采购下单（单号 PO-xxx 自动分配）
+      ④ purchase_items.ordered_qty  原子累加
+      ⑤ purchase_orders.supply_shipment_id 写联动关系（匹配表已删）
+
+    事务约束（务必保持）：
+      - 全函数**只有末尾一次提交**（`_shipment_commit_and_read`）；
+      - 所有校验都在任何 db.add 之前完成（`_create_shipment_core`）；
+      - 并发/完整性错误回滚并降级为 400（`_shipment_commit`）。
+    """
+    ship, unmatched = await _create_shipment_core(
+        db, cid, payload, current_user, perms_map,
+    )
     return await _shipment_commit_and_read(db, ship, cid, unmatched)
+
+
+async def _validate_shipment_uploads(uploads: list[UploadFile]) -> list[tuple[str, Optional[str], str, bytes]]:
+    """供货到货附件预检（**无写副作用**）：数量/大小/扩展名/魔数全部先于任何落盘。"""
+    if len(uploads) > MAX_UPLOAD_FILES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"单次最多上传 {MAX_UPLOAD_FILES} 个文件（本次 {len(uploads)} 个）",
+        )
+    from .attachments import _validate_head  # 局部导入，避免 router 顶层互引
+
+    prepared: list[tuple[str, Optional[str], str, bytes]] = []
+    total_bytes = 0
+    for f in uploads:
+        ext = _ext_of(f.filename or "")
+        data = await _read_ship_upload(f)
+        total_bytes += len(data)
+        if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"单次上传总大小不得超过 {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)}MB",
+            )
+        _validate_head(data[:16], ext, "supply_shipment")
+        prepared.append((f.filename or "file", f.content_type or None, ext, data))
+    return prepared
+
+
+async def _read_ship_upload(f: UploadFile) -> bytes:
+    """读入单个上传文件并校验单文件大小上限（不落盘）。"""
+    data = await f.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件过大，单个附件不得超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB",
+        )
+    return data
+
+
+async def _stage_shipment_attachments(
+    db: AsyncSession,
+    ship_id: int,
+    prepared: list[tuple[str, Optional[str], str, bytes]],
+    current_user: models.User,
+    new_keys: list[str],
+) -> list[dict]:
+    """把已预检的附件落盘并建行（不 commit；新落盘键收集进 new_keys 供失败清理）。"""
+    source_tag = await source_tag_for(db, "supply_shipment")
+    biz_tags = await resolve_attachment_biz_tags(db, "supply_shipment", int(ship_id))
+    created: list[models.Attachment] = []
+    copy_pairs: list[tuple[models.Attachment, int]] = []
+    enqueue_rows: list[models.Attachment] = []
+    for name, mime, ext, data in prepared:
+        key = storage_key_for_content(sha256_hex(data), ext)
+        if storage_exists(key):
+            size = len(data)
+        else:
+            size = save_bytes(key, data)
+            new_keys.append(key)
+        src = await attachment_store.find_clean_source(db, key)
+        att = models.Attachment(
+            owner_type="supply_shipment", owner_id=int(ship_id), category=None,
+            storage_key=key, original_name=name, mime_type=mime, size=size,
+            created_by=current_user.id,
+        )
+        if src is not None:
+            att.content_text = src.content_text
+            att.clean_status = CLEAN_DONE
+            att.clean_error = None
+            att.clean_note = attachment_store.REUSE_CLEAN_NOTE
+            att.clean_detail = src.clean_detail
+            copy_pairs.append((att, int(src.id)))
+        else:
+            enqueue_rows.append(att)
+        if source_tag is not None:
+            att.tags = [source_tag] + biz_tags
+        db.add(att)
+        created.append(att)
+    await db.flush()
+    for att, src_id in copy_pairs:
+        await attachment_store.copy_clean_chunks(db, int(att.id), src_id)
+    if enqueue_rows and ingest_worker.ingest_enqueue_enabled():
+        batch_id = ingest_worker.new_batch_id()
+        db.add_all([
+            models.IngestJob(attachment_id=a.id, created_by=current_user.id, batch_id=batch_id)
+            for a in enqueue_rows
+        ])
+    return [{
+        "id": int(a.id), "original_name": a.original_name, "mime_type": a.mime_type,
+        "size": int(a.size or 0), "storage_key": a.storage_key,
+    } for a in created]
+
+
+@router.post("/{cid}/shipments/with-files", summary="下单/到货 + 附件原子提交（WP13-B）")
+async def create_shipment_with_files(
+    cid: int,
+    payload: str = Form(..., description="SupplyShipmentCreate 的 JSON 字符串"),
+    files: List[UploadFile] = File(default=[]),
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+    perms_map: dict = Depends(get_user_contract_perms),
+):
+    """供货下单/到货 + 附件**单请求单事务**提交（P2 修复）。
+
+    先完成全部校验（JSON、文件数量/大小/扩展名/魔数、主单业务）再写；成功唯一 commit，
+    失败回滚 DB 并删除本批新落盘文件；返回 `{"shipment": ..., "attachments": [...]}`。
+    """
+    try:
+        payload_obj = schemas.SupplyShipmentCreate.model_validate_json(payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=f"请求体校验失败：{exc.errors()[:3]}") from exc
+    prepared = await _validate_shipment_uploads(files or [])
+
+    new_keys: list[str] = []
+    try:
+        ship, unmatched = await _create_shipment_core(
+            db, cid, payload_obj, current_user, perms_map,
+        )
+        await db.flush()  # 取 ship.id（附件 owner_id）
+        att_out = (await _stage_shipment_attachments(
+            db, int(ship.id), prepared, current_user, new_keys)
+            if prepared else [])
+        await _shipment_commit(db, ship, cid)
+    except HTTPException:
+        await db.rollback()
+        for k in new_keys:
+            delete_by_key(k)
+        raise
+    except IntegrityError:
+        await db.rollback()
+        for k in new_keys:
+            delete_by_key(k)
+        raise HTTPException(status_code=400, detail="数据不满足数据库约束，写入被拒绝，请检查填写内容后重试")
+    except Exception:
+        await db.rollback()
+        for k in new_keys:
+            delete_by_key(k)
+        raise
+    ret = await _shipment_read_after_commit(db, ship, unmatched)
+    return {"shipment": ret, "attachments": att_out}
 
 
 @router.post(
@@ -810,12 +974,16 @@ async def sync_shipment_attachments_to_purchase(
     return {"synced": copied}
 
 
-@router.get("/{cid}/stock-arrival-candidates", response_model=List[schemas.StockArrivalCandidate],
-            dependencies=[Depends(make_contract_dep("supply:read"))])
+@router.get("/{cid}/stock-arrival-candidates", response_model=List[schemas.StockArrivalCandidate])
 async def list_stock_arrival_candidates(
     cid: int, order_id: int, db: AsyncSession = Depends(get_db),
+    user: models.User = Depends(make_contract_dep("supply:read")),
 ):
-    """该供货下单可选的实物码：同物料、在库、供货合同为空（含仓库名）。"""
+    """该供货下单可选的实物码：同物料、在库、供货合同为空（含仓库名）。
+
+    成本最小化（WP6 / D5=A）：`unit_cost` 仅当用户持 `warehouse:read`（或 admin）时返回；
+    纯合同只读账号为 null。数量可用量（`stock-arrival-info`）仍返回（选仓必需，不含金额）。
+    """
     order = await db.get(models.SupplyShipment, int(order_id))
     if order is None or order.contract_id != cid or (order.kind or "") != "order":
         raise HTTPException(404, "供货下单不存在")
@@ -833,12 +1001,13 @@ async def list_stock_arrival_candidates(
         .order_by(models.InventoryAsset.id.desc())
         .limit(500)
     )).scalars().all()
+    show_cost = has_permission(user, "warehouse:read") or has_permission(user, ADMIN_CODE)
     return [schemas.StockArrivalCandidate(
         id=int(a.id), asset_code=a.asset_code,
         warehouse_id=int(a.warehouse_id) if a.warehouse_id else None,
         warehouse_name=whs.get(int(a.warehouse_id)) if a.warehouse_id else None,
         vendor_serial=a.vendor_serial, inbound_at=a.inbound_at,
-        unit_cost=float(a.unit_cost or 0),
+        unit_cost=(float(a.unit_cost or 0) if show_cost else None),
     ) for a in rows]
 
 

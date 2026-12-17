@@ -4378,7 +4378,15 @@
   async function _serialMats() {
     if (S._serialMats) return S._serialMats;
     let all = [];
-    try { all = await api('/materials?limit=1000'); } catch (e) { all = []; }
+    try {
+      // WP1：纯调试账号没有 material:read，走跨模块最小候选（含停用/串号类型字段）
+      all = await api('/materials/options?limit=1000&include_inactive=1');
+    } catch (e) {
+      // 不缓存空数组：保留错误原因供模板弹窗明确提示，下次可重试
+      S._matsErr = (e && e.message) || '加载失败';
+      throw e;
+    }
+    S._matsErr = null;
     // 🔴 2026-12-15：全量物料也缓存（`S._allMats`）—— 弹窗要把「已绑但非串号」的物料
     //    补一行（灰标「数量物料」），否则存量里 quantity 物料绑在模板上时，UI 看不到、
     //    却在「保存」时被全量替换静默删掉（列表显示 2、弹窗只显示 1 的根因）。
@@ -4396,6 +4404,12 @@
    *  上——真源唯一，`submitTpl` 与 chip 区都读它，省掉一处会忘同步的 JS 状态。 */
   function _tplMatBlock(selIds, mats) {
     const sel = new Set(selIds || []);
+    if (S._matsErr) {
+      return '<div class="u-para"><b>适用物料（可选）</b>' +
+        '<div class="err u-fs12">物料候选加载失败：' + esc(S._matsErr) +
+        '（模板仍可保存，适用物料暂为空）</div>' +
+        '<button class="sm ghost u-mt6" data-act="Commissioning.tplMatsRetry">重试加载</button></div>';
+    }
     // 🔴 候选 = 串号物料 ∪ 「本模板已绑的非串号物料」。存量 quantity 物料绑过就保留，
     //    否则那条归属 UI 不可达、保存即被全量替换静默删（同契约 ⑭「停用≠归属非法」）。
     const extra = (S._allMats || []).filter(m => m &&
@@ -4483,12 +4497,20 @@
     _tplMatChips();
   }
 
+  async function tplMatsRetry() {
+    S._serialMats = null; S._allMats = null; S._matsErr = null;
+    await openTplModal(S._tplEditId || null);
+  }
+
   async function openTplModal(tplId) {
+    S._tplEditId = tplId || null;
     const t = tplId ? S.tpls.find(x => x.id === tplId) : null;
     const items = t ? (t.items || []) : [];
     const pres = t ? (t.preconditions || []) : [];
-    // 适用物料候选（§7.1）：一次取全量、缓存；取不到不阻断建模板（可选项，不是前置）
-    const mats = await _serialMats();
+    // 适用物料候选（§7.1）：一次取全量、缓存；取不到不阻断建模板（可选项，不是前置），
+    // 但必须把失败原因带给 _tplMatBlock 显示（不得静默空 → 误报「还没有串号类物料」）
+    let mats = [];
+    try { mats = await _serialMats(); } catch (e) { mats = []; }
     openModal('<h3>' + (t ? '编辑模板' : '新建模板') + '</h3>' +
       '<label>模板名称</label><input id="cs_t_name" value="' + escAttr(t && t.name) + '" placeholder="如：视频监控主机调试模板" />' +
       // v2.5：编号/命名参数不入模板保存，改到「批量生成设备」弹窗按次填写
@@ -5581,7 +5603,7 @@
     // 设备安装位置选择浮层（2026-12-16）
     pickDeviceLoc, pickManualLoc,
     openTplModal, tplItemAdd, tplItemDel, tplPreAdd, tplPreDel, submitTpl, deleteTpl,
-    tplMatSearch, tplMatToggle, tplMatRemove, tplMatClear,
+    tplMatSearch, tplMatToggle, tplMatRemove, tplMatClear, tplMatsRetry,
     // R-0161 刀 5：模板项「所属阶段」= 矩阵勾选表（行=调试项 / 列=阶段 / 格=勾选 + 列头批量）
     tplItemStageCell, tplItemStageCol,
     openTplMove, submitTplMove,
@@ -5611,6 +5633,7 @@
       statsVoidKinds: ['active'], statsApplied: null, statsExcluded: null, statsExcludedShown: null });
     S._recDraft = {}; S._recDid = null; S._recProg = null; S._recCurStage = null;   // 刀3：提交弹窗阶段草稿清理
     S.stages = [];                                                                  // 刀3：阶段字典缓存清理
+    S._serialMats = null; S._allMats = null; S._matsErr = null; S._tplEditId = null;   // WP1：物料候选失败态不跨账号残留
     // 2026-10-23：调试指南预览 url 缓存（会话级）随登出一并清空，避免跨账号残留
     Object.keys(_guideUrl).forEach(function (k) { delete _guideUrl[k]; });
     // 🔴 2026-10-20：原此处有 `tplItemStageClose()`（「▾ 阶段浮层收口」）—— 浮层随矩阵表改造

@@ -93,8 +93,6 @@ async def convert(
     order = await _finished_order(db, contract.id, to_item.id)
     if order is None:
         raise HTTPException(400, "成品明细没有未到货的「待定/库存销售」供货下单，请先建单")
-    if order.fulfillment_plan == FULFILLMENT_PENDING:
-        order.fulfillment_plan = FULFILLMENT_STOCK
 
     comps = await assembly_service._direct_components(db, to_item.material_id)  # noqa: SLF001
     per = next((p for cid, p in comps if int(cid) == int(from_item.material_id)), None)
@@ -106,12 +104,16 @@ async def convert(
         raise HTTPException(400, f"需选择 {int(need)} 个子件实物码，实际 {len(ids)}")
 
     picks = await _free_arrivals(db, contract.id, from_item.id, need)
+    if order.fulfillment_plan == FULFILLMENT_PENDING:
+        order.fulfillment_plan = FULFILLMENT_STOCK
 
+    # commit=False：组装只 flush，不中途提交；本函数后续到货/转换记录写入完成由路由唯一 commit，
+    # 任一步失败整体回滚（§0.3 写前校验/单事务；原来中途提交会留在半截组装单）。
     asm = await assembly_service.assemble(
         db, warehouse_id=int(warehouse_id), product_material_id=int(to_item.material_id),
         qty=q, user_id=user_id, remark=remark or "同合同 SKU 转换",
         allow_contract=True, contract_id=int(contract.id), asset_ids=ids,
-        is_conversion=True,
+        is_conversion=True, commit=False,
     )
 
     # 产出码 → 成品到货单

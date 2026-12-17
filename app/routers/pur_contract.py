@@ -36,6 +36,7 @@ from ..contract_acl_service import delete_contract_cascade_permissions
 from ..print_guard import refuse_if_printed
 from ..helpers import (
     assert_fresh,
+    code_natural_order,
     like_contains,
     paginate_rows,
 )
@@ -181,6 +182,30 @@ async def create_purchase_contract(
     read = await build_purchase_contract_read(db, contract)
     read.can_write = True  # 本端点要求 purchase:write，创建者必然可写
     return read
+
+
+@router.get("/options/suppliers", dependencies=[Depends(require_any("purchase:read", "purchase:write"))])
+async def purchase_supplier_options(
+    q: str = Query("", description="按编码/名称模糊搜索"),
+    limit: int = Query(500, ge=1, le=500),
+    db: AsyncSession = Depends(get_db),
+):
+    """采购合同新建/编辑的供应商最小候选（WP11-B：纯合同账号不依赖 party:read）。
+
+    仅返回启用供应商的 `id / code / name`；必须定义在 `/purchase-contracts/{cid}` 之前。
+    """
+    stmt = select(models.Supplier).where(models.Supplier.is_active.is_(True))
+    kw = (q or "").strip()
+    if kw:
+        pat = like_contains(kw)
+        stmt = stmt.where(or_(
+            models.Supplier.code.ilike(pat, escape="\\"),
+            models.Supplier.name.ilike(pat, escape="\\"),
+        ))
+    rows = (await db.execute(
+        stmt.order_by(*code_natural_order(models.Supplier.code)).limit(limit)
+    )).scalars().all()
+    return [{"id": int(s.id), "code": s.code, "name": s.name} for s in rows]
 
 
 # ⚠️ 路由注册顺序：本路由必须声明在 @router.get("/{cid}") **之前**，

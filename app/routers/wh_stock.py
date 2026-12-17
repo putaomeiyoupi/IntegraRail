@@ -23,6 +23,7 @@ from ..export_xlsx import (
 )
 from ..helpers import paginate_rows, read_import_excel, read_import_excel
 from ..money import _d
+from ..permissions import require_any
 from ..warehouse_movement import avg_cost as _avg_cost, set_balance as _set_balance
 from .warehouse import (
     MAX_IMPORT_ROWS, _LIKE_ESCAPE, _MOVE_BIZ_LABELS, _POST, _Q4, _READ, _ZERO,
@@ -374,13 +375,21 @@ async def import_stock(
     }
 
 
-@router.get("/kits", response_model=List[schemas.KitRow], dependencies=[Depends(_READ)])
+@router.get("/kits", response_model=List[schemas.KitRow],
+            dependencies=[Depends(require_any(
+                "warehouse:read", "supply:read", "purchase:read"
+            ))])
 async def list_kits(
     warehouse_id: int = Query(..., description="仓库 id（只允许我方仓：可配套数是自有库存的派生视角）"),
     q: Optional[str] = Query(None, description="成品编码 / 名称 / 规格关键词"),
     db: AsyncSession = Depends(get_db),
 ):
     """**可配套数**（派生，不落库）：任意层 BOM 递归展开，毫秒级实时计算。
+
+    权限口径：与 `/warehouse/options` 同族——供货/采购合同侧的「移交可配套提示」是合法只读用途，
+    放行 `warehouse:read / supply:read / purchase:read` 任一；响应仅派生可用数与卡点树，
+    **不含**仓档案地址/负责人/备注等敏感字段（WP11-D）。仓库业务面（如 `/warehouse/stock`）
+    仍只认 `warehouse:read`。
 
     口径（设计 §4）：
     - ``supply(x) = stock(x) + min_c supply(c) / qty_per(x, c)``；叶子 ``supply = stock``；

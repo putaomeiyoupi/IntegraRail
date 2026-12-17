@@ -61,7 +61,7 @@ class StockArrivalCandidate(BaseModel):
     warehouse_name: Optional[str] = None
     vendor_serial: Optional[str] = None
     inbound_at: Optional[datetime] = None
-    unit_cost: float = 0.0
+    unit_cost: Optional[float] = None   # 仅持 warehouse:read（或 admin）返回；合同只读为 null
 
 
 class StockArrivalWarehouseOption(BaseModel):

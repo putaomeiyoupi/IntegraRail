@@ -204,25 +204,22 @@ async def confirm_asset_delivery(
 @router.get("/assets/ownership-options", response_model=List[schemas.AssetOwnershipParty],
             dependencies=[Depends(_READ)])
 async def ownership_options(db: AsyncSession = Depends(get_db)):
-    """可接收归属的供货合同（草稿/执行中），带签订/执行金额，供实物码编辑弹窗用。"""
+    """可接收归属的供货合同（草稿/执行中）**最小候选**（合同号/客户），供实物码编辑弹窗用。
+
+    ⚠️ 不回合同签订/执行金额：本端点只认 `warehouse:read`，金额属供货合同域，
+    需 `supply:read` 走 `/supply-contracts/{id}` 查看（WP2 / H4）。
+    """
     rows = (await db.execute(
-        select(models.SupplyContract, models.Customer.name,
-               func.coalesce(func.sum(
-                   models.SupplyItem.planned_qty * models.SupplyItem.unit_price
-                   * (1 + models.SupplyItem.tax_rate)), 0))
+        select(models.SupplyContract, models.Customer.name)
         .join(models.Customer, models.Customer.id == models.SupplyContract.customer_id)
-        .outerjoin(models.SupplyItem, (models.SupplyItem.contract_id == models.SupplyContract.id)
-                   & (models.SupplyItem.deleted_at.is_(None)))
         .where(models.SupplyContract.status.in_((CONTRACT_DRAFT, CONTRACT_ACTIVE)))
-        .group_by(models.SupplyContract.id, models.Customer.name)
         .order_by(models.SupplyContract.contract_no.desc())
         .limit(300)
     )).all()
     return [schemas.AssetOwnershipParty(
         contract_id=int(c.id), contract_no=c.contract_no,
         customer_id=int(c.customer_id), customer_name=cname,
-        signed_amount=float(c.signed_amount or 0), execution_amount=float(exec_amt or 0),
-    ) for c, cname, exec_amt in rows]
+    ) for c, cname in rows]
 
 
 @router.get("/assets/{aid}/ownership-preview", response_model=schemas.AssetOwnershipPreview,

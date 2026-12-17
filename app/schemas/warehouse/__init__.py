@@ -5,6 +5,7 @@
 """
 from .master import (  # noqa: F401
     WarehouseCreate, WarehouseUpdate, WarehouseOptionRead, WarehouseRead,
+    ProjectNodeOptionRead,
     LocationCreate, LocationUpdate, LocationRead, StockBalanceRead, StockReservationRead,
     StockMoveRead,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "WarehouseCreate",
     "WarehouseUpdate",
     "WarehouseOptionRead",
+    "ProjectNodeOptionRead",
     "WarehouseRead",
     "LocationCreate",
     "LocationUpdate",

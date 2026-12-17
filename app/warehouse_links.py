@@ -29,6 +29,13 @@ SOURCE_PURCHASE_ARRIVAL = "purchase_arrival"   # 采购到货 → 移动单
 SOURCE_SUPPLY_ARRIVAL = "supply_arrival"       # 供货到货 → 移动单
 SOURCE_TRANSFER_RECORD = "transfer_record"     # 移交 → 移动单
 
+# 业务单据联动「一步自动过账」白名单（WP4-A / H5 / D1）：
+# 这些入口的闸门是各自合同域的写码（purchase:write / supply:write），
+# **不要求 warehouse:post**，因为业务事实即库存事实；作废/冲销仍要 warehouse:post。
+# 新增自动过账来源必须同时更新契约 docs/contracts/rbac-acl.md 与
+# tests/api/test_auto_post_whitelist.py。SOURCE_SUPPLY_ARRIVAL 已停用不在此列。
+AUTO_POST_SOURCES = frozenset({SOURCE_PURCHASE_ARRIVAL, SOURCE_TRANSFER_RECORD})
+
 # 展示用中文（错误提示里要说人话；资产详情也复用这一份，勿在别处再写一张表）
 _DOC_LABELS = {
     "inbound": "入库单",

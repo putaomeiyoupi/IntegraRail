@@ -47,7 +47,7 @@ from .logging_utils import log_startup_banner, setup_logging
 from .capacity import snapshot as _capacity_snapshot  # B3：容量红线观测量（/healthz 暴露）
 from .ingest.worker import worker_health as _worker_health  # P4：清洗 worker 存活快照（/healthz 暴露）
 from .storage import local_path as _storage_local_path, open_bytes as _storage_open_bytes
-from .routers import auth_users, parties, materials, supply, purchase, matching, export_xlsx, categories, contract_acl, qrcode, print_templates, permission_templates, numbering_templates, audits, audit_archive, library_tags, library_acl, commissioning, commissioning_print, ingest, settings as settings_router, warehouse, warehouse_transfer
+from .routers import auth_users, permission_catalog, parties, materials, supply, purchase, matching, export_xlsx, categories, contract_acl, qrcode, print_templates, permission_templates, numbering_templates, audits, audit_archive, library_tags, library_acl, commissioning, commissioning_print, ingest, settings as settings_router, warehouse, warehouse_transfer
 # ⚠️ `attachments` 不再在此导入：R-0338 拆包后它是**共享 helper 层、不定义 router**
 #    （端点全在 att_* 子模块）。`_ensure_attachment_access` 由下一行单独取。
 
@@ -112,7 +112,7 @@ app = FastAPI(
     title="项目助手",
     description="项目助手 —— 面向系统集成商的合同与物资管理平台（C/S 架构，RESTful API，预留微信小程序对接）。"
     "管理供货合同与采购合同，并提供供需匹配与资金流向追溯。",
-    version="1.19.0",
+    version="1.20.0",
     lifespan=lifespan,
     docs_url="/docs" if DOCS_ENABLED else None,
     redoc_url="/redoc" if DOCS_ENABLED else None,
@@ -136,7 +136,7 @@ app.include_router(auth_users.router)
 app.include_router(auth_users.user_router)
 # 权限码字典 GET /permissions（仅要求登录）。原 GET /roles/permissions 及整个
 # role_router 已随角色 RBAC 中间层一并移除。
-app.include_router(auth_users.permission_router)
+app.include_router(permission_catalog.permission_router)
 app.include_router(parties.router)
 app.include_router(materials.router)  # 物资主数据（2026-12-02 从 parties 拆出，R-0291 P0）
 # 物资子路由（R-0338 续）：顺序 = 拆分前文件内注册顺序（BOM 在 CRUD 之后、导入最后）
@@ -296,7 +296,7 @@ async def healthz():
             "worker_in_process": health["in_process"],
         },
         "system": "项目助手",
-        "version": "1.19.0",
+        "version": "1.20.0",
     }
 
 

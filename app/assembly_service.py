@@ -93,8 +93,13 @@ async def assemble(
     labor_cost=_ZERO, labor_note: Optional[str] = None,
     allow_contract: bool = False, contract_id: Optional[int] = None,
     asset_ids: Optional[Sequence[int]] = None, is_conversion: bool = False,
+    commit: bool = True,
 ) -> models.AssemblyOrder:
-    """组装：消耗组件 → 产出整机（每个产出一枚新码）。"""
+    """组装：消耗组件 → 产出整机（每个产出一枚新码）。
+
+    ``commit=False`` 供同合同 SKU 转换等「组装 + 后续写入同一事务」的调用方使用：
+    本函数只 flush，由调用方在全部写入完成后唯一提交（失败整体回滚，不留半截）。
+    """
     qty = _q4(qty)
     if qty <= 0:
         raise InvalidError("组装数量必须大于 0")
@@ -244,7 +249,9 @@ async def assemble(
     order.cost_diff_amount = _ZERO
     order.posted_by = user_id
     order.posted_at = datetime.now(timezone.utc)
-    await db.commit()
+    await db.flush()
+    if commit:
+        await db.commit()
     await db.refresh(order)
     return order
 

@@ -11,7 +11,7 @@ from .. import warehouse_bom as bom
 from ..contract_rules import bom_edit_state, bom_edit_states, ensure_bom_edit
 from ..database import get_db
 from ..deps import get_current_user
-from ..permissions import require_permission
+from ..permissions import require_permission, require_any
 
 from .materials import _actor_id, _bom_change
 
@@ -44,13 +44,8 @@ async def _bom_edges_with(db: AsyncSession, extra: Optional[models.MaterialBom] 
     return edges
 
 
-@router.get("/materials/{mid}/bom", response_model=schemas.BomTreeOut,
-            dependencies=[Depends(require_permission("material:read"))])
-async def get_material_bom(mid: int, db: AsyncSession = Depends(get_db)):
-    """套装组成的**树形子表**（扁平 + depth；含停用行，供恢复）。
-
-    递归展开按父件分组；成环数据（理论上保存时已拦）在此按 visited 剪断，避免无限递归。
-    """
+async def _expand_bom(db: AsyncSession, mid: int):
+    """展开 BOM 树的公共实现（供 `GET /materials/{mid}/bom` 与最小摘要复用）。"""
     root = await db.get(models.Material, mid)
     if root is None:
         raise HTTPException(status_code=404, detail="物资不存在")
@@ -63,7 +58,7 @@ async def get_material_bom(mid: int, db: AsyncSession = Depends(get_db)):
     mats = await bom.material_map(db, [r.component_material_id for r in rows])
     labels = _bom_labels(mats, [r.component_material_id for r in rows])
 
-    out: list[schemas.BomNodeRow] = []
+    out: list[dict] = []
 
     def walk(pid: int, depth: int, parent_total: Decimal, path_ids: list[int], seen: set[int]):
         for r in by_parent.get(pid, []):
@@ -72,20 +67,60 @@ async def get_material_bom(mid: int, db: AsyncSession = Depends(get_db)):
                 continue
             total = parent_total * Decimal(str(r.qty_per))
             _cm = mats.get(cid)   # 一次取出，避免「判空后又 get 一次」被 mypy 判为可能是 None
-            out.append(schemas.BomNodeRow(
-                id=int(r.id), material_id=cid,
-                parent_material_id=pid,
-                material_code=_cm.code if _cm is not None else None,
-                material_name=_cm.name if _cm is not None else None,
-                unit=_cm.unit if _cm is not None else None,
-                qty_per=float(r.qty_per), qty_total=float(total),
-                depth=depth, is_active=bool(r.is_active),
-                path=bom.path_text(labels, path_ids + [cid]),
-                remark=r.remark,
-            ))
+            out.append({
+                "id": int(r.id), "material_id": cid, "parent_material_id": pid,
+                "material_code": _cm.code if _cm is not None else None,
+                "material_name": _cm.name if _cm is not None else None,
+                "unit": _cm.unit if _cm is not None else None,
+                "qty_per": float(r.qty_per), "qty_total": float(total),
+                "depth": depth, "is_active": bool(r.is_active),
+                "path": bom.path_text(labels, path_ids + [cid]),
+                "remark": r.remark,
+            })
             walk(cid, depth + 1, total, path_ids + [cid], seen | {cid})
 
     walk(int(mid), 1, Decimal("1"), [int(mid)], {int(mid)})
+    return root, out
+
+
+@router.get("/materials/options/bom-summary",
+            dependencies=[Depends(require_any(
+                "material:read", "supply:read", "purchase:read",
+                "commissioning:read", "warehouse:read",
+            ))])
+async def material_bom_summary(mid: int = Query(..., ge=1), db: AsyncSession = Depends(get_db)):
+    """BOM 摘要跨模块最小接口（WP11-C）。
+
+    供合同/调试/仓库页的 BOM 徽标悬浮摘要使用（这些岗位不一定有 `material:read`）。
+    只回根与子件的**识别/数量/层级/启用态**；**不含** `remark` / `path` / `edit_state` 等编辑态字段。
+    完整树（含编辑态）仍走 `GET /materials/{mid}/bom`（仅 `material:read`）。
+    """
+    root, nodes = await _expand_bom(db, int(mid))
+    return {
+        "root": {
+            "material_id": int(root.id), "material_code": root.code,
+            "material_name": root.name, "unit": root.unit,
+        },
+        "rows": [{
+            "material_id": n["material_id"],
+            "material_code": n["material_code"],
+            "material_name": n["material_name"],
+            "qty_per": n["qty_per"],
+            "depth": n["depth"],
+            "is_active": n["is_active"],
+        } for n in nodes],
+    }
+
+
+@router.get("/materials/{mid}/bom", response_model=schemas.BomTreeOut,
+            dependencies=[Depends(require_permission("material:read"))])
+async def get_material_bom(mid: int, db: AsyncSession = Depends(get_db)):
+    """套装组成的**树形子表**（扁平 + depth；含停用行，供恢复）。
+
+    递归展开按父件分组；成环数据（理论上保存时已拦）在此按 visited 剪断，避免无限递归。
+    """
+    root, nodes = await _expand_bom(db, mid)
+    out = [schemas.BomNodeRow(**n) for n in nodes]
     # P1 / B3c：**一次批量**算出根 + 每个节点的三级锁级别（逐节点调单条版就是 N+1）。
     # ⚠️ 级别是按「该物资**作为父件**」判的：根已下单（L2）不代表它下面的子装配也锁定 ——
     #    前端点「+ 子件」进到 L0 子装配时必须仍能改配方。

@@ -131,6 +131,7 @@
         </div>
         <div class="u-flex1 u-minw0">
           <div id="lib_b_tool" class="d-flex u-g8 u-aic u-fww u-mb8"></div>
+          <div id="lib_b_archhint" class="muted u-fs12 u-mb6">归档业务附件仅显示你同时具备业务查看权限（物资 / 合同 / 采购等）的文件；无业务查看权限的不会显示。</div>
           <div id="lib_b_list" class="muted u-fs13"></div>
           <div id="lib_b_pager"></div>
         </div>
@@ -206,11 +207,14 @@
     }
     // D-17 并入：资料库同时列出「已归档业务附件」（上传即自动挂来源标签进资料库；
     // 无标签业务附件后端已排除；双重校验=业务侧可读 + 标签级 ACL，越权行后端已剔除）
+    S.arcErr = "";
     try {
       // 同上：归档端点同为默认 200，必须拉全后才能给出「共 N 条 / 第 x/y 页」。
       arc = await global.apiAll(`/attachments/archive${arcTags}${qArc}`) || [];
     } catch (e) {
-      arc = [];   // 归档端点不可达（无 library:read / 网络异常）→ 静默降级为仅资料库文件
+      arc = [];
+      // D9：归档端点不可达/被拒不得静默成空集（须显示原因，避免误以为资料库坏了）
+      S.arcErr = "归档业务附件加载失败：" + ((e && e.message) || e);
     }
     let seen = {}, merged = [];
     (Array.isArray(lib) ? lib : []).concat(Array.isArray(arc) ? arc : []).forEach(function (a) {
@@ -244,12 +248,16 @@
     let rows = S.list;
     let cnt = $("#lib_b_cnt"); if (cnt) cnt.textContent = S.list.length;
     if (!S.list.length) {
-      el.innerHTML = S.sel.size
+      let arcErrHtml = S.arcErr ? `<div class="err u-mb6">${esc(S.arcErr)}</div>` : "";
+      let bizHint = "归档业务附件仅显示你同时具备业务查看权限（物资 / 合同 / 采购等）的文件；无业务权限的归档文件不会显示。";
+      el.innerHTML = arcErrHtml + (S.sel.size
         ? `<div class="card lb-empty">
-            该筛选条件下暂无文件 —— 试试减少勾选，或先到「文件上传」给文件打上对应标签。</div>`
+            该筛选条件下暂无文件 —— 试试减少勾选，或先到「文件上传」给文件打上对应标签。
+            <div class="muted u-fs12 u-mt6">${bizHint}</div></div>`
         : `<div class="card lb-empty">
             资料库暂无文件 —— 资料库文件请到「文件上传」上传打标；合同业务附件（物资图档 /
-            供货到货 / 采购到货）在业务侧上传后会自动纳入资料库并显示于此。</div>`;
+            供货到货 / 采购到货）在业务侧上传后会自动纳入资料库并显示于此。
+            <div class="muted u-fs12 u-mt6">${bizHint}</div></div>`);
       _renderPager(0);
       return;
     }
@@ -262,7 +270,7 @@
     if (global.Pager) S.page = Pager.clampPage(S.page, rows.length, S.ps);
     let pageRows = global.Pager ? Pager.slice(rows, S.page, S.ps) : rows;
     let canWrite = global.hasPerm("library:write");
-    el.innerHTML = pageRows.map(function (a) {
+    el.innerHTML = (S.arcErr ? `<div class="err u-mb6">${esc(S.arcErr)}</div>` : "") + pageRows.map(function (a) {
       let biz = _isBiz(a);
       let tags = (a.tags || []).map(function (tid) {
         return `<span class="libtag-flag u-bgii u-cb u-bci"

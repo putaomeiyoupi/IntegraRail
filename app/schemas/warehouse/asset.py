@@ -370,13 +370,16 @@ class AssetDetailRead(BaseModel):
 
 
 class AssetOwnershipParty(BaseModel):
-    """归属一侧的合同信息（预览与调整结果共用）。"""
+    """归属一侧的合同最小信息（预览与调整结果共用）。
+
+    ⚠️ 刻意**只含识别字段**（合同/客户），不含 `signed_amount` / `execution_amount` 等金额：
+    本 schema 的消费方是 `warehouse:read` 的实物码归属弹窗（跨模块读），
+    合同金额属供货合同域，需 `supply:read` 通过 `/supply-contracts/{id}` 查看（WP2 / H4）。
+    """
     contract_id: int
     contract_no: str
     customer_id: int
     customer_name: Optional[str] = None
-    signed_amount: float = 0.0     # 初始签订金额（只读，不随本操作变）
-    execution_amount: float = 0.0  # 执行金额（按当前清单实时算）
 
 
 class AssetOwnershipPreview(BaseModel):

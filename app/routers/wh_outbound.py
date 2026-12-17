@@ -14,6 +14,8 @@ from ..warehouse_movement import apply_in as _apply_in, avg_cost as _avg_cost
 from ..numbering_alloc import allocate_no
 from ..deps import get_current_user
 from ..money import _d
+from ..permissions import ADMIN_CODE, has_permission
+from ..commissioning_perm import ACCESS_READ, build_project_acl_from_db
 from ..warehouse_movement import (
     set_balance as _set_balance,
     apply_out_normal as _apply_out,
@@ -33,6 +35,38 @@ from .warehouse import (
 )
 
 router = APIRouter()
+
+
+
+
+async def _assert_project_node_for_outbound(
+    db: AsyncSession, user: models.User, node_id: int | None, *, require_contract: bool,
+) -> models.ProjectNode | None:
+    """出库（项目领用）项目节点统一校验（WP5）：存在/启用/节点 ACL/合同。
+
+    - 404 不存在；400 停用；403 节点 ACL 拒绝（admin 直通，未配置树默认开放）；
+    - `require_contract=True`（project_out）时还要求节点带 `contract_id`（成本归集）。
+    """
+    if not node_id:
+        if require_contract:
+            raise HTTPException(400, "项目领用必须选择项目节点（它带出所属合同与客户）")
+        return None
+    node = await db.get(models.ProjectNode, int(node_id))
+    if node is None:
+        raise HTTPException(404, "项目节点不存在")
+    if not node.is_active:
+        raise HTTPException(400, "项目节点已停用，不能用于领用出库")
+    if not has_permission(user, ADMIN_CODE):
+        ctx = await build_project_acl_from_db(db)
+        if not ctx.node_allowed(user.id, int(node.id), ACCESS_READ):
+            raise HTTPException(403, "无权使用该项目节点（未获该节点/项目的读授权）")
+    if require_contract and not node.contract_id:
+        raise HTTPException(
+            400,
+            "该项目未关联供货合同：项目领用出库必须能归集成本。"
+            "请先到「调试 → 项目树」为项目根补挂合同，再回来领用（可先存草稿）",
+        )
+    return node
 
 
 # ============================== 出库单 ==============================
@@ -130,23 +164,12 @@ async def create_outbound(payload: schemas.OutboundCreate, db: AsyncSession = De
     _assert_non_empty(payload.items)
     await _assert_materials(db, (i.material_id for i in payload.items))
     await _assert_location_scope(db, wh, [(payload.warehouse_id, i.location_id) for i in payload.items])
-    node = None
-    if payload.project_node_id:
-        node = await db.get(models.ProjectNode, payload.project_node_id)
-        if node is None:
-            raise HTTPException(404, "项目节点不存在")
     # R-0291 P3-B：项目领用必须选项目节点 —— 节点带出合同/客户，资产才能归集；
-    #   不选就出库会得到「已出库、不知去向」的设备。
-    if payload.biz_type == "project_out" and not payload.project_node_id:
-        raise HTTPException(400, "项目领用必须选择项目节点（它带出所属合同与客户）")
-    # 2026-12-13 订正：项目本身可以没有合同（内部研发/改造/维保），但**领用出库必须有** ——
-    #   成本要靠合同归集，无合同就出库等于把成本挂到一份不存在的交易上。
-    if payload.biz_type == "project_out" and node is not None and not node.contract_id:
-        raise HTTPException(
-            400,
-            "该项目未关联供货合同：项目领用出库必须能归集成本。"
-            "请先到「调试 → 项目树」为项目根补挂合同，再回来领用（可先存草稿）",
-        )
+    #   WP5：存在/启用/节点 ACL/合同统一由 helper 校验（纯仓库岗也可用）。
+    node = await _assert_project_node_for_outbound(
+        db, user, payload.project_node_id,
+        require_contract=(payload.biz_type == "project_out"),
+    )
     await _assert_outbound_customer(db, wh, payload.to_customer_id)
     # R-0263：**自有仓**销售出库必须指明客户 —— 否则货出了账，客户处既没有库存也没有交付记录。
     # ⚠️ 非自有仓（客户仓/供应商仓）的 sale_out 不适用本规则：那里的"客户/供应商"由
@@ -219,7 +242,8 @@ async def get_outbound(oid: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.patch("/outbound/{oid}", response_model=schemas.OutboundRead, dependencies=[Depends(_WRITE)])
-async def update_outbound(oid: int, payload: schemas.OutboundUpdate, db: AsyncSession = Depends(get_db)):
+async def update_outbound(oid: int, payload: schemas.OutboundUpdate, db: AsyncSession = Depends(get_db),
+                          user: models.User = Depends(get_current_user)):
     # M8：带 FOR UPDATE 读取并在锁后二次断言草稿态，避免并发改写已过账单据的明细
     order = (await db.execute(
         select(models.WhOutboundOrder).where(models.WhOutboundOrder.id == oid).with_for_update()
@@ -241,6 +265,12 @@ async def update_outbound(oid: int, payload: schemas.OutboundUpdate, db: AsyncSe
     # _assert_location_scope 用 wh.id 重校验，改仓路径均覆盖。
     if new_wh is not None or "to_customer_id" in data:
         await _assert_outbound_customer(db, wh, data.get("to_customer_id", order.to_customer_id))
+    # WP5：改项目节点（或项目领用单改其它字段）时统一复核 存在/启用/节点 ACL/合同
+    if order.biz_type == "project_out" or "project_node_id" in data:
+        await _assert_project_node_for_outbound(
+            db, user, data.get("project_node_id", order.project_node_id),
+            require_contract=(order.biz_type == "project_out"),
+        )
     for k in ("recipient", "project_node_id", "delivery_address", "to_customer_id", "remark"):
         if k in data:
             setattr(order, k, data[k])
@@ -299,17 +329,13 @@ async def post_outbound(oid: int, db: AsyncSession = Depends(get_db),
     _assert_non_empty(items, "出库明细")
     wh = await _get_warehouse(db, order.warehouse_id, must_active=True)
     _assert_self_warehouse(wh, "手工出库")
-    # 项目领用：草稿建好后合同可能被清空（项目树解耦后允许）⇒ 过账前复核，
-    #   否则资产快照会写出「无合同、无客户」，成本无处归集（与 sale_out 客户双闸同款）。
-    if order.biz_type == "project_out":
-        node = (await db.get(models.ProjectNode, int(order.project_node_id))
-                if order.project_node_id else None)
-        if node is None or not node.contract_id:
-            raise HTTPException(
-                400,
-                "该项目未关联供货合同（或合同已被清空）：项目领用无法归集成本，"
-                "请先为项目根补挂合同后再过账",
-            )
+    # 项目领用：草稿建好后合同可能被清空、节点可能停用/收回 ACL ⇒ 过账前统一复核
+    #   （WP5：存在/启用/节点 ACL/合同，与建单同源）。
+    if order.biz_type == "project_out" or order.project_node_id:
+        await _assert_project_node_for_outbound(
+            db, user, order.project_node_id,
+            require_contract=(order.biz_type == "project_out"),
+        )
     # R-0263：本规则上线前建的 sale_out 草稿可能没填客户 —— 过账前拦下，别让货权凭空消失
     if (order.biz_type == "sale_out" and not order.to_customer_id
             and wh.owner_type == models.OWNER_SELF):

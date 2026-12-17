@@ -23,7 +23,7 @@
    它只读取声明过的字段，``hashed_password`` 结构上无法泄漏。
 """
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.concurrency import run_in_threadpool
@@ -44,8 +44,6 @@ from .. import models, schemas
 from ..permissions import (
     ADMIN_CODE,
     MCP_PLAINTEXT_CODE,
-    MODULE_SCOPE,
-    PERMISSION_CATALOG,
     PROTECTED_ADMIN_USERNAME,
     normalize_permissions,
     require_permission,
@@ -342,45 +340,6 @@ async def change_password(
     # D-20 安全联动：改密/重置密码同时作废该账号全部 MCP 令牌（旧 MCP 凭据不可继续用）
     user.mcp_token_version = int(user.mcp_token_version or 0) + 1
     await db.commit()
-
-
-# ------------------------- 权限字典 -------------------------
-# 独立 router：路径是根级 /permissions，且只要求登录（不要求 user:manage）——
-# 普通用户的「我的权限」页面也要能把权限码翻译成中文标签。
-permission_router = APIRouter(tags=["用户管理"])
-
-
-@permission_router.get(
-    "/permissions",
-    response_model=List[schemas.PermissionCatalogItem],
-    summary="权限码字典（前端勾选矩阵数据源）",
-    dependencies=[Depends(get_current_user)],
-)
-async def list_permission_catalog():
-    """返回全部可用权限码（code / 中文标签 / 分组），纯常量不查库。
-
-    顺序 = ``permissions._CATALOG`` 的声明顺序（业务模块顺序，非字典序），
-    前端可直接按 group 分段渲染。**前端禁止硬编码权限码，一律从此接口拉取。**
-    """
-    return PERMISSION_CATALOG
-
-
-@permission_router.get(
-    "/permissions/modules",
-    response_model=Dict[str, Dict[str, List[str]]],
-    summary="模块访问码 → 该模块的实际闸门与所属分组（用户管理页准入表的数据源）",
-    dependencies=[Depends(get_current_user)],
-)
-async def list_module_scope():
-    """返回 ``{module 码: {"gates": [...], "groups": [...]}}``，纯常量不查库。
-
-    ⚠️ 为什么要下发而不是让前端写死：``module:*`` 在后端**零校验**（只是导航开关），
-    「给了入口、没给读权限」是能配出来的组合 —— 前端要靠它**如实展示**该模块
-    「缺了哪个码就会是空页面」，并双向提醒。真源是各端点上的 ``require_permission(...)``，
-    本表是它的派生镜像（见 ``app/permissions.py::MODULE_SCOPE``）。
-    """
-    return {m: {"gates": list(v["gates"]), "groups": list(v["groups"])}
-            for m, v in MODULE_SCOPE.items()}
 
 
 # ------------------------- 用户管理 -------------------------

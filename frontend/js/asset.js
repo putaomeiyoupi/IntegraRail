@@ -64,7 +64,8 @@
     S.wh = (pre && pre.warehouse_id) ? String(pre.warehouse_id) : '';
     S.st = '';
     try {
-      if (!S.mats) S.mats = await api('/materials?limit=1000');
+      // WP1：实物码页只认 warehouse:read，用跨模块最小候选（含停用以便筛选存量）
+      if (!S.mats) S.mats = await api('/materials/options?limit=1000&include_inactive=1');
       if (!S.whs) S.whs = await api('/warehouse/warehouses');
     } catch (e) {
       box.innerHTML = '<div class="muted u-p16">基础数据加载失败：' + esc(e.message) + '</div>';
@@ -446,8 +447,7 @@
     const list = opts.filter(o => Number(o.contract_id) !== Number(a.contract_id));
     const copts = '<option value="">请选择目标合同（需有未到货的待定/库存销售下单）</option>' + list.map(o =>
       '<option value="' + o.contract_id + '">' + esc(o.contract_no) + ' · ' +
-      esc(o.customer_name || '') + ' · 签订 ' + fmtMoney(o.signed_amount) +
-      ' / 执行 ' + fmtMoney(o.execution_amount) + '</option>').join('');
+      esc(o.customer_name || '') + '</option>').join('');
     openModal('<div class="sec-title">确认到货并绑定 · ' + esc(a.asset_code || '') + '</div>' +
       '<div class="muted u-fs12 u-mb8">当前：' +
         (cur ? esc(cur.contract_no) + ' · ' + esc(cur.customer_name || '') : '未分配') +

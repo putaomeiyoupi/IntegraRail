@@ -328,10 +328,13 @@
   function materialBomSummary(mid){
     const key = String(mid);
     if (!__bomSummaryCache.has(key)) {
-      __bomSummaryCache.set(key,
-        api("/materials/" + encodeURIComponent(mid) + "/bom")
-          .then(d => ({ rows: (d && d.rows) || [] }))
-          .catch(() => ({ error: true, rows: [] })));
+      const req = api("/materials/options/bom-summary?mid=" + encodeURIComponent(mid))
+        .then(d => ({ rows: (d && d.rows) || [] }))
+        .catch(e => {
+          __bomSummaryCache.delete(key);   // 失败不缓存，允许下次重试
+          return { error: true, message: (e && e.message) || "加载失败", rows: [] };
+        });
+      __bomSummaryCache.set(key, req);
     }
     return __bomSummaryCache.get(key);
   }
@@ -393,7 +396,7 @@
   function _bomSummaryHtml(payload){
     const rows = (payload && payload.rows) || [];
     const head = `套装组成（${rows.length} 项）`;
-    if (payload && payload.error) return `<b>${esc(head)}</b>\n加载失败`;
+    if (payload && payload.error) return `<b>${esc(head)}</b>\n加载失败：${esc(payload.message || "请检查权限或网络后重试")}`;
     if (!rows.length) return `<b>${esc(head)}</b>\n无套装组成`;
     const lines = rows.map(r=>{
       const name = r.material_name || r.material_code || ("#" + r.material_id);

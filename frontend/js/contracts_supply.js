@@ -114,7 +114,7 @@ function _supRowsHtml(list){
   list.forEach(c=>{
     const canW = (typeof c.can_write === "boolean") ? c.can_write : gw;
     const writeBtns = canW
-      ? `${c.status==="draft"?`<button class="ghost sm" data-act="ContractSupply.editSupplyContract" data-write data-args="${escA(JSON.stringify([(c.id)]))}">编辑</button> `:""}<button class="ghost sm" data-act="ContractSupply.openSkuConversion" data-write data-args="${escA(JSON.stringify([(c.id)]))}">SKU 转换</button> <button class="ghost sm" data-act="ContractSupply.openSkuConversions" data-args="${escA(JSON.stringify([(c.id)]))}">转换记录</button> <button class="ghost sm" data-act="ContractSupply.adjustSupplyStatus" data-write data-args="${escA(JSON.stringify([(c.id), ('' + (c.status))]))}">改状态</button> <button class="sm u-btn-bad" data-act="ContractSupply.delSupply" data-write data-args="${escA(JSON.stringify([(c.id)]))}">删除</button>`
+      ? `${c.status==="draft"?`<button class="ghost sm" data-act="ContractSupply.editSupplyContract" data-write data-args="${escA(JSON.stringify([(c.id)]))}">编辑</button> `:""}<button class="ghost sm" data-act="ContractSupply.openSkuConversions" data-args="${escA(JSON.stringify([(c.id)]))}">转换记录</button> <button class="ghost sm" data-act="ContractSupply.adjustSupplyStatus" data-write data-args="${escA(JSON.stringify([(c.id), ('' + (c.status))]))}">改状态</button> <button class="sm u-btn-bad" data-act="ContractSupply.delSupply" data-write data-args="${escA(JSON.stringify([(c.id)]))}">删除</button>`
       : "";
     h+=`<tr><td>${esc(c.contract_no)}</td><td>${esc(c.external_no)||"—"}</td><td>${esc(c.customer_name)}</td><td>${esc(c.sign_date)}</td>
     <td>${statusPill(c.status)}</td><td>${fmtMoney(c.total_amount)}</td>
@@ -1114,6 +1114,7 @@ async function supSub(kind,id){
     const hasPure=allOrders.some(o=>!o.purchase_contract_no);
     window._supArrivals=arr;  // 缓存供「序列号 查看/编辑」弹窗读取（含 serial_numbers）；保持全量，勿换成分页行
     const pageRows=_supPgSlice("arrivals", arr).rows;
+    const canGotoWh = (typeof global.hasPerm === 'function' && global.hasPerm('warehouse:read')) || (typeof global.isAdminUser === 'function' && global.isAdminUser());
     // 列显隐（openArrColVis）：ARR_COLS 定义列，_arrHidden 记录隐藏项；「序列号」「附件」列始终显示
     const visCols=ARR_COLS.filter(col=>!_arrHidden[col.k]);
     const ths=visCols.map(col=>`<th>${esc(col.t)}</th>`).join('')+`<th>序列号</th><th>仓库单号</th><th>附件</th>`;
@@ -1148,7 +1149,8 @@ async function supSub(kind,id){
         return '';
       }).join('');
       h+=`<tr>${tds}<td>${s.serial_numbers?`<span class="muted u-fs12">已录入</span>`:'<span class="muted u-fs12">—</span>'}<button class="ghost sm u-ml6"  data-act="ContractSupply.editSerials" data-write data-args="${escA(JSON.stringify(['shipment', (id), (s.id)]))}">查看/编辑</button></td><td>${s.voided_at?'':(s.wh_doc_no
-          ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', s.wh_doc_id]))}">${esc(s.wh_doc_no)} · ${s.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
+          ? (canGotoWh ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', s.wh_doc_id]))}">${esc(s.wh_doc_no)} · ${s.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
+            : `<span class="muted u-fs12" title="无仓库查看权限（warehouse:read），不能跳转">${esc(s.wh_doc_no)} · ${s.wh_doc_status==='draft'?'待过账':'已过账'}</span> `)
           : '<span class="muted u-fs12">—</span> ')
           + `<button class="ghost sm" data-act="ContractSupply.voidShipment" data-write data-args="${escA(JSON.stringify([(id), (s.id), 'arrive']))}">作废</button> `}<button class="ghost sm" data-act="ContractSupply.openArrivalSources" data-args="${escA(JSON.stringify([(id), (s.id)]))}">到货来源</button> <button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['supply_shipment', (s.id), (id)]))}">查看/编辑</button></td></tr>`;
     });
@@ -1160,10 +1162,12 @@ async function supSub(kind,id){
     // 缓存供打印函数使用（打印单需读取完整移交数据 + 合同 + 物资明细）；保持全量
     window._supplyTransfers=list; window._supplyContract=c; window._supplyItemMap=im;
     const pageRows=_supPgSlice("transfers", list).rows;
+    const canGotoWh = (typeof global.hasPerm === 'function' && global.hasPerm('warehouse:read')) || (typeof global.isAdminUser === 'function' && global.isAdminUser());
     let h=`<button class="sm" data-act="ContractSupply.newTransfer" data-write data-args="${escA(JSON.stringify([(id)]))}">+ 移交</button><table><thead><tr><th>移交单号</th><th>从</th><th>到</th><th>设备名称</th><th>品牌</th><th>规格</th><th>数量</th><th>日期</th><th>经手人</th><th>仓库单号</th><th>附件</th><th>操作</th></tr></thead><tbody>`;
     if(!list.length){ h+=`<tr><td colspan="12" class="muted">暂无移交记录</td></tr>`; }
     pageRows.forEach(t=>{const it=t.item_id?im[t.item_id]:null;h+=`<tr><td>${esc(t.transfer_no||"—")}${voidTag(t)}</td><td>${esc(t.from_warehouse_name||("-"))}</td><td>${esc(t.to_warehouse_name||"-")}</td><td>${esc(it?it.name:"—")}</td><td>${esc(it?it.material_brand:"—")}</td><td>${esc(it?it.spec:"—")}</td><td>${fmt(t.qty)}</td><td>${esc(t.transfer_date)}</td><td>${esc(t.handler)}</td><td>${t.voided_at?'':(t.wh_doc_no
-          ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', t.wh_doc_id]))}">${esc(t.wh_doc_no)} · ${t.wh_doc_status==='posted'?'已过账':(t.wh_doc_status==='shipped'?'在途':(t.wh_doc_status==='received'?'已接收':'待发出'))}</button> `
+          ? (canGotoWh ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', t.wh_doc_id]))}">${esc(t.wh_doc_no)} · ${t.wh_doc_status==='posted'?'已过账':(t.wh_doc_status==='shipped'?'在途':(t.wh_doc_status==='received'?'已接收':'待发出'))}</button> `
+            : `<span class="muted u-fs12" title="无仓库查看权限（warehouse:read），不能跳转">${esc(t.wh_doc_no)} · ${t.wh_doc_status==='posted'?'已过账':(t.wh_doc_status==='shipped'?'在途':(t.wh_doc_status==='received'?'已接收':'待发出'))}</span> `)
           : '<span class="muted u-fs12">—</span> ')
           + `<button class="ghost sm" data-act="ContractSupply.voidTransfer" data-write data-args="${escA(JSON.stringify([(id), (t.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['supply_transfer', (t.id), (id)]))}">查看/编辑</button></td><td><button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['supply', 'transfer', (id), (t.id)]))}">打印</button></td></tr>`;});
     box.innerHTML=h+`</tbody></table><div id="sup_pg_transfers"></div>`;
@@ -1268,7 +1272,9 @@ async function supSub(kind,id){
     // 分类主数据按合同隔离（2026-09-01）；2026-09-06 D-15 展示层镜像资料库的行式树（原参照「权限管理」页，
     // 该页已于 2026-09-26 撤除 ⇒ 现在同一外观的范例是「资料库 → 标签管理」）：
     // 行内 折叠三角+层级缩进+点号，页顶 搜索（命中+祖先链）+全部展开/折叠；交互函数见 _catXxx 一组
-    try{ _catList=await api("/categories?contract_id="+id); }catch(e){ _catList=[]; }
+    _catErr="";
+    try{ _catList=await api("/categories?contract_id="+id); }
+    catch(e){ _catList=[]; _catErr=(e&&e.message)||"加载失败"; }
     _catDrawPage(id);
   }
   await refreshSupplyAmounts(id);  // 子列表刷新后同步刷新顶部金额汇总
@@ -1276,10 +1282,14 @@ async function supSub(kind,id){
 /* ================= 分类树行式展示（2026-09-06 D-15：镜像资料库的行式树；范例页见「标签管理」） ================= */
 const LS_CAT_FOLD = "sup_cat_fold_v1";  // 分类折叠偏好：id -> true（localStorage 持久化）
 let _catList = [];   // 当前合同分类全量（扁平，含 parent_id/level；分类页渲染/折叠/搜索的本地数据源）
-/** 分类树写入口判定：分类主数据是**全局**的，`/categories` 的 POST/PATCH/DELETE 统一要
- *  `party:write`（与合同级 `can_write` 无关）。sales 有 supply:write 但无 party:write，
- *  不按此判就会「看得见按钮、点了 403」。 */
-function _catCanWrite(){ return !global.canPerm || global.canPerm("party:write"); }
+let _catErr = "";    // 分类加载失败原因（WP3：权限不足/网络错显式提示，不静默空树）
+/** 分类树写入口判定（WP3）：分类属于供货合同子树，写权限 = 当前合同 can_write
+ *  （后端 = 全局 supply:write ∪ 本合同 GRANT − 本合同 DENY），不再判 party:write。 */
+function _catCanWrite(){
+  if(_curSupplyData && typeof _curSupplyData.can_write === "boolean") return _curSupplyData.can_write;
+  if(typeof _supCanWrite === "boolean") return _supCanWrite;
+  return !global.canPerm || global.canPerm("supply:write");
+}
 let _catFold = {};   // 折叠态：分类 id -> true 折叠
 let _catQ = "";      // 分类树搜索关键字（本会话级；切合同/刷新保留）
 (function hydrateCatFold(){
@@ -1340,6 +1350,7 @@ function _catDrawPage(cid){
       <span id="cat_qinfo" class="muted u-fs11"></span>
     </div>
     ${rootAdd}
+    ${_catErr ? `<div class="err u-mb6">分类加载失败：${esc(_catErr)} <button class="sm ghost" data-act="ContractSupply.catRetry">重试</button></div>` : ""}
     <div id="cat_tree" class="cat-treepane"></div>
     <div class="muted u-sub-note u-lh17 u-mt8var">分类为<b>本合同</b>的独立主数据，树形组织（每个下级有且只有一个上级，最多 <b>${CATE_LEVELS}</b> 级），供本合同添加物资明细时<b>级联选择</b>（明细页的分类下拉按本树<b>实际深度</b>渲染，不用到的层级不会出现）。同一父级下名称不可重复，不同父级下可同名；仅可删除无子级的分类；删除不影响已绑定到物资的分类文字。</div>`;
   _catFillRows();
@@ -1424,6 +1435,10 @@ function catFold(id){
   _catFillRows();
 }
 /** 全部展开(false)/全部折叠(true)。 */
+function catRetry(){
+  if(_curSupplyCid) supSub("categories", _curSupplyCid);
+}
+
 function catFoldAll(collapse){
   const ix=_catIndex();
   ix.byParent.forEach((kids,p)=>{
@@ -1499,10 +1514,12 @@ async function newSupply(){
   const today=_d.getFullYear()+"-"+String(_d.getMonth()+1).padStart(2,"0")+"-"+String(_d.getDate()).padStart(2,"0");
   let opts='';
   let list=[];
-  try{const cs=await apiAll("/customers?active=true");
+  let loadErr='';
+  try{const cs=await apiAll("/supply-contracts/options/customers");
     list=cs.map(c=>({id:c.id, code:c.code||'', name:c.name||''}));
-  }catch(e){}
+  }catch(e){ loadErr=(e&&e.message)||"加载失败"; }
   openModal(`<div class="sec-title">新建供货合同</div>
+  ${loadErr ? `<div class="err">客户候选加载失败：${esc(loadErr)}</div>` : ""}
   <label>合同外部编号</label><input id="f_external_no" placeholder="选填，如客户/甲方侧合同号">
   <label>客户名称</label><div class="combo"><input id="f_customer_id" class="combo-input" autocomplete="off" ${list.length?"":"disabled"}><div id="f_customer_box" class="combo-list"></div></div>
   <label>签约日期</label>${dateInputHtml({id:"f_sign_date", value:today})}
@@ -1510,6 +1527,7 @@ async function newSupply(){
   <button class="u-mt14" data-act="ContractSupply.submitSupply" data-write>保存</button><div id="f_err" class="err"></div>`);
   bindEntityCombo("f_customer_id","f_customer_box",list,"输入客户编码或名称搜索…");
   if(list.length){ const f=list[0]; const el=$("#f_customer_id"); el.value=`${f.code} | ${f.name}`; el.setAttribute("data-sel", f.id); }
+  else if(loadErr){ $("#f_customer_id").placeholder="客户候选加载失败，请重试"; }
   else { $("#f_customer_id").placeholder="（暂无客户，请先在往来单位中新增客户）"; }
   // 批 2（Q7 选项甲）：合同号预览端点已下线——合同编号由后端在保存时分配（A2 契约：编号不进请求体）。
   // 2026-10-14：弹窗内只读「合同编号」展示栏一并移除（编号不可编辑，无需在新建弹窗占位；保存成功 toast 已显示实际编号）。
@@ -1877,6 +1895,34 @@ function onFulfillmentChange(){
     else updateComponentPreview();
   });
 }
+/** WP13-B：供货下单/到货 + 附件原子提交（multipart：payload JSON + files[]）。 */
+async function _postShipmentWithFiles(cid, body, files){
+  const A = global.A || {};
+  const headers = {};
+  if(A.token) headers["Authorization"] = "Bearer " + A.token;
+  const fd = new FormData();
+  fd.append("payload", JSON.stringify(body));
+  for(const f of files) fd.append("files", f, f.name || "file");
+  const r = await fetch(A.base + `/supply-contracts/${cid}/shipments/with-files`, { method:"POST", headers, body: fd });
+  if(r.status === 401){ if(global.toast) global.toast("登录已失效，请重新登录"); if(global.logout) global.logout(); throw new Error("401"); }
+  let data = null;
+  try{ data = await r.json(); }catch(e){}
+  if(!r.ok){
+    const d = data && data.detail;
+    const msg = (typeof d === "string") ? d : (d ? JSON.stringify(d) : ("HTTP " + r.status));
+    const err = new Error(msg); err.status = r.status; err.raw = data; throw err;
+  }
+  return data;
+}
+
+/** 供货到货同步采购附件（非阻断辅助步骤；失败返回可读原因，由调用方显式提示）。 */
+async function _syncShipmentPurchaseAttachments(cid, sid){
+  try{
+    await api(`/supply-contracts/${cid}/shipments/${sid}/sync-purchase-attachments`, { method: "POST" });
+    return "";
+  }catch(e){ return (e && e.message) || "同步失败"; }
+}
+
 async function submitShipment(id, kind){
   const isArrive = kind === "arrive";
   // 到货必须选择对应的下单单号（必选，与采购到货一致）；后端 supply.py 亦强制，此处做前端友好拦截
@@ -1974,25 +2020,48 @@ async function submitShipment(id, kind){
     // 未联动采购时，预计到货日期同样提交：落 supply_shipments.expected_date（供货下单自己的预计到货日期）
     body.expected_date = _se.value;
   }
+  const pendingFiles = isArrive ? (window.__shipPendingAdd || []) : [];
+  if (pendingFiles.length) {
+    const attRe = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|sr2|raw|pdf)$/i;
+    if (pendingFiles.length > 20) { $("#s_err").textContent = "单次最多上传 20 个附件"; return; }
+    let totalSize = 0;
+    for (const f of pendingFiles) {
+      if (!attRe.test(f.name || "")) {
+        $("#s_err").textContent = `附件类型不允许：${f.name || "未命名"}（供货到货仅支持图片/PDF）`;
+        return;
+      }
+      if ((f.size || 0) > 64 * 1024 * 1024) {
+        $("#s_err").textContent = `附件过大：${f.name}（单个附件不得超过 64MB）`;
+        return;
+      }
+      totalSize += (f.size || 0);
+    }
+    if (totalSize > 256 * 1024 * 1024) {
+      $("#s_err").textContent = "单次上传附件总大小不得超过 256MB";
+      return;
+    }
+  }
   try{
-    const r=await api(`/supply-contracts/${id}/shipments`,{method:"POST",body:JSON.stringify(body)});
-    // 到货跟踪：保存成功后上传附件（owner_type=supply_shipment，文件种类与物资库一致）
-    if(isArrive && r && r.id && (window.__shipPendingAdd||[]).length){
-      for(const f of window.__shipPendingAdd){
-        const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
-        await apiFile(`/attachments?owner_type=supply_shipment&owner_id=${r.id}&category=${cat}`, f, "files");
-      }
-      window.__shipPendingAdd=[];
+    let r = null;
+    let syncErr = "";
+    if (pendingFiles.length) {
+      // 原子提交：主单 + 附件同一事务；失败不关弹窗、不清已选附件
+      const res = await _postShipmentWithFiles(id, body, pendingFiles);
+      r = (res && res.shipment) || res;
+      window.__shipPendingAdd = [];
       // v6：人工录入的供货到货只可能是纯供货（无采购来源），不会有目标单据；
-      // 有采购来源的到货由采购到货自动反推生成、不经过本弹窗。故这里恒跳过同步。
-      if(!(r && r.unmatched)){
-        try{ await api(`/supply-contracts/${id}/shipments/${r.id}/sync-purchase-attachments`,{method:"POST"}); }
-        catch(e){ console.warn("同步采购到货附件失败（不影响供货到货主流程）", e); }
+      // 有采购来源的到货由采购到货自动反推生成、不经过本弹窗。保留显式失败提示，不静默吞。
+      if (!(r && r.unmatched)) {
+        syncErr = await _syncShipmentPurchaseAttachments(id, r.id);
       }
+    } else {
+      r = await api(`/supply-contracts/${id}/shipments`, { method: "POST", body: JSON.stringify(body) });
     }
     // 批 2（Q7 选项甲）：单号不再预填/提交，保存成功 toast 显示后端实际分配的单号
     const noTxt=(r&&r.shipment_no)?`，单号 ${r.shipment_no}`:"";
-    if(isArrive && r && r.unmatched){
+    if (syncErr) {
+      toast("已保存到货，但同步采购到货附件失败：" + syncErr + "（请到到货记录重试）", false);
+    } else if(isArrive && r && r.unmatched){
       // v6：unmatched = **无采购来源**（纯供货手工录入，是合法形态）。
       // 已联动采购的下单其到货由采购到货自动生成，不会走到这里。
       // R-0297 D9：从 toast 升级为**阻断式提示** —— toast 会被后面的操作冲掉，
@@ -2264,7 +2333,7 @@ async function refreshTransferAvail(){
     hint.textContent = `可配套 ${Math.floor(avail)} 套；本次移交 ${q||0} 套后剩余 ${left} 套（向下取整，不做跨产品分配）。` +
       (bnTxt ? " " + bnTxt : "");
     if(q > avail + 1e-9){ hint.textContent += " ⚠ 本次数量超过可配套数，保存会被服务端拒绝。"; }
-  }catch(e){ hint.textContent = ""; }
+  }catch(e){ hint.textContent = "可配套数加载失败：" + ((e && e.message) || "网络错误"); }
 }
 // ---------- 仓库 / 地址簿下拉（0108：地点为纯外键）----------
 let _whCache = null;
@@ -2340,7 +2409,7 @@ async function submitTransfer(id){
     body.serial_numbers=checked.join("\n");
   }
   try{const r=await api(`/supply-contracts/${id}/transfers`,{method:"POST",body:JSON.stringify(body)});
-    toast(`已记录移交${(r&&r.transfer_no)?("，单号 "+r.transfer_no):""}`,true);closeModal();supSub("transfers",id);}catch(e){$("#t_err").textContent=e.message;}}
+    toast(`已记录移交${(r&&r.transfer_no)?("，单号 "+r.transfer_no):""}，已按业务单据自动过账库存`,true);closeModal();supSub("transfers",id);}catch(e){$("#t_err").textContent=e.message;}}
 function renderTransferSerials(){
   const box=$("#t_serials_box"); if(!box) return;
   const sel=$("#t_ship"); const sid=sel?sel.value:"";
@@ -2739,7 +2808,8 @@ let _ecCur = null;
 async function editSupplyContract(cid){
   let c=null, customers=[];
   try{ c=await api("/supply-contracts/"+cid); }catch(e){ toast("加载合同失败："+(e&&e.message||e)); return; }
-  try{ customers=await apiAll("/customers?active=true"); }catch(e){ customers=[]; }
+  try{ customers=await apiAll("/supply-contracts/options/customers"); }
+  catch(e){ toast("客户候选加载失败：" + ((e&&e.message)||"加载失败")); return; }
   // 0097（R-0232 复查）：当前客户若已停用（active=true 里没有它），补一个「已停用」占位项。
   // 否则 select 没有任何 selected ⇒ 浏览器默认选中第一项 ⇒ 只改备注也会把客户**静默换掉**。
   if(c.customer_id && !customers.some(x=>x.id===c.customer_id)){
@@ -2870,7 +2940,7 @@ function editSupItem(itemId){
       <th>实物码</th><th>厂商序列号</th><th>入库时间</th><th>成本</th></tr></thead><tbody>` +
       rows.map(a => `<tr><td><input type="checkbox"  value="${a.id}"></td>
         <td>${esc(a.asset_code)}</td><td>${esc(a.vendor_serial || "—")}</td>
-        <td>${esc(fmtDt(a.inbound_at))}</td><td>${fmtMoney(a.unit_cost)}</td></tr>`).join("") +
+        <td>${esc(fmtDt(a.inbound_at))}</td><td>${a.unit_cost == null ? "—" : fmtMoney(a.unit_cost)}</td></tr>`).join("") +
       `</tbody></table></div><div class="muted u-fs12 u-mt4">当前仓可选 ${rows.length} 台。</div>`;
   }
 
@@ -2903,85 +2973,7 @@ function editSupItem(itemId){
     } catch (e) { err.textContent = e.message; }
   }
 
-  // ---------------------- v7 P4：同合同 SKU 转换 ----------------------
-  async function openSkuConversion(cid) {
-    let c;
-    try { c = await api('/supply-contracts/' + cid); } catch (e) { return toast(e.message); }
-    window._skuC = c;
-    const opts = (c.items || []).map(i => `<option value="${i.id}">${esc(i.name || '')} · ${esc(i.spec || '')}（计划 ${fmt(i.planned_qty)} / 已到 ${fmt(i.arrived_qty)}）</option>`).join("");
-    openModal(`<div class="sec-title">同合同 SKU 转换</div>
-      <div class="muted u-fs12 u-mb8">只允许同一份供货合同内：子件已到货 → 仓库组装 → 成品到货；不调签订金额。</div>
-      <label>子件明细（已到货）</label><select id="sku_from" data-act="ContractSupply.loadSkuAssets" data-ev="change">${opts}</select>
-      <label>成品明细（BOM 上层）</label><select id="sku_to" data-act="ContractSupply.loadSkuAssets" data-ev="change">${opts}</select>
-      <label>转换套数</label><input id="sku_qty" type="number" min="1" step="1" value="1" data-act="ContractSupply.loadSkuAssets" data-ev="input">
-      <div id="sku_preview" class="u-mt8 u-fs12"></div>
-      <div id="sku_assets" class="u-mt8"></div>
-      <label>备注</label><input id="sku_remark" maxlength="200" placeholder="选填">
-      <div id="sku_err" class="err"></div>
-      <div class="d-flex u-g10 u-mt14"><span class="fx1"></span>
-        <button class="ghost sm" data-act="Common.closeModal">取消</button>
-        <button class="sm" data-act="ContractSupply.submitSkuConversion" data-write
-          data-args="${escA(JSON.stringify([(cid)]))}">确认转换</button></div>`, "620px");
-    await loadSkuAssets();
-  }
-
-  async function loadSkuAssets() {
-    const box = $('#sku_assets'); if (!box) return;
-    const fromId = Number($('#sku_from').value);
-    const it = (window._skuC.items || []).find(x => Number(x.id) === fromId);
-    if (!it) { box.innerHTML = '<span class="muted">请选择子件</span>'; return; }
-    await previewSkuConversion();
-    box.innerHTML = '<span class="muted">加载中…</span>';
-    try {
-      const assets = await api(`/warehouse/assets?material_id=${it.material_id}&status=in_stock`);
-      const mine = (assets || []).filter(a => Number(a.contract_id) === Number(window._skuC.id));
-      if (!mine.length) { box.innerHTML = '<span class="muted">该子件在本合同下没有在库实物码（需先到货）</span>'; return; }
-      box.innerHTML = `<div class="tbl-scroll"><table class="wide"><thead><tr><th>选</th><th>实物码</th><th>序列号</th><th>仓库</th></tr></thead><tbody>` +
-        mine.map(a => `<tr><td><input type="checkbox"  value="${a.id}"></td>
-          <td>${esc(a.asset_code)}</td><td>${esc(a.vendor_serial || '—')}</td><td>${esc(a.warehouse_name || ('仓#' + a.warehouse_id))}</td></tr>`).join("") +
-        `</tbody></table></div><div class="muted u-fs12 u-mt4">需选数量 = 套数 × BOM 用量（后端校验）。</div>`;
-    } catch (e) { box.innerHTML = '<span class="err">' + esc(e.message) + '</span>'; }
-  }
-
-  async function previewSkuConversion() {
-    const box = $('#sku_preview'); if (!box) return;
-    const cid = window._skuC ? window._skuC.id : 0;
-    const fromId = Number($('#sku_from').value), toId = Number($('#sku_to').value);
-    const qty = Number($('#sku_qty').value);
-    if (!fromId || !toId || !(qty > 0)) { box.innerHTML = ''; window._skuCan = false; return; }
-    box.innerHTML = '<span class="muted">校验中…</span>';
-    try {
-      const p = await api(`/supply-contracts/${cid}/sku-conversions/preview?from_item_id=${fromId}&to_item_id=${toId}&qty=${qty}`);
-      window._skuCan = !!p.can_convert;
-      box.innerHTML = p.can_convert
-        ? `<span class="ok">可转换：需 ${p.required_assets} 个子件实物码</span>`
-        : `<span class="err">不可转换：${esc(p.reason || '')}</span>`;
-    } catch (e) {
-      window._skuCan = false;
-      box.innerHTML = '<span class="err">' + esc(e.message) + '</span>';
-    }
-  }
-
-  async function submitSkuConversion(cid) {
-    const err = $('#sku_err');
-    await previewSkuConversion();
-    if (!window._skuCan) { err.textContent = '请先满足预检条件（同合同/BOM/到货/下单）'; return; }
-    const ids = [...document.querySelectorAll('#sku_assets input[type=checkbox]:checked')].map(x => Number(x.value));
-    if (!ids.length) { err.textContent = '请选择子件实物码'; return; }
-    const first = (await api(`/warehouse/assets/${ids[0]}`)).asset || {};
-    try {
-      await api(`/supply-contracts/${cid}/sku-conversions`, { method: 'POST', body: JSON.stringify({
-        from_item_id: Number($('#sku_from').value), to_item_id: Number($('#sku_to').value),
-        qty: Number($('#sku_qty').value), asset_ids: ids,
-        warehouse_id: Number(first.warehouse_id), arrival_date: new Date().toISOString().slice(0, 10),
-        remark: ($('#sku_remark').value || '').trim() || null,
-      })});
-      toast('同合同转换完成', true);
-      closeModal();
-      supSub('arrivals', cid);
-    } catch (e) { err.textContent = e.message; }
-  }
-
+  // ---------------------- v7 P4：转换记录（只读；写入入口已迁仓库组装/拆解页，D8=B） ----------------------
   async function openSkuConversions(cid) {
     let rows = [], c;
     try { [rows, c] = await Promise.all([api(`/supply-contracts/${cid}/sku-conversions`), api('/supply-contracts/' + cid)]); }
@@ -2992,32 +2984,18 @@ function editSupItem(itemId){
       <td>${esc(names[r.from_item_id] || ('#' + r.from_item_id))} → ${esc(names[r.to_item_id] || ('#' + r.to_item_id))}</td>
       <td>${fmt(r.from_qty)} → ${fmt(r.to_qty)}</td>
       <td>${r.status === 'voided' ? '已作废' : '已完成'}</td>
-      <td>${r.voided_at ? esc(fmtDt(r.voided_at)) : `<input id="sku_vr_${r.id}" maxlength="200" placeholder="作废原因" class="u-w120"> <button class="ghost sm" data-act="ContractSupply.voidSkuConversion" data-write data-args="${escA(JSON.stringify([(cid), r.id]))}">作废</button>`}</td>
+      <td>${r.voided_at ? esc(fmtDt(r.voided_at)) : '—'}</td>
     </tr>`).join('');
-    openModal(`<div class="sec-title">转换记录</div>
-      <div class="tbl-scroll"><table class="wide"><thead><tr><th>#</th><th>子件 → 成品</th><th>数量</th><th>状态</th><th>操作</th></tr></thead><tbody>
+    openModal(`<div class="sec-title">转换记录（只读）</div>
+      <div class="muted u-fs12 u-mb8">同合同 SKU 转换的写入/作废入口在「仓库管理 → 组装/拆解」。本页仅查看记录。</div>
+      <div class="tbl-scroll"><table class="wide"><thead><tr><th>#</th><th>子件 → 成品</th><th>数量</th><th>状态</th><th>作废时间</th></tr></thead><tbody>
       ${body || '<tr><td colspan="5" class="muted">暂无转换记录</td></tr>'}</tbody></table></div>
       <div class="d-flex u-mt14"><span class="fx1"></span><button class="ghost sm" data-act="Common.closeModal">关闭</button></div>`, '760px');
   }
 
-  async function voidSkuConversion(cid, rid) {
-    const el = document.getElementById('sku_vr_' + rid);
-    const reason = (el && el.value || '').trim();
-    if (reason.length < 2) return toast('请填写作废原因（至少 2 个字）', false);
-    try {
-      await api(`/supply-contracts/${cid}/sku-conversions/${rid}/void`, {
-        method: 'POST', body: JSON.stringify({ reason }),
-      });
-      toast('转换已作废（成品出、子件回）', true);
-      await openSkuConversions(cid);
-      supSub('arrivals', cid);
-    } catch (e) { toast(e.message); }
-  }
-
     global.ContractSupply = {
     voidShipment,
-    openSkuConversion, loadSkuAssets, submitSkuConversion, previewSkuConversion,
-    openSkuConversions, voidSkuConversion,
+    openSkuConversions,
     openStockArrival, renderStockAssets, toggleStockAll, submitStockArrival,
     openArrivalSources,
     voidTransfer,
@@ -3081,6 +3059,7 @@ function editSupItem(itemId){
     saveCatChild,
     delCategory,
     catFold,
+    catRetry,
     catFoldAll,
     catQ,
     saveTaxRate,

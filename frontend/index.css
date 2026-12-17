@@ -1508,6 +1508,34 @@ input.um-sw[disabled]{cursor:not-allowed;opacity:.5}
              white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .um-headnote.warn{color:var(--bad-ink)}
 
+/* ---------------- 分层混合「模块包模式」（WP12 / v1.2） ---------------- */
+.sku-asset-ck{width:auto;cursor:pointer}
+.um-bundles{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:10px;margin:0 0 10px}
+.um-bundle{border:1px solid var(--line);border-radius:var(--r-md);padding:10px;background:var(--panel);
+           display:flex;flex-direction:column}
+.um-bundle-hd{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;margin-bottom:8px;overflow:hidden;min-height:20px}
+.um-bundle-hd>b{flex:0 0 auto;white-space:nowrap}
+.um-bundle-hd>span.muted{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.um-bundle-hd>.pill{flex:0 0 auto;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
+.um-seg{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.um-segbtn{appearance:none;border:1px solid var(--line);background:var(--surface-1);color:var(--ink-3);
+           border-radius:var(--r-sm);padding:4px 10px;font-size:var(--fs-sm);cursor:pointer}
+.um-segbtn.on{background:var(--brand);border-color:var(--brand);color:var(--on-accent)}
+.um-segbtn[disabled]{cursor:not-allowed;opacity:.55}
+/* 单行摘要 + 固定高度的敏感提示槽：换账号/切三态时卡片高度不跳（避免页面位移） */
+.um-bsum{display:block;margin-left:4px;font-size:var(--fs-xs);color:var(--muted-2);flex:0 0 100%;min-width:0;
+         white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.5;height:1.5em}
+.um-sens{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line);font-size:var(--fs-sm)}
+.um-sens-hd{display:block;color:var(--muted-2);font-size:var(--fs-xs);margin-bottom:4px}
+.um-sensrow,.um-sysrow{display:flex;align-items:center;gap:6px;margin:3px 0;min-height:1.5em}
+.um-sens-txt{line-height:1.5}
+.um-senshint{display:block;min-height:1.5em;line-height:1.5}
+.um-sysbox{border:1px solid var(--line);border-radius:var(--r-md);padding:10px;margin:0 0 12px;background:var(--surface-1)}
+.um-sysrows{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:6px}
+.um-adv{margin:0 0 10px}
+.um-adv>summary{cursor:pointer;font-weight:600;color:var(--ink-3);padding:6px 0}
+
+
 /* ================ 用户管理 ·「资源授权」子页签（R-0131 第 2 批）================
    三段（资料库标签 / 调试管理节点 / 合同级）共用既有类：`.libtag-*`（树行，缩进走 data-lvl）、
    `.tbl`（用户表）、`.lib-acl-ck`（读/写勾选）、`.acl3`（合同级三态格）、`.subtabs`（分段标签）。

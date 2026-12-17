@@ -212,6 +212,9 @@ async def create_movement_from_purchase_arrival(
 
     - 源仓：到货单 `from_warehouse_id` → 采购下单的供应商仓 → 供应商默认仓；
     - 目的仓：到货单 `warehouse_id`；
+    - **自动过账白名单**（WP4-A / D1）：本函数由采购到货业务入口触发，闸门只有
+      合同级 `purchase:write`，不要求 `warehouse:post`（业务事实即库存事实）；
+      自动反推供货到货（写 supply_shipments / 绑定实物码 / 数量预留）同属白名单内系统派生。
     - v6 起**采购到货是唯一实物事实**：供货到货由它自动反推派生、不再生成供货侧
       移动单，也不再「共用同一张移动单」。`arrival.supply_shipment_id` 只是旧反向
       联动留下的展示快照，不参与本函数的判重/复用。

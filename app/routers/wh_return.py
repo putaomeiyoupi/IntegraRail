@@ -19,7 +19,7 @@ from ..warehouse_movement import apply_in as _apply_in, apply_out_normal as _app
 from ..deps import get_current_user
 from .warehouse import (
     _customer_default_warehouse, _d, _supplier_default_warehouse,
-    _WRITE, _ZERO, _assert_materials, _assert_self_warehouse,
+    _WRITE, _POST, _ZERO, _assert_materials, _assert_self_warehouse,
     _ensure_balance_rows, _get_warehouse, _lock_balance, _now,
     _q2, _q4, _q6, _write_move,
 )
@@ -28,12 +28,14 @@ router = APIRouter()
 
 
 @router.post("/purchase-returns", response_model=schemas.TransferRead,
-             dependencies=[Depends(_WRITE)])
+             dependencies=[Depends(_WRITE), Depends(_POST)])
 async def create_purchase_return(
     payload: schemas.PurchaseReturnCreate, db: AsyncSession = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
     """采购退货：自有仓 → 供应商仓，一步过账（R-0325）。
+
+    权限 = `warehouse:write`（建单）+ `warehouse:post`（一步过账）；缺任一码 403。
 
     供应商仓余额是「累计销售额」（负），退货让它向 0 靠近 —— 这是它**唯一能增加**的路径。
     校验：本次退货量 ≤ 该供应商该物料的**净采购量**（= 供应商仓余额绝对值），
@@ -129,12 +131,15 @@ async def create_purchase_return(
     return await _transfer_read(db, order)
 
 
-@router.post("/returns", response_model=schemas.TransferRead, dependencies=[Depends(_WRITE)])
+@router.post("/returns", response_model=schemas.TransferRead,
+             dependencies=[Depends(_WRITE), Depends(_POST)])
 async def create_return(
     payload: schemas.ReturnCreate, db: AsyncSession = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
     """客户退回：客户仓 → 自有仓，一步完成（R-0291 P3）。
+
+    权限 = `warehouse:write`（建单）+ `warehouse:post`（一步过账）；缺任一码 403。
 
     两种处置（用户 2026-12-03 定调）：
     - `usable`  → 资产回 `in_stock`，可直接再发；

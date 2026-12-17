@@ -133,7 +133,7 @@ from .warehouse import (  # noqa: F401
     AssemblyAvailability, AssemblyAvailabilityRow, AssemblyBottleneck,
     StocktakeCountRow, StocktakeCreate, StocktakeItemRead, StocktakeRead, StocktakeRecheckIn,
     StocktakeRecheckRow, TransitRow, TransferCreate, TransferItemIn, TransferItemRead, TransferRead,
-    TransferUpdate, WarehouseCreate, WarehouseMeta, WarehouseOptionRead, WarehouseOverview,
+    TransferUpdate, WarehouseCreate, WarehouseMeta, WarehouseOptionRead, ProjectNodeOptionRead, WarehouseOverview,
     WarehouseRead, WarehouseUpdate,
     InboundBizType, OutboundBizType, WarehouseType,
     OwnerType, PartyAddressCreate, PartyAddressRead, PartyAddressUpdate,

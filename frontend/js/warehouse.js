@@ -1454,13 +1454,13 @@
     // 项目节点候选（仅「项目领用」用得到）。同样失败不阻断表单，但要把原因带进空态。
     if (!global.__whProjNodes) {
       try {
-        global.__whProjNodes = await api('/commissioning/nodes?max_nodes=2000');
+        global.__whProjNodes = await api('/warehouse/options/project-nodes');
         global.__whProjNodesWhy = '';
       } catch (e) {
         global.__whProjNodes = [];
         global.__whProjNodesWhy = (e && e.status === 403)
-          ? '无调试模块读权限，无法选择项目节点'
-          : ('项目树加载失败：' + ((e && e.message) || e));
+          ? '无权加载项目节点候选（需仓库建单 warehouse:write 或过账 warehouse:post 权限）'
+          : ('项目节点候选加载失败：' + ((e && e.message) || e));
       }
     }
   }
@@ -1475,8 +1475,8 @@
   /** 项目节点候选（「项目领用」必填）。
    *  节点带出所属合同与客户 —— 后端据此把资产归集到项目上；不选就出库会得到
    *  「已出库、不知去向」的设备，故后端是硬拦（400），前端这里也前置拦一次。
-   *  ⚠️ `GET /commissioning/nodes` 需要 commissioning 读权限：仓管岗位可能没有 ⇒
-   *     不报错、给一条能看懂的空态（否则又成了"下拉是空的、不知道为什么"）。 */
+   *  ⚠️ WP5：改走仓库专用最小候选 `/warehouse/options/project-nodes`（节点 ACL 过滤），
+   *     纯仓库岗无需 commissioning:read；失败给出可看懂的原因。 */
   function nodeOpts(sel) {
     const nodes = global.__whProjNodes || [];
     if (!nodes.length) {
@@ -2223,17 +2223,14 @@
       ? Array.from(document.getElementById('st_mats').selectedOptions).map(o => Number(o.value)) : null;
     if (scope === 'partial' && (!mats || !mats.length)) return toast('按物料盘点时请至少选择一个物料');
     try {
-      const st = await api('/warehouse/stocktakes', {
-        method: 'POST',
-        body: JSON.stringify({ warehouse_id: wid, scope_type: scope, material_ids: mats }),
-      });
-      await api('/warehouse/stocktakes/' + st.id + '/start', {
+      // WP13-A：单请求原子发起（校验全在写前；失败不留草稿、弹窗保持原输入）
+      const st = await api('/warehouse/stocktakes/quick-start', {
         method: 'POST',
         body: JSON.stringify({ warehouse_id: wid, scope_type: scope, material_ids: mats }),
       });
       closeModal(); toast('盘点已启动，请录入实盘数', true);
       await openCountForm(st.id, 'counting');
-    } catch (e) { toast('发起失败：' + e.message); }
+    } catch (e) { toast('发起失败：' + ((e && e.message) || '未知错误')); }
   }
 
 
@@ -2244,6 +2241,7 @@
   // 两种物料：一物一码逐件选（必须是该客户已交付的件）；数量记账按数量填（不能标待检）。
   // kind = 'customer'（客户退回：客户仓→自有仓）| 'supplier'（采购退货：自有仓→供应商仓，R-0325）
   let _ret = null;   // { kind, party_id, wh_id, rows:[{material_id, qty, asset_ids:[]}], remark }
+  let _retMatErrShown = false;   // 物料候选加载失败只 toast 一次（行内仍保留错误项）
 
   async function renderReturns() {
     if (!_ret) {
@@ -2256,9 +2254,11 @@
       };
     }
     const isSup = _ret.kind === 'supplier';
-    const parties = isSup
-      ? await api('/suppliers?limit=500').catch(() => [])
-      : await api('/customers?limit=500').catch(() => []);
+    let parties = [];
+    let partyErr = '';
+    try {
+      parties = await api(isSup ? '/warehouse/options/suppliers' : '/warehouse/options/customers');
+    } catch (e) { partyErr = (e && e.message) || '加载失败'; }
     const cur = Number(isSup ? _ret.supplier_id : _ret.customer_id) || 0;
     const custOpts = parties.map(c => '<option value="' + c.id + '"' + (cur === c.id ? ' selected' : '') + '>' +
       esc((c.code || '') + ' ' + (c.name || '')) + '</option>').join('');
@@ -2275,10 +2275,14 @@
           + '只支持数量记账物料；一物一码退供应商需先走报废/拆解。'
           : '退回单立即过账：客户仓扣减 → 目的仓入库。'
           + '一物一码物料必须逐件选择（只能选该客户已交付的件）；数量物料按数量登记，不支持「待检」。') + '</div>' +
+        (partyErr
+          ? '<div class="err u-mb6">' + (isSup ? '供应商' : '客户') + '候选加载失败：' + esc(partyErr) +
+            ' <button class="sm ghost" data-act="Warehouse.renderReturns">重试</button></div>'
+          : '') +
         '<div class="d-flex u-g10 u-aic u-fww">' +
           '<label class="u-fs12">' + (isSup ? '供应商' : '客户') + '</label><select id="rt_cust" class="u-w220"' +
             ' data-act="Warehouse.onRetCustomer" data-ev="change" data-args="[&quot;$el&quot;]">' +
-            '<option value="">请选择客户</option>' + custOpts + '</select>' +
+            '<option value="">' + (partyErr ? '加载失败' : (isSup ? '请选择供应商' : '请选择客户')) + '</option>' + custOpts + '</select>' +
           '<label class="u-fs12">退回入库仓</label><select id="rt_wh" class="u-w200"' +
             ' data-act="Warehouse.onRetWh" data-ev="change" data-args="[&quot;$el&quot;]">' +
             whOpts(_ret.to_warehouse_id, true, true) + '</select>' +
@@ -2290,7 +2294,10 @@
           '<button class="sm ghost" data-act="Warehouse.addRetRow">+ 加一行</button>' +
           '<span class="fx1"></span>' +
           '<label class="u-fs12">备注</label><input id="rt_remark" class="u-w320" value="' + escAttr(_ret.remark || '') + '">' +
-          '<button class="sm primary" data-act="Warehouse.submitReturn">提交退回</button>' +
+          ((canWrite() && canPost())
+            ? '<button class="sm primary" data-act="Warehouse.submitReturn">提交退回</button>'
+            : '<button class="sm primary" disabled title="' + escAttr(!canWrite() ? '还需：仓库制单权限（warehouse:write）' : '还需：仓库过账权限（warehouse:post）') + '">提交退回</button>' +
+              '<span class="muted u-fs12">' + (!canWrite() ? '还需：仓库制单权限（warehouse:write）' : '退货一步过账需要仓库过账权限（warehouse:post）') + '</span>') +
         '</div>' +
       '</div>';
     await Promise.all(_ret.rows.map((_, i) => loadRetRowOptions(i)));
@@ -2330,11 +2337,20 @@
   async function loadRetRowOptions(i) {
     const sel = document.querySelectorAll('.rt-mat')[i];
     if (!sel) return;
-    const all = await api('/materials?limit=1000').catch(() => []);
+    let all = [];
+    let err = null;
+    try { all = await api('/materials/options?limit=1000&include_inactive=1'); }
+    catch (e) { err = (e && e.message) || '加载失败'; }
+    if (err) {
+      sel.innerHTML = '<option value="">物料候选加载失败：' + esc(err) + '</option>';
+      if (!_retMatErrShown) { _retMatErrShown = true; toast('物料候选加载失败：' + err); }
+      return;
+    }
     const r = _ret.rows[i];
     sel.innerHTML = '<option value="">请选择物资</option>' + all.map(m =>
       '<option value="' + m.id + '"' + (Number(r.material_id) === m.id ? ' selected' : '') + '>' +
-      esc((m.code || '') + ' ' + (m.name || '') + (m.tracking_mode === 'serial' ? '（一物一码）' : '')) + '</option>').join('');
+      esc((m.code || '') + ' ' + (m.name || '') + (m.tracking_mode === 'serial' ? '（一物一码）' : '') +
+        (m.is_active === false ? '（停用）' : '')) + '</option>').join('');
   }
 
   function onRetMaterial(el) {
@@ -2377,6 +2393,8 @@
   }
 
   async function submitReturn() {
+    if (!canWrite()) return toast('还需要：仓库制单权限（warehouse:write）');
+    if (!canPost()) return toast('退货一步过账需要仓库过账权限（warehouse:post）');
     const partyId = Number($('#rt_cust').value);
     const whId = Number($('#rt_wh').value);
     const isSup = _ret.kind === 'supplier';
@@ -2410,6 +2428,221 @@
     } catch (e) { toast(e.message); }
   }
 
+  // ============================== 同合同 SKU 转换（D8=B：入口在仓库组装/拆解页） ==============================
+  // 权限双闸：warehouse:post（全局过账）+ 合同级 supply:write（按合同 can_write，兼容 GRANT-only）。
+  // 后端仍独立校验；这里只做前端提示层，缺码禁用/明确原因，不静默空。
+  function _skuContractOpts(list, sel, writableOnly){
+    return list.map(c=>{
+      const ok = c.can_write === true;
+      return '<option value="'+c.id+'"'+(Number(sel)===Number(c.id)?' selected':'')+
+        (ok?'':' disabled')+'>'+esc((c.contract_no||('#'+c.id))+(c.customer_name?' · '+c.customer_name:''))+
+        (ok?'':'（无本合同编辑权限）')+'</option>';
+    }).join('');
+  }
+
+  async function openSkuConversion(){
+    if(!canPost()){ toast('还需：仓库过账权限（warehouse:post）'); return; }
+    let list=[], loadErr='';
+    try{ list = await api('/supply-contracts?limit=1000'); }
+    catch(e){ loadErr = (e&&e.message)||'加载失败'; }
+    if(loadErr){
+      openModal('<div class="sec-title">同合同 SKU 转换</div>'+
+        '<div class="err">供货合同列表加载失败：'+esc(loadErr)+'</div>'+
+        '<div class="d-flex u-row-end u-mt12"><button class="ghost sm" data-act="Common.closeModal">关闭</button></div>','620px');
+      return;
+    }
+    list = Array.isArray(list) ? list : [];
+    const writable = list.filter(c=>c.can_write === true);
+    window._skuContracts = list;
+    const sel = writable.length ? writable[0].id : (list.length ? list[0].id : '');
+    openModal('<div class="sec-title">同合同 SKU 转换</div>'+
+      '<div class="muted u-fs12 u-mb8">子件已到货 → 仓库组装 → 成品到货；只允许同一份供货合同内，不调签订金额。'+
+      '权限：仓库过账（warehouse:post）+ 合同级供货合同编辑（supply:write）。</div>'+
+      '<label>供货合同</label><select id="sku_contract" data-act="Warehouse.onSkuContract" data-ev="change" data-args="[&quot;$el&quot;]">'+
+        (list.length ? _skuContractOpts(list, sel) : '<option value="">（没有可见的供货合同）</option>')+'</select>'+
+      '<div id="sku_body"></div>'+
+      '<div id="sku_err" class="err"></div>'+
+      '<div class="d-flex u-g10 u-mt14"><span class="fx1"></span>'+
+        '<button class="ghost sm" data-act="Common.closeModal">取消</button>'+
+        '<button class="sm ghost" data-act="Warehouse.openSkuConversions" id="sku_rec_btn"'+(sel?'':' disabled')+'>转换记录</button>'+
+        '<button class="sm primary" data-act="Warehouse.submitSkuConversion" id="sku_submit_btn"'+((writable.length&&sel)?'':' disabled')+'>确认转换</button></div>','720px');
+    if(!list.length){
+      const b = document.getElementById('sku_body');
+      if(b) b.innerHTML = '<div class="muted u-para u-mt8">没有可见的供货合同（需合同级 supply:read / 本合同编辑授权）。</div>';
+      return;
+    }
+    if(!writable.length){
+      const b = document.getElementById('sku_body');
+      if(b) b.innerHTML = '<div class="err u-para u-mt8">没有可编辑的供货合同（需合同级 supply:write 授权 / GRANT）。'+
+        '可查看转换记录，但不能在此转换。</div>';
+      return;
+    }
+    await onSkuContract();
+  }
+
+  async function onSkuContract(){
+    const sel = $('#sku_contract');
+    const cid = sel ? Number(sel.value) : 0;
+    const body = $('#sku_body'), err = $('#sku_err'), btn = $('#sku_submit_btn'), rec = $('#sku_rec_btn');
+    window._skuC = null; window._skuCan = false;
+    if(err) err.textContent = '';
+    if(rec) rec.disabled = !cid;
+    const c = (window._skuContracts||[]).find(x=>Number(x.id)===cid);
+    if(!cid || !c){
+      if(body) body.innerHTML = '';
+      if(btn) btn.disabled = true;
+      return;
+    }
+    if(c.can_write !== true){
+      if(body) body.innerHTML = '<div class="err u-para u-mt8">没有本合同编辑权限（合同级 supply:write），不能转换。</div>';
+      if(btn) btn.disabled = true;
+      return;
+    }
+    if(!body) return;
+    body.innerHTML = '<div class="muted u-p12">加载合同明细中…</div>';
+    let detail;
+    try{ detail = await api('/supply-contracts/'+cid); }
+    catch(e){
+      body.innerHTML = '<div class="err u-para u-mt8">合同明细加载失败：'+esc((e&&e.message)||'加载失败')+'</div>';
+      if(btn) btn.disabled = true;
+      return;
+    }
+    if(detail.can_write !== true){
+      window._skuC = null;
+      body.innerHTML = '<div class="err u-para u-mt8">没有本合同编辑权限（合同级 supply:write），不能转换。</div>';
+      if(btn) btn.disabled = true;
+      return;
+    }
+    window._skuC = detail;
+    if(btn) btn.disabled = false;
+    const opts = (detail.items || []).map(i => `<option value="${i.id}">${esc(i.name || '')} · ${esc(i.spec || '')}（计划 ${fmt(i.planned_qty)} / 已到 ${fmt(i.arrived_qty)}）</option>`).join("");
+    body.innerHTML = '<label>子件明细（已到货）</label><select id="sku_from" data-act="Warehouse.loadSkuAssets" data-ev="change">'+opts+'</select>'+
+      '<label>成品明细（BOM 上层）</label><select id="sku_to" data-act="Warehouse.previewSkuConversion" data-ev="change">'+opts+'</select>'+
+      '<label>转换套数</label><input id="sku_qty" type="number" min="1" step="1" value="1" data-act="Warehouse.loadSkuAssets" data-ev="input">'+
+      '<div id="sku_preview" class="u-mt8 u-fs12"></div>'+
+      '<div id="sku_assets" class="u-mt8"></div>'+
+      '<label>备注</label><input id="sku_remark" maxlength="200" placeholder="选填">';
+    await loadSkuAssets();
+  }
+
+  async function loadSkuAssets(){
+    const box = $('#sku_assets');
+    if(!box || !window._skuC) return;
+    const fromId = Number(($('#sku_from')||{}).value);
+    const it = (window._skuC.items || []).find(x => Number(x.id) === fromId);
+    await previewSkuConversion();
+    if(!it){ box.innerHTML = '<span class="muted">请选择子件</span>'; return; }
+    box.innerHTML = '<span class="muted">加载中…</span>';
+    try{
+      const assets = await api(`/warehouse/assets?material_id=${it.material_id}&status=in_stock&limit=500`);
+      const mine = (assets || []).filter(a => Number(a.contract_id) === Number(window._skuC.id));
+      if(!mine.length){ box.innerHTML = '<span class="muted">该子件在本合同下没有在库实物码（需先到货）</span>'; return; }
+      box.innerHTML = '<div class="tbl-scroll"><table class="wide"><thead><tr><th>选</th><th>实物码</th><th>序列号</th><th>仓库</th></tr></thead><tbody>'+
+        mine.map(a => `<tr><td><input type="checkbox" class="sku-asset-ck" value="${a.id}"></td>
+          <td>${esc(a.asset_code)}</td><td>${esc(a.vendor_serial || '—')}</td><td>${esc(a.warehouse_name || ('仓#' + a.warehouse_id))}</td></tr>`).join('')+
+        '</tbody></table></div><div class="muted u-fs12 u-mt4">需选数量 = 套数 × BOM 用量（后端校验）。</div>';
+    }catch(e){
+      box.innerHTML = '<span class="err">'+esc((e&&e.message)||'实物码加载失败')+'</span>';
+    }
+  }
+
+  async function previewSkuConversion(){
+    const box = $('#sku_preview');
+    if(!box) return false;
+    const c = window._skuC;
+    const cid = c ? c.id : 0;
+    const fromId = Number(($('#sku_from')||{}).value), toId = Number(($('#sku_to')||{}).value);
+    const qty = Number(($('#sku_qty')||{}).value);
+    if(!cid || !fromId || !toId || !(qty > 0)){ box.innerHTML = ''; window._skuCan = false; return false; }
+    box.innerHTML = '<span class="muted">校验中…</span>';
+    try{
+      const p = await api(`/supply-contracts/${cid}/sku-conversions/preview?from_item_id=${fromId}&to_item_id=${toId}&qty=${qty}`);
+      window._skuCan = !!p.can_convert;
+      box.innerHTML = p.can_convert
+        ? `<span class="ok">可转换：需 ${p.required_assets} 个子件实物码</span>`
+        : `<span class="err">不可转换：${esc(p.reason || '')}</span>`;
+    }catch(e){
+      window._skuCan = false;
+      box.innerHTML = '<span class="err">'+esc((e&&e.message)||'预检失败')+'</span>';
+    }
+    return window._skuCan;
+  }
+
+  async function submitSkuConversion(){
+    const err = $('#sku_err');
+    if(!canPost()){ if(err) err.textContent = '还需：仓库过账权限（warehouse:post）'; return; }
+    const cid = Number(($('#sku_contract')||{}).value);
+    const c = window._skuC;
+    if(!cid || !c || Number(c.id) !== cid){ if(err) err.textContent = '请先选择有编辑权限的供货合同并加载明细'; return; }
+    if(c.can_write !== true){ if(err) err.textContent = '没有本合同编辑权限（合同级 supply:write），不能转换'; return; }
+    const ok = await previewSkuConversion();
+    if(!ok){ if(err) err.textContent = '请先满足预检条件（同合同/BOM/到货/下单）'; return; }
+    const ids = [...document.querySelectorAll('#sku_assets input[type=checkbox]:checked')].map(x => Number(x.value));
+    if(!ids.length){ if(err) err.textContent = '请选择子件实物码'; return; }
+    let first;
+    try{ first = (await api(`/warehouse/assets/${ids[0]}`)).asset || {}; }
+    catch(e){ if(err) err.textContent = '实物码详情加载失败：'+((e&&e.message)||'加载失败'); return; }
+    try{
+      await api(`/supply-contracts/${cid}/sku-conversions`, { method: 'POST', body: JSON.stringify({
+        from_item_id: Number($('#sku_from').value), to_item_id: Number($('#sku_to').value),
+        qty: Number($('#sku_qty').value), asset_ids: ids,
+        warehouse_id: Number(first.warehouse_id), arrival_date: new Date().toISOString().slice(0, 10),
+        remark: ($('#sku_remark').value || '').trim() || null,
+      })});
+      toast('同合同转换完成', true);
+      closeModal();
+      await renderAssembly();
+    }catch(e){ if(err) err.textContent = (e&&e.message)||'转换失败'; }
+  }
+
+  async function openSkuConversions(cidArg){
+    const sel = $('#sku_contract');
+    const cid = Number(cidArg || (sel && sel.value) || 0);
+    if(!cid){ toast('请先选择供货合同'); return; }
+    let rows = [], c;
+    try{ [rows, c] = await Promise.all([api(`/supply-contracts/${cid}/sku-conversions`), api('/supply-contracts/'+cid)]); }
+    catch(e){ toast('转换记录加载失败：'+((e&&e.message)||'加载失败')); return; }
+    const names = Object.fromEntries((c.items || []).map(i => [i.id, (i.name || '') + ' ' + (i.spec || '')]));
+    const writable = (c.can_write === true) && canPost();
+    const canVoid = writable;
+    const body = (rows || []).map(r => {
+      let act;
+      if(r.voided_at) act = esc(fmtDt(r.voided_at));
+      else if(canVoid) act = `<input id="sku_vr_${r.id}" maxlength="200" placeholder="作废原因" class="u-w120"> <button class="ghost sm" data-act="Warehouse.voidSkuConversion" data-args="${escA(JSON.stringify([(cid), r.id]))}">作废</button>`;
+      else act = `<span class="muted u-fs12">${c.can_write===true ? '需仓库过账权限（warehouse:post）' : '无本合同编辑权限（supply:write），不能作废'}</span>`;
+      return `<tr>
+        <td>${r.id}</td>
+        <td>${esc(names[r.from_item_id] || ('#' + r.from_item_id))} → ${esc(names[r.to_item_id] || ('#' + r.to_item_id))}</td>
+        <td>${fmt(r.from_qty)} → ${fmt(r.to_qty)}</td>
+        <td>${r.status === 'voided' ? '已作废' : '已完成'}</td>
+        <td>${act}</td></tr>`;
+    }).join('');
+    openModal(`<div class="sec-title">转换记录</div>
+      <div class="muted u-fs12 u-mb8">权限：查看需合同读；作废需 warehouse:post + 合同级 supply:write。</div>
+      <div class="tbl-scroll"><table class="wide"><thead><tr><th>#</th><th>子件 → 成品</th><th>数量</th><th>状态</th><th>操作 / 作废时间</th></tr></thead><tbody>
+      ${body || '<tr><td colspan="5" class="muted">暂无转换记录</td></tr>'}</tbody></table></div>
+      <div id="sku_err" class="err"></div>
+      <div class="d-flex u-g10 u-mt14"><span class="fx1"></span>
+        <button class="ghost sm" data-act="Common.closeModal">关闭</button>
+        <button class="sm ghost" data-act="Warehouse.openSkuConversion">返回转换</button></div>`, '760px');
+  }
+
+  async function voidSkuConversion(cid, rid){
+    const err = $('#sku_err');
+    if(!canPost()){ if(err) err.textContent = '还需：仓库过账权限（warehouse:post）'; return; }
+    const el = document.getElementById('sku_vr_' + rid);
+    const reason = (el && el.value || '').trim();
+    if(reason.length < 2){ if(err) err.textContent = '请填写作废原因（至少 2 个字）'; return; }
+    try{
+      await api(`/supply-contracts/${cid}/sku-conversions/${rid}/void`, {
+        method: 'POST', body: JSON.stringify({ reason }),
+      });
+      toast('转换已作废（成品出、子件回）', true);
+      await renderAssembly();
+      await openSkuConversions(cid);
+    }catch(e){ if(err) err.textContent = (e&&e.message)||'作废失败'; }
+  }
+
   // ============================== 组装 / 拆解（R-0291 P4） ==============================
   // 原则：出入库不组装/拆分（按什么采购就按什么入库），只在这里显式组装/拆解。
   // 组装产出新码，拆解旧码置 disassembled；拆解会按当前均价重估零件成本并留痕。
@@ -2439,8 +2672,14 @@
         '<select id="wh_as_f" class="u-w200">' + _assemblyWhOpts(wh) + '</select>' +
         '<button class="sm" data-act="Warehouse.applyAssemblyFilter">查询</button>' +
         '<span class="fx1"></span>' +
-        (canWrite() ? '<button class="sm primary" data-act="Warehouse.openAssemblyForm">组装</button> ' : '') +
-        (canWrite() ? '<button class="sm ghost" data-act="Warehouse.openDisassemblyForm">拆解</button>' : '') +
+        (canPost()
+          ? '<button class="sm primary" data-act="Warehouse.openAssemblyForm">组装</button> ' +
+            '<button class="sm ghost" data-act="Warehouse.openDisassemblyForm">拆解</button> ' +
+            '<button class="sm ghost" data-act="Warehouse.openSkuConversion">SKU 转换</button>'
+          : '<button class="sm primary" disabled title="需要仓库过账权限（warehouse:post）">组装</button> ' +
+            '<button class="sm ghost" disabled title="需要仓库过账权限（warehouse:post）">拆解</button> ' +
+            '<button class="sm ghost" disabled title="需要仓库过账权限（warehouse:post）">SKU 转换</button> ' +
+            '<span class="muted u-fs12">还需：仓库过账权限（warehouse:post）</span>') +
       '</div>' +
       '<div class="muted u-fs12 u-mb8">按什么采购就按什么入库；成品在这里显式组出来，出入库过程不拆分。' +
       '<b>组装/拆解只在上面选定的一个仓内完成</b>（零件从该仓扣、整机与码产出到该仓，跨仓请先走「调拨」）。</div>' +
@@ -2537,6 +2776,7 @@
   }
 
   async function openAssemblyForm() {
+    if (!canPost()) { toast('还需：仓库过账权限（warehouse:post）'); return; }
     const wh = _asmWhNow();
     if (!wh) return toast('没有可用的我方实体仓：请先在「仓库设置」里建一个自有仓');
     const av = await _asmAvail();
@@ -2646,6 +2886,7 @@
   }
 
   async function openDisassemblyForm() {
+    if (!canPost()) { toast('还需：仓库过账权限（warehouse:post）'); return; }
     const wh = _asmWhNow();
     if (!wh) return toast('没有可用的我方实体仓：请先在「仓库设置」里建一个自有仓');
     const av = await _asmAvail();
@@ -2723,6 +2964,7 @@
   }
 
   async function submitAssembly() {
+    if (!canPost()) { toast('还需：仓库过账权限（warehouse:post）'); return; }
     const mid = Number($('#as_product').value);
     const wid = _asmWhNow();
     if (!wid) return toast('请选择仓库');
@@ -2747,6 +2989,7 @@
   }
 
   async function submitDisassembly() {
+    if (!canPost()) { toast('还需：仓库过账权限（warehouse:post）'); return; }
     const mid = Number($('#ds_product').value);
     const wid = _asmWhNow();
     if (!wid) return toast('请选择仓库');
@@ -3294,6 +3537,7 @@
   //    入口统一放在常驻的 `App.gotoWarehouseDoc(tab, id)`（见 app.js）。
 
   global.Warehouse = {
+    renderReturns,
     render, ensureReady, setTab, applyStockFilter, openMoves,
     applyMovesFilter, exportMoves,
     exportStock, openStockImport, doStockImport, afterStockImport, exportStocktake, printDoc,
@@ -3311,6 +3555,8 @@
     applyStocktakeFilter, openStocktakeDetail, openStocktakeForm, onStWarehouseChange, onStScopeChange,
     openStocktakeWorkbench, closeStocktakeWorkbench, scanStocktake, openIssueResolve, doResolve,
     openAssemblyForm, openDisassemblyForm, loadDisassemblyAssets, submitAssembly, submitDisassembly,
+    openSkuConversion, onSkuContract, loadSkuAssets, previewSkuConversion, submitSkuConversion,
+    openSkuConversions, voidSkuConversion,
     applyAssemblyFilter, onAsProduct, onDsProduct, openAssetBook,
     openAssetCodes, gotoAssetBook,
     confirmDisassembly,

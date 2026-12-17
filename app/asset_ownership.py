@@ -53,24 +53,16 @@ async def _open_order(db: AsyncSession, contract_id: int, material_id: int):
 
 
 async def _party(db: AsyncSession, contract_id: Optional[int]):
+    """归属侧的合同最小识别信息（不含金额：金额走供货合同域 `supply:read` 接口）。"""
     if not contract_id:
         return None
     c = await db.get(models.SupplyContract, int(contract_id))
     if c is None:
         return None
     cust = await db.get(models.Customer, int(c.customer_id))
-    items = (await db.execute(
-        select(models.SupplyItem).where(
-            models.SupplyItem.contract_id == c.id,
-            models.SupplyItem.deleted_at.is_(None),
-        )
-    )).scalars().all()
-    total = sum(float(i.planned_qty or 0) * float(i.unit_price or 0) * (1 + float(i.tax_rate or 0))
-                for i in items)
     return {
         "contract_id": int(c.id), "contract_no": c.contract_no,
         "customer_id": int(c.customer_id), "customer_name": cust.name if cust else None,
-        "signed_amount": float(c.signed_amount or 0), "execution_amount": round(total, 2),
     }
 
 

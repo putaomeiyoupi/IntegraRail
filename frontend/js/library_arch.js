@@ -42,6 +42,7 @@
     mAtt: null,      // 当前编辑的附件
     mIds: new Set(), // 草稿标签集（提交前）
     mQ: "",          // 弹窗内树搜索
+    err: "",         // D9：归档列表加载失败原因（失败态不冒充空集）
   };
 
   // ---------------------------------------------------------- 工具
@@ -149,9 +150,11 @@
       //    列表侧由 Pager 做内存分页，二者配合才能既看得到全部、又不用一次渲染几千行。
       let rows = (await apiAll("/attachments/archive" + qs)) || [];
       S.list = Array.isArray(rows) ? rows : [];
+      S.err = "";
     } catch (e) {
       S.list = [];
-      global.toast("加载归档列表失败：" + ((e && e.message) || e));
+      S.err = "加载归档列表失败：" + ((e && e.message) || e);
+      global.toast(S.err);
     }
   }
 
@@ -168,11 +171,14 @@
     let cnt = $("#arch_cnt"); if (cnt) cnt.textContent = S.list.length;
     let rows = _visible();
     let hint = $("#arch_hint");
+    const BIZ_TAG_ACL_HINT = "仅展示你同时具备业务查看权限（物资/供货合同/采购等）的归档附件；无业务查看权限的文件不会显示。";
     if (hint) {
-      hint.innerHTML = S.list.length
-        ? `已归档 <b>${S.list.length}</b> 个业务附件；来源/名称已筛选后显示 ${rows.length} 个。
-           勾选行后可「批量移出归档」。每行「改标签」支持整体替换（含清空）。`
-        : "暂无已归档业务附件 —— 物资库、供货到货、采购到货上传附件后会自动归档于此；未打标的业务附件不会出现在资料库。";
+      hint.innerHTML = S.err
+        ? `<span class="u-cbad">${esc(S.err)}</span>`
+        : (S.list.length
+          ? `已归档 <b>${S.list.length}</b> 个业务附件；来源/名称已筛选后显示 ${rows.length} 个。
+             勾选行后可「批量移出归档」。每行「改标签」支持整体替换（含清空）。<br>${BIZ_TAG_ACL_HINT}`
+          : `暂无已归档业务附件（${BIZ_TAG_ACL_HINT}）—— 物资库、供货到货、采购到货上传附件后会自动归档于此；未打标的业务附件不会出现在资料库。`);
     }
     let bulk = $("#arch_bulk");
     if (bulk) bulk.style.display = S.pick.size ? "flex" : "none";
@@ -186,7 +192,9 @@
     }
     let el = $("#arch_list"); if (!el) return;
     if (!S.list.length) {
-      el.innerHTML = `<div class="card lb-empty">暂无已归档业务附件。</div>`;
+      el.innerHTML = S.err
+        ? `<div class="card lb-empty err">${esc(S.err)}</div>`
+        : `<div class="card lb-empty">暂无已归档业务附件。<br><span class="muted u-fs12">${BIZ_TAG_ACL_HINT}</span></div>`;
       _renderPager(0);
       return;
     }

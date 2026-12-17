@@ -13,6 +13,8 @@ from ..deps import get_current_user
 from ..helpers import paginate
 from ..money import _d
 from ..numbering_alloc import allocate_no
+from ..permissions import ADMIN_CODE, has_permission, require_any
+from ..commissioning_perm import ACCESS_READ, build_project_acl_from_db
 from .warehouse import (
     _CONFIG, _LIKE_ESCAPE, _READ, _READ_ANY, _assert_not_last_party_warehouse,
     _get_location, _get_warehouse, _name_map, escape_like,
@@ -49,6 +51,51 @@ async def list_warehouse_options(
         item = schemas.WarehouseOptionRead.model_validate(w)
         item.owner_label = _owner_label(w, cmap, smap)
         out.append(item)
+    return out
+
+
+@router.get("/options/project-nodes", response_model=List[schemas.ProjectNodeOptionRead],
+            dependencies=[Depends(require_any("warehouse:write", "warehouse:post"))])
+async def list_project_node_options(
+    db: AsyncSession = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """项目领用节点最小候选（WP5 / H3；纯仓库岗不依赖 commissioning:read）。
+
+    闸门 = `warehouse:write` 或 `warehouse:post`（建单/过账所需）；只回 active 节点，
+    按 `sort_order, id` 排序；应用项目节点 ACL（`build_project_acl_from_db`，
+    未配置授权树默认开放；admin 直通）。返回字段仅 id/name/code/level/contract_id。
+    """
+    all_nodes = (await db.execute(
+        select(models.ProjectNode).order_by(models.ProjectNode.sort_order, models.ProjectNode.id)
+    )).scalars().all()
+    by_id = {int(n.id): n for n in all_nodes}
+
+    def _level(n) -> int:
+        lv, cur, seen = 1, n, set()
+        while cur is not None and cur.parent_id is not None:
+            if cur.id in seen:
+                break
+            seen.add(cur.id)
+            par = by_id.get(int(cur.parent_id))
+            if par is None:
+                break
+            lv += 1
+            cur = par
+        return lv
+
+    is_admin = has_permission(user, ADMIN_CODE)
+    ctx = None if is_admin else await build_project_acl_from_db(db)
+    out = []
+    for n in all_nodes:
+        if not n.is_active:
+            continue
+        if ctx is not None and not ctx.node_allowed(user.id, int(n.id), ACCESS_READ):
+            continue
+        out.append(schemas.ProjectNodeOptionRead(
+            id=int(n.id), name=n.name, code=n.code, level=_level(n),
+            contract_id=int(n.contract_id) if n.contract_id else None,
+        ))
     return out
 
 

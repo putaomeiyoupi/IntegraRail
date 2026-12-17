@@ -185,24 +185,31 @@ async def list_materials(
 
 @router.get("/materials/options", response_model=List[schemas.MaterialOptionOut],
             dependencies=[Depends(require_any(
-                "material:read", "supply:read", "purchase:read", "warehouse:read"
+                "material:read", "supply:read", "purchase:read", "warehouse:read",
+                "commissioning:read",
             ))])
 async def list_material_options(
     response: Response,
     q: Optional[str] = None,
+    include_inactive: bool = Query(False),
     limit: int = Query(500, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    """物资下拉候选的**瘦接口**（P1 / B3a）。
+    """物资下拉候选的**瘦接口**（P1 / B3a；v1.3 WP1 扩到仓库/调试跨模块候选）。
 
-    与 `GET /materials` 的唯一区别就是「不带什么」：返回**恰好 9 个字段**
-    （id/code/name/spec/unit/version_tag/is_whole_unit/has_bom/bom_item_count），
-    **不含** `attachments` / `photo_url` / `doc_url` / `category` —— 合同明细下拉
-    只需要「能选、能区分版本、能显示 BOM 徽标」，附件是 payload 的大头（每条约 250–300 B）。
+    与 `GET /materials` 的唯一区别就是「不带什么」：返回**最小 11 个字段**
+    （id/code/name/spec/unit/version_tag/is_whole_unit/has_bom/bom_item_count/
+    tracking_mode/is_active），**不含** `attachments` / `photo_url` / `doc_url` / `category`
+    —— 合同明细/仓库/调试下拉只需要「能选、能区分版本、能显示 BOM 徽标、能分串号/数量」，
+    附件是 payload 的大头（每条约 250–300 B）。
+
+    权限 = 调用方只读码之一（material / supply / purchase / warehouse / commissioning）。
+    本接口只返回最小候选字段，不替代 `GET /materials`（后者仍只认 `material:read`）。
 
     `has_bom` / `bom_item_count` 由**一次 GROUP BY 聚合**随列表带回，杜绝逐条查 BOM（N+1）。
-    默认只返回 `is_active = true`（下拉候选口径，与 `/materials?active=true` 一致）。
+    默认只返回 `is_active = true`（下拉候选口径）；传 `include_inactive=true` 才含停用行
+    （仓库退货/实物码筛选、调试模板「存量已绑但停用」场景；行内 `is_active=false` 灰标）。
 
     ⚠️ 本路由必须定义在**任何 `/materials/{...}` 路径参数路由之前**：FastAPI 按注册顺序
     匹配，否则 `options` 会被当成 `{mid}` 解析成 422。
@@ -220,8 +227,9 @@ async def list_material_options(
     stmt = (
         select(models.Material, func.coalesce(bom_agg.c.cnt, 0))
         .outerjoin(bom_agg, bom_agg.c.pid == models.Material.id)
-        .where(models.Material.is_active.is_(True))
     )
+    if not include_inactive:
+        stmt = stmt.where(models.Material.is_active.is_(True))
     if q and q.strip():
         kw = like_contains(q.strip())
         stmt = stmt.where(or_(
@@ -240,6 +248,8 @@ async def list_material_options(
             id=int(m.id), code=m.code, name=m.name, spec=m.spec, unit=m.unit,
             version_tag=m.version_tag, is_whole_unit=bool(m.is_whole_unit),
             has_bom=int(cnt) > 0, bom_item_count=int(cnt),
+            tracking_mode=m.tracking_mode or "quantity",
+            is_active=bool(m.is_active),
         )
         for m, cnt in page
     ]

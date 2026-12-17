@@ -256,6 +256,68 @@ MODULE_MEMBER_CODES: dict[str, frozenset[str]] = {
 }
 
 
+# ------------------------------------------------------------------
+# 分层混合「模块包模式」（WP12 / D10=A）：只做**派生**，不新增权限码、不改运行时判定
+# ------------------------------------------------------------------
+# 非 `:read` 命名但属只读查看的码；新增此类码须登记于此（守卫 test_permission_bundles.py）。
+READ_BUNDLE_EXTRA: frozenset[str] = frozenset({"dashboard:view"})
+
+# 敏感动作（D10=A）：默认**不随模块「可操作」自动授予**，须管理员显式单独勾选。
+#   warehouse:post          仓库过账（制单/过账分离 R-0261）
+#   warehouse:adjust        盘点审核调账（直接改库存金额）
+#   warehouse:config        仓库/库位档案维护
+#   commissioning:stage_manage 调试阶段编排
+#   user:manage             用户与权限管理（= 管理员判定 ADMIN_CODE）
+#   print_template_edit     打印模板编辑
+#   settings:manage         系统级设置（清洗/检索/重清洗）
+#   mcp:plaintext           MCP 令牌读取明文（含 PII）
+SENSITIVE_CODES: frozenset[str] = frozenset({
+    "warehouse:post", "warehouse:adjust", "warehouse:config", "commissioning:stage_manage",
+    "user:manage", "print_template_edit", "settings:manage", "mcp:plaintext",
+})
+
+# 模块包：按 MODULE_SCOPE 声明顺序、_CATALOG 目录顺序派生。**不含** module:* 准入码本身。
+MODULE_BUNDLES: dict[str, dict[str, tuple[str, ...]]] = {}
+for _mod, _spec in MODULE_SCOPE.items():
+    _members = [c for c, _l, _g in _CATALOG if c in MODULE_MEMBER_CODES[_mod]]
+    _read = tuple(c for c in _members if c.endswith(":read") or c in READ_BUNDLE_EXTRA)
+    _sens = tuple(c for c in _members if c in SENSITIVE_CODES)
+    _op = tuple(c for c in _members if c not in _read and c not in _sens)
+    MODULE_BUNDLES[_mod] = {"read": _read, "operate": _op, "sensitive": _sens}
+
+# 系统管理码：不属于任何模块分组且非「模块访问」的目录码（永远独立显式勾选）。
+_MODULE_GROUPS = {g for _s in MODULE_SCOPE.values() for g in _s["groups"]}
+SYSTEM_CODES: tuple[str, ...] = tuple(
+    c for c, _l, g in _CATALOG if g != "模块访问" and g not in _MODULE_GROUPS
+)
+
+
+def bundle_state(codes: Iterable[str], module: str) -> str:
+    """当前权限集合与模块三态标准包的比对（仅测试/文档用，不参与运行期鉴权）。
+
+    - ``none``：无模块准入且无该模块成员码；
+    - ``read``：有准入，成员码恰为只读包；
+    - ``operate``：有准入，只读+操作包齐全，且只多出敏感码（敏感项另见 sensitive 计数）；
+    - ``custom``：其余（缺读码、只有部分写码、有码无准入等）。
+    """
+    owned = set(codes or [])
+    b = MODULE_BUNDLES.get(module)
+    if b is None:
+        return "none"
+    read, operate, sensitive = set(b["read"]), set(b["operate"]), set(b["sensitive"])
+    members = read | operate | sensitive
+    got = owned & members
+    if module not in owned and not got:
+        return "none"
+    if module not in owned:
+        return "custom"
+    if got == read:
+        return "read"
+    if read <= got and operate <= got and (got - read - operate) <= sensitive:
+        return "operate"
+    return "custom"
+
+
 def assert_module_admission(codes: Iterable[str]) -> None:
     """校验「模块准入」与「模块内权限」的组合自洽（R-0141），不自洽则抛 400。
 

@@ -775,7 +775,8 @@ let _ecCur = null;
 async function editPurchaseContract(cid){
   let c=null, suppliers=[];
   try{ c=await api("/purchase-contracts/"+cid); }catch(e){ toast("加载合同失败："+(e&&e.message||e)); return; }
-  try{ suppliers=await apiAll("/suppliers?active=true"); }catch(e){ suppliers=[]; }
+  try{ suppliers=await apiAll("/purchase-contracts/options/suppliers"); }
+  catch(e){ toast("供应商候选加载失败：" + ((e&&e.message)||"加载失败")); return; }
   // 0097（R-0232 复查）：当前供应商若已停用，补「已停用」占位项 —— 否则 select 无
   // selected、浏览器默认选第一项 ⇒ 只改备注也会把供应商静默换掉（与供货侧同款修复）。
   if(c.supplier_id && !suppliers.some(x=>x.id===c.supplier_id)){
@@ -995,9 +996,11 @@ async function purSub(kind,id){
     const c=await api('/purchase-contracts/'+id); const pim=Object.fromEntries((c.items||[]).map(i=>[i.id,i]));
     window._purArrivals=list;  // 缓存供「序列号 查看/编辑」弹窗读取；保持全量
     const pageRows=_purPgSlice("arrivals", list).rows;
+    const canGotoWh = (typeof global.hasPerm === 'function' && global.hasPerm('warehouse:read')) || (typeof global.isAdminUser === 'function' && global.isAdminUser());
     let h=`<button class="sm" data-act="ContractPurchase.newArrival" data-write data-args="${escA(JSON.stringify([(id)]))}">+ 到货</button><table><thead><tr><th>单号</th><th>对应下单单号</th><th>物资编码</th><th>设备名称</th><th>品牌</th><th>规格</th><th>数量</th><th>日期</th><th>供货合同编号</th><th>仓库</th><th>序列号</th><th>仓库单号</th><th>附件</th></tr></thead><tbody>`;
     pageRows.forEach(a=>{h+=`<tr><td>${esc(a.arrival_no)}${voidTag(a)}</td><td>${esc(a.order_no||'—')}</td><td>${esc(a.material_code||'')}</td><td>${esc((pim[a.item_id]||{}).name||'')}</td><td>${esc((pim[a.item_id]||{}).material_brand||'')}</td><td>${esc((pim[a.item_id]||{}).spec||'')}</td><td>${fmt(a.qty)} ${esc(a.unit||'')}</td><td>${esc(a.arrival_date)}</td><td>${esc(a.supply_contract_no||'')}</td><td>${esc(a.warehouse_name||'—')}</td><td>${a.serial_numbers?`<span class="muted u-fs12">已录入</span>`:'<span class="muted u-fs12">—</span>'}<button class="ghost sm u-ml6"  data-act="ContractSupply.editSerials" data-args="${escA(JSON.stringify(['arrival', (id), (a.id)]))}">查看/编辑</button></td><td>${a.voided_at?'':(a.wh_doc_no
-          ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', a.wh_doc_id]))}">${esc(a.wh_doc_no)} · ${a.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
+          ? (canGotoWh ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', a.wh_doc_id]))}">${esc(a.wh_doc_no)} · ${a.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
+            : `<span class="muted u-fs12" title="无仓库查看权限（warehouse:read），不能跳转">${esc(a.wh_doc_no)} · ${a.wh_doc_status==='draft'?'待过账':'已过账'}</span> `)
           : '<span class="muted u-fs12">—</span> ')
           + `<button class="ghost sm" data-act="ContractPurchase.voidArrival" data-write data-args="${escA(JSON.stringify([(id), (a.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['purchase_arrival', (a.id)]))}">查看/编辑</button></td></tr>`;});
     box.innerHTML=h+`</tbody></table><div id="pur_pg_arrivals"></div>`;
@@ -1110,10 +1113,12 @@ async function newPurchase(){
   const _d=new Date();
   const today=_d.getFullYear()+"-"+String(_d.getMonth()+1).padStart(2,"0")+"-"+String(_d.getDate()).padStart(2,"0");
   let list=[];
-  try{const ss=await apiAll("/suppliers?active=true");
+  let loadErr='';
+  try{const ss=await apiAll("/purchase-contracts/options/suppliers");
     list=ss.map(s=>({id:s.id, code:s.code||'', name:s.name||''}));
-  }catch(e){}
+  }catch(e){ loadErr=(e&&e.message)||"加载失败"; }
   openModal(`<div class="sec-title">新建采购合同</div>
+  ${loadErr ? `<div class="err">供应商候选加载失败：${esc(loadErr)}</div>` : ""}
   <label>合同外部编号</label><input id="p_external_no" placeholder="选填，如供应商侧合同号">
   <label>供应商名称</label><div class="combo"><input id="p_supplier_id" class="combo-input" autocomplete="off" ${list.length?"":"disabled"}><div id="p_supplier_box" class="combo-list"></div></div>
   <label>签约日期</label>${dateInputHtml({id:"p_sign_date", value:today})}
@@ -1121,6 +1126,7 @@ async function newPurchase(){
   <button class="u-mt14" data-act="ContractPurchase.submitPurchase" data-write>保存</button><div id="p_err" class="err"></div>`);
   bindEntityCombo("p_supplier_id","p_supplier_box",list,"输入供应商编码或名称搜索…");
   if(list.length){ const f=list[0]; const el=$("#p_supplier_id"); el.value=`${f.code} | ${f.name}`; el.setAttribute("data-sel", f.id); }
+  else if(loadErr){ $("#p_supplier_id").placeholder="供应商候选加载失败，请重试"; }
   else { $("#p_supplier_id").placeholder="（暂无供应商，请先在往来单位中新增供应商）"; }
   // 批 2（Q7 选项甲）：合同号预览端点已下线——合同编号由后端在保存时分配（A2 契约：编号不进请求体）。
   // 2026-10-14：弹窗内只读「合同编号」展示栏一并移除（编号不可编辑，无需在新建弹窗占位；保存成功 toast 已显示实际编号）。
@@ -1397,7 +1403,7 @@ async function submitArrival(id){const orderNo=$("#ar_order_no")?$("#ar_order_no
       }
       window.__arrPendingAdd=[];
     }
-    toast(`已到货${(r&&r.arrival_no)?("，单号 "+r.arrival_no):""}`,true);closeModal();purSub("arrivals",id); Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));
+    toast(`已到货${(r&&r.arrival_no)?("，单号 "+r.arrival_no):""}，已按业务单据自动过账库存`,true);closeModal();purSub("arrivals",id); Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));
   }catch(e){$("#ar_err").textContent=e.message;}}
 // 采购签收：镜像供货侧 newTransfer（ContractSupply.newTransfer）——
 // 关联到货单必选（仅列剩余可签收 > 0 的），数量受该到货单剩余可签收量约束

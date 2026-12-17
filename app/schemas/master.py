@@ -144,12 +144,14 @@ class MaterialRead(ORMModel):
 
 
 class MaterialOptionOut(BaseModel):
-    """物资下拉候选（`GET /materials/options`）—— **恰好 9 个字段**，刻意不含
-    `attachments` / `photo_url` / `doc_url` / `category`。
+    """物资下拉候选（`GET /materials/options`）—— **最小候选字段（11 个）**，刻意不含
+    `attachments` / `photo_url` / `doc_url` / `category` 等大字段。
 
-    为什么单独一个 schema 而不是复用 `MaterialRead`：合同明细下拉每页 500 条，
+    为什么单独一个 schema 而不是复用 `MaterialRead`：合同/仓库/调试下拉每页 500 条，
     `MaterialRead` 的附件数组（每个附件 ~250–300 B）是 payload 的大头，而下拉根本不用它。
     `has_bom` / `bom_item_count` 由**一次聚合**随列表返回（杜绝逐条查 BOM 的 N+1）。
+    `tracking_mode` 支撑仓库退货/调试模板区分「一物一码 / 数量物料」；
+    `is_active` 支撑 `include_inactive=1` 时对停用物资做灰标（默认只回启用行）。
     """
     id: int
     code: str
@@ -160,6 +162,8 @@ class MaterialOptionOut(BaseModel):
     is_whole_unit: bool = True
     has_bom: bool = False
     bom_item_count: int = 0
+    tracking_mode: str = "quantity"
+    is_active: bool = True
 
 
 class MaterialCopyIn(BaseModel):

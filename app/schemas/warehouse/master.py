@@ -201,3 +201,15 @@ class StockMoveRead(ORMModel):
 
 
 # ------------------------------ 入库 ------------------------------
+
+class ProjectNodeOptionRead(BaseModel):
+    """仓库项目领用节点候选（WP5 / H3）：最小字段集。
+
+    只回 `id / name / code / level / contract_id`；不含客户、金额、备注、设备数。
+    `contract_id` 为空的节点仍返回（前端按现有逻辑禁用并提示「未关联合同，不能领用」）。
+    """
+    id: int
+    name: str
+    code: Optional[str] = None
+    level: int = 1
+    contract_id: Optional[int] = None

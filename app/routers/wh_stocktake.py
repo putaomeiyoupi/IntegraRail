@@ -115,6 +115,62 @@ async def create_stocktake(payload: schemas.StocktakeCreate, db: AsyncSession = 
     return item
 
 
+@router.post("/stocktakes/quick-start", response_model=schemas.StocktakeRead,
+             dependencies=[Depends(_WRITE)])
+async def quick_start_stocktake(
+    payload: schemas.StocktakeCreate, db: AsyncSession = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """**原子发起盘点**（WP13-A / P1）：建单 + 冻结账面快照 + 置 counting 一次完成。
+
+    所有校验都在第一次写（含编号分配/插入）之前完成；失败不留下草稿单、不消耗编号：
+    仓库存在/启用/自有非虚拟 → 范围非空与库位归属 → 范围内确有 `qty != 0` 的余额。
+    单事务，末尾唯一一次 `commit()`。旧 `POST /stocktakes` + `POST /{sid}/start`
+    保留给草稿工作流，前端「发起盘点」改走本端点。
+    """
+    wh = await _get_warehouse(db, payload.warehouse_id, must_active=True)
+    _assert_self_warehouse(wh, "盘点", allow_virtual=False)
+    if payload.scope_type == "partial" and not payload.material_ids and not payload.location_ids:
+        raise HTTPException(400, "按范围盘点时，至少选择一项物料或库位")
+    if payload.location_ids:
+        await _assert_location_scope(db, wh, [(wh.id, lid) for lid in payload.location_ids])
+
+    stmt = select(models.StockBalance).where(
+        models.StockBalance.warehouse_id == wh.id,
+        models.StockBalance.qty != 0,
+    )
+    if payload.scope_type == "partial":
+        if payload.material_ids:
+            stmt = stmt.where(models.StockBalance.material_id.in_(
+                [int(x) for x in payload.material_ids]))
+        if payload.location_ids:
+            stmt = stmt.where(models.StockBalance.location_id.in_(
+                [int(x) for x in payload.location_ids]))
+    bals = (await db.execute(stmt.order_by(models.StockBalance.material_id))).scalars().all()
+    if not bals:
+        raise HTTPException(400, "该范围内没有库存，无需盘点")
+
+    # —— 以下才开始写；编号分配行锁持有到唯一 commit ——
+    order = models.WhStocktakeOrder(
+        order_no=await allocate_no(db, "WS"),
+        warehouse_id=payload.warehouse_id, status=STOCKTAKE_COUNTING,
+        scope_type=payload.scope_type, total_items=len(bals), diff_items=0,
+        created_by=user.id, counted_by=user.id, counted_at=_now(),
+        remark=payload.remark,
+    )
+    db.add(order)
+    await db.flush()
+    for bal in bals:
+        db.add(models.WhStocktakeItem(
+            order_id=order.id, material_id=bal.material_id, location_id=bal.location_id,
+            book_qty=_q4(bal.qty), book_amount=_q2(bal.amount), book_avg_cost=_q6(_avg_cost(bal)),
+            diff_qty=_ZERO, diff_amount=_ZERO,
+        ))
+    await db.commit()
+    await db.refresh(order)
+    return await _stocktake_read(db, order)
+
+
 @router.get("/stocktakes/{sid}", response_model=schemas.StocktakeRead, dependencies=[Depends(_READ)])
 async def get_stocktake(sid: int, db: AsyncSession = Depends(get_db)):
     return await _stocktake_read(db, await _get_stocktake(db, sid))
