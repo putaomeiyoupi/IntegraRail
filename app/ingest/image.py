@@ -53,10 +53,11 @@ logger = logging.getLogger("app.ingest.image")
 # 图片专用入参上限：**必须 ≥** 上传单文件上限（`config.MAX_UPLOAD_BYTES`），
 # 否则「已合法上传却搜不到内容」—— 表现为静默跳过而非报错，极难排查。
 # 为什么不是同一个值：上传上限是「准入」红线，这里是「愿不愿意处理」的取舍线。
-# 2026-09-17 由 12MB 放宽到 **64MB**，**与 `config.MAX_UPLOAD_BYTES` 取同一值** ——
+# 2026-09-17 由 12MB 放宽到 64MB；**2026-12-17 随上传上限同步放到 100MB**，
+# **与 `config.MAX_UPLOAD_BYTES` 取同一值** ——
 # 目的：消除「能上传但搜不到内容」的认知缺口（本轮缺口 1 的教训：静默跳过极难排查）。
 # 内存保护改由 `MAX_IMAGE_PIXELS`（50M 像素）承担，与字节数**解耦**。
-OCR_MAX_INPUT_BYTES = 64 * 1024 * 1024
+OCR_MAX_INPUT_BYTES = 100 * 1024 * 1024
 
 # OCR 前的最长边上限（超出即等比缩小）。目的有二：
 #   ① 控制单张耗时（CPU 上耗时与像素数近似线性）；② 避免超大图吃爆内存。
@@ -176,7 +177,7 @@ class OcrConfig:
 
     #: 空闲超过它即卸载引擎（**0 = 从不卸载**）
     idle_unload_seconds: float
-    #: 扫描件 PDF **只 OCR 前 N 页**（每页 ≈2–3s）
+    #: 扫描件 PDF 页数上限：**0 = 全部页（默认）**；>0 = 只 OCR 前 N 页（每页 ≈2–3s）
     pdf_max_pages: int
     sources: dict[str, str] = field(default_factory=dict)
 

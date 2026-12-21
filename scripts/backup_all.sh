@@ -63,7 +63,8 @@ echo "[backup] 完成，保留最近 7 天："
 #   ⇒ 轮转器只处理**本层**普通文件、跳过 `_trash/` 与清单 ⇒ 两边不会互相踩。
 # ⚠️ 清理失败**只告警不影响退出码**（`|| true` 语义保留）：备份已打好，
 #   不能因为清理被拦截就让整条脚本报「失败」（那正是原 #40 的第二个问题）。
-"$PY" scripts/_rotate_backups.py --dir "$BACKUP_DIR" --older-than-days 7 || \
+# ⇒ 2026-12-20（P6-补 #41）：隔离区补保留期 `--trash-max-age 7`（真删见 `_purge_backup_trash.py`）。
+"$PY" scripts/_rotate_backups.py --dir "$BACKUP_DIR" --older-than-days 7 --trash-max-age 7 || \
   echo "[backup] WARN: 过期备份隔离失败（**不影响本次备份**）" >&2
 ls -lh "$BACKUP_DIR" | tail -n 5
 

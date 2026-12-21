@@ -36,6 +36,7 @@ import logging
 import os
 import time
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 logger = logging.getLogger("app.startup")
 
@@ -46,8 +47,19 @@ DEFAULT_LOG_PREFIX = "app"
 
 # ---- 参数：全部函数内求值（理由见模块 docstring 末尾）-------------------------
 def log_dir() -> str:
-    """日志目录（``SSR_LOG_DIR`` 覆盖；容器部署时可挂到卷上）。"""
-    return (os.getenv("SSR_LOG_DIR") or "").strip() or "logs"
+    """日志目录（``SSR_LOG_DIR`` 覆盖；**默认 = 项目根下的 ``logs``**，不依赖进程 cwd）。
+
+    ⚠️ 2026-12-17（MCP 连接器事故）：默认值原为相对路径 ``"logs"`` ⇒ 由 WorkBuddy 以
+    自身 cwd 拉起的 stdio MCP 进程（如 ``C:\\Program Files\\...``，不可写）在
+    ``_file_handler()`` 的 ``os.makedirs("logs")`` 处抛 ``PermissionError``，
+    **进程启动即崩**（界面只看到 ``MCP error -32000: Connection closed``，无任何业务日志）。
+    ⇒ 默认改为按本文件位置推导的**项目根绝对路径**（与 cwd 解耦）；显式设
+    ``SSR_LOG_DIR``（可为相对）时仍按原样使用。
+    """
+    raw = (os.getenv("SSR_LOG_DIR") or "").strip()
+    if raw:
+        return raw
+    return str(Path(__file__).resolve().parent.parent / "logs")
 
 
 def log_prefix() -> str:
@@ -156,17 +168,30 @@ _UVICORN_DONE = False
 
 
 def _file_handler() -> logging.Handler:
-    """取（必要时创建）轮转文件 handler。``delay=True`` ⇒ 首次真正写日志时才建文件。"""
+    """取（必要时创建）轮转文件 handler。``delay=True`` ⇒ 首次真正写日志时才建文件。
+
+    ⚠️ 2026-12-17：建目录/建 handler 失败（只读文件系统、无权限 cwd 等）**不得拖垮进程** ——
+    退化为仅控制台 handler（stderr）并留一条提示。此前 ``os.makedirs`` 的
+    ``PermissionError`` 会把整个进程（如 stdio MCP 连接器）在 import 期打崩。
+    """
     global _FILE_HANDLER
     if _FILE_HANDLER is None:
-        os.makedirs(log_dir(), exist_ok=True)
-        h = SafeRotatingFileHandler(
-            log_file(),
-            maxBytes=log_max_bytes(),
-            backupCount=log_backup_count(),
-            encoding="utf-8",
-            delay=True,
-        )
+        try:
+            os.makedirs(log_dir(), exist_ok=True)
+            h: logging.Handler = SafeRotatingFileHandler(
+                log_file(),
+                maxBytes=log_max_bytes(),
+                backupCount=log_backup_count(),
+                encoding="utf-8",
+                delay=True,
+            )
+        except OSError as exc:
+            # ⚠️ 此处 root 尚未配置 ⇒ 走 lastResort（stderr），不会递归进 _file_handler
+            logger.warning(
+                "[log] 日志目录不可用（%s）：%s —— 退化为仅控制台日志（不影响进程运行）",
+                log_dir(), exc,
+            )
+            h = logging.StreamHandler()
         h.setFormatter(logging.Formatter(_LOG_FORMAT))
         _FILE_HANDLER = h
     return _FILE_HANDLER

@@ -988,8 +988,6 @@
       });
       if (box) box.innerHTML = _rcResultHtml(r, false);
       toast(`已发起重清洗（${label}）：入队 ${r.queued} 个`, true);
-      // 让标题栏立刻出现进度（否则要等下一次空闲探测，最长 8s）
-      try { if (global.IngestProgress) global.IngestProgress.kick(); } catch (e) { /* 提示性功能，失败无碍 */ }
     } catch (e) {
       // ⚠️ 如实显示后端报错：入队开关关闭时后端返 503 + 明确说明，
       //    绝不能吞掉它（那会变成"看起来成功其实没入队"）。

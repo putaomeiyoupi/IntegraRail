@@ -1,9 +1,16 @@
 """应用配置（支持环境变量 .env 覆盖）。"""
 import os
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: 项目根目录（app/config.py → parents[1]）。
+#: ⚠️ 2026-12-17：`.env` 原先按 **cwd 相对路径** 查找 ⇒ stdio MCP 连接器被 WorkBuddy
+#: 以自身 cwd 拉起（不是项目根）时读不到 `.env` 的 `JWT_SECRET` ⇒ MCP 令牌验签全失败
+#: （"无效或过期的 MCP 服务令牌"）。改为按本文件位置推导的绝对路径，与 cwd 解耦。
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # 源码**不再内置任何可用密钥**（2026-09-13 用户拍板）。
 # 历史：此处曾是一串写死的随机 hex。源码 / 镜像一旦公开，任何人都能拿它离线签发一个
@@ -294,15 +301,16 @@ class Settings(BaseSettings):
             return v.strip().lower() in ("1", "true", "yes", "on", "y", "t")
         return bool(v)
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=str(PROJECT_ROOT / ".env"), extra="ignore")
 
 
-# 单文件上传大小上限（**2026-09-17 由 10MB 放宽到 64MB**）。
-# 放宽原因：新增支持手机拍照原图（3–15MB）、扫描 TIFF、HEIC/AVIF、相机 RAW（20–60MB）。
-# ⚠️ **与 `ingest/image.py::OCR_MAX_INPUT_BYTES` 取同一值（64MB）**：
+# 单文件上传大小上限（2026-09-17 由 10MB → 64MB；**2026-12-17 放宽到 100MB**）。
+# 放宽原因：新增支持手机拍照原图（3–15MB）、扫描 TIFF、HEIC/AVIF、相机 RAW（20–60MB）；
+# 12-17 用户反馈批量上传中 4 个超 64MB 的文件被拒（413）⇒ 放到 100MB。
+# ⚠️ **与 `ingest/image.py::OCR_MAX_INPUT_BYTES` 取同一值（100MB）**：
 #   两者不一致会造成「能上传但搜不到内容」——静默跳过、极难排查（本轮缺口 1 的教训）。
 #   内存保护由 `MAX_IMAGE_PIXELS`（50M 像素）与 `extract._input_limit` 的类型分级各自承担。
-MAX_UPLOAD_BYTES: int = 64 * 1024 * 1024
+MAX_UPLOAD_BYTES: int = 100 * 1024 * 1024
 
 # 单次请求批量上传的上限（审计 P2-#4）：
 # - 单请求文件数上限：实测批量上传端点原先**只**有「单文件 10MB」限制，无条数限制，
@@ -312,6 +320,8 @@ MAX_UPLOAD_BYTES: int = 64 * 1024 * 1024
 MAX_UPLOAD_FILES: int = 20
 # 2026-09-17 随单文件上限同步放宽（50MB → 256MB）：单文件已 64MB，4 个即超原 50MB 总量，
 # 不改会让「放宽单文件」形同虚设。256MB 同时兜住磁盘；worker 逐个处理、不并发，内存可控。
+# 2026-12-17 单文件已 100MB：逐文件上传（资料库等）每次请求只含 1 个文件 ⇒ 100MB < 256MB 不受阻；
+# 多文件同请求的路径（设备批量 / 供货到货 with-files）最多容纳 2 个 100MB，属独立的总量防线。
 MAX_UPLOAD_TOTAL_BYTES: int = 256 * 1024 * 1024
 
 

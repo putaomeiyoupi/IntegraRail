@@ -2522,7 +2522,8 @@
   async function uploadAtts(inp, rid, did) {
     const files = Array.from(inp.files || []);
     if (!files.length) return;
-    const qs = new URLSearchParams({ owner_type: 'commissioning_record', owner_id: rid, category: '调试记录' }).toString();
+    // 一次选择 = 一个批次（2026-12-17）：逐文件请求共用批号（见后端 att_upload._resolve_batch_id）
+    const qs = new URLSearchParams({ owner_type: 'commissioning_record', owner_id: rid, category: '调试记录', batch_id: global.newBatchId() }).toString();
     try {
       for (const f of files) await apiFile('/attachments?' + qs, f, 'files');
       toast('已上传 ' + files.length + ' 个附件', true);

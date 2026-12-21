@@ -63,6 +63,16 @@
   // #lib_tab_body ⇒ 旧节点 isConnected 变 false，据此停手既准确又不会误伤首屏。
   let _body = null;
 
+  // 2026-12-17：下一次 `refresh()` 重绘后是否回到列表顶部。
+  //   · 首次进入 / 切筛选 ⇒ true（用户要看新筛选结果的开头）；
+  //   · 轮询刷新（每 3s）/ 提交后刷新 ⇒ false，**保留滚动位置** ——
+  //     `_renderShell` 会整体重写 body.innerHTML（`#ingest_rows` 滚动容器被重建 ⇒
+  //     scrollTop 归零），不恢复的话用户查看长列表时每 3s 被弹回顶部（实机反馈）。
+  let _resetScroll = true;
+  // 上次渲染的数据签名（2026-12-17）：轮询拿到的数据**一字未变**时直接跳过重绘 ——
+  // 既不会动滚动条，也不会重置悬停 title / 文本选区 / 焦点（否则每 3s 闪一次）。
+  let _lastSig = null;
+
   function _pill(st) {
     const v = ST[st] || { cls: "", label: st };
     return `<span class="pill ${v.cls}">${global.esc(v.label)}</span>`;
@@ -375,11 +385,14 @@
     }
   }
 
-  function _renderShell(body) {
+  function _renderShell(body, keepTop) {
     // ⚠️ `id="ingest_rows"` 由外层容器持有（`_syncChecks()` 靠它查复选框）——
     //    2026-09-21 起它同时是**表格外框**（`.ing-wrap`，带边框圆角 + 斑马纹作用域）。
     body.innerHTML = _summaryHtml() + _actionsHtml()
       + `<div class="ing-wrap" id="ingest_rows">${_headHtml()}${_rowsHtml()}</div>`;
+    // 2026-12-17：把刷新前的滚动位置写回新容器（仅同筛选刷新；`keepTop=0` 即从顶部开始）。
+    const wrap = body.querySelector ? body.querySelector("#ingest_rows") : null;
+    if (wrap && keepTop > 0) wrap.scrollTop = keepTop;
     _syncActions();
   }
 
@@ -410,7 +423,21 @@
       // 只保留仍在本页的选中项（筛选切换后旧勾选不该"隐身生效"）
       const ids = new Set(S.items.map(x => x.id));
       Array.from(S.sel).forEach(id => { if (!ids.has(id)) S.sel.delete(id); });
-      _renderShell(body);
+      // 2026-12-17：轮询数据未变 ⇒ 不重绘（滚动条/悬停/选区/焦点都保持原样）；
+      // 数据变了才重绘，并把刷新前的滚动位置写回新容器（切筛选时 _resetScroll=true ⇒ 回顶部）。
+      const sig = JSON.stringify([
+        S.filter, S.summary, S.degraded, S.worker, S.chunks, S.total, S.truncated, S.items,
+      ]);
+      const hasWrap = !!(body.querySelector && body.querySelector("#ingest_rows"));
+      if (!_resetScroll && hasWrap && sig === _lastSig) {
+        _schedule();
+        return;
+      }
+      _lastSig = sig;
+      const prevWrap = body.querySelector ? body.querySelector("#ingest_rows") : null;
+      const keepTop = (!_resetScroll && prevWrap) ? (prevWrap.scrollTop || 0) : 0;
+      _resetScroll = false;
+      _renderShell(body, keepTop);
       _schedule();
     } catch (e) {
       body.innerHTML = `<div class="muted u-p20">清洗状态加载失败：${global.esc(e && e.message || e)}</div>`;
@@ -423,6 +450,8 @@
   async function render(body) {
     if (!body) return;
     _body = body;
+    _resetScroll = true;   // 首次进入从顶部开始
+    _lastSig = null;       // 新挂载必须重绘（即使数据与上次相同）
     body.innerHTML = `<div class="muted u-p20">加载中…</div>`;
     await refresh();
   }
@@ -434,6 +463,7 @@
     if (S.filter === f) return;
     S.filter = f;
     S.sel.clear();
+    _resetScroll = true;   // 切筛选 ⇒ 回到顶部（与"同筛选刷新保留滚动位置"相对）
     refresh();
   }
 
@@ -521,6 +551,8 @@
     S.worker = null;
     S.sel = new Set(); S.filter = "problem"; S.busy = false;
     _body = null;
+    _resetScroll = true;
+    _lastSig = null;
     _refreshing = false;
   }
 

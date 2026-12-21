@@ -141,7 +141,8 @@
             <button type="button" class="ghost sm" id="lib_up_picknone" data-act="LibraryUp.pickAll" data-args="[false]"
               title="取消全部勾选，切回单文件打标（点文件行选择目标）">取消勾选</button>
           </div>
-          <div id="lib_up_files" class="muted u-fs13"></div>
+          <!-- lib_up_files 2026-12-17：加 u-mh58v u-oa（最大高度 + 纵向滚动；文件多时不再无限拉高） -->
+          <div id="lib_up_files" class="muted u-fs13 u-mh58v u-oa"></div>
           <div id="lib_up_tip" class="muted st-008"></div>
         </div>
         <div class="lu-col-mid">
@@ -440,12 +441,15 @@
       return;
     }
     let okN = 0, failN = 0;
+    // 一次「上传」点击 = 一个批次（2026-12-17）：本页逐文件发请求，若批号在请求内生成，
+    // N 个文件会变成 N 个各含 1 条任务的批 ⇒ 标题栏分母恒 1。批号在此生成一次、全程共用。
+    const batchId = global.newBatchId();
     for (const it of pending) {
       it.status = "run"; it.msg = ""; _redrawAll();
       const ext = _extOf(it.f.name);
       const cat = IMG_EXT.has(ext) ? "photo" : "doc";
       try {
-        const url = `/attachments?owner_type=library&owner_id=1&category=${cat}&tags=${_tagIdsCsv(it)}`;
+        const url = `/attachments?owner_type=library&owner_id=1&category=${cat}&tags=${_tagIdsCsv(it)}&batch_id=${encodeURIComponent(batchId)}`;
         const list = await apiFile(url, it.f, "files");
         const att = (Array.isArray(list) && list[0]) || null;
         it.status = "ok"; it.att = att; okN++;

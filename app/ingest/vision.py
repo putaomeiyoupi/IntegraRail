@@ -20,7 +20,7 @@ prompt 里已明令「不要转录文字」，但实测（ShopSign 中文招牌�
   （这也是它与旧「硬性互斥」的区别：混合型照片不再丢画面语义）。
 
 **护栏（与 `image.py` 同构，不另造一套）**
-- 字节上限沿用 `image.OCR_MAX_INPUT_BYTES`（64MB，**必须 ≥** 上传单文件上限，
+- 字节上限沿用 `image.OCR_MAX_INPUT_BYTES`（与上传单文件上限同值，**必须 ≥** 上传上限，
   否则手机会照在进 VLM 前被**静默跳过** ⇒「能上传却搜不到」）；
 - 最长边沿用 `image.OCR_MAX_SIDE`（2000px）、像素上限沿用 `image.MAX_IMAGE_PIXELS`（5000 万）；
 - **复用同一份内存副本**（`image.prepare_for_engine`）⇒ 避免二次解码；

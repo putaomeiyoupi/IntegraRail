@@ -160,8 +160,6 @@
   }
   /* 深色下标题栏不再是蓝底 ⇒ 补一条与正文区同色的分界线 */
   [data-theme="dark"] header{border-bottom:1px solid var(--line)}
-  /* 蓝底时代用 `--warn-bg`（浅琥珀）当"深底上的亮字"；深灰底上它变成暗褐色 ⇒ 改用 `--warn` */
-  [data-theme="dark"] #ingestProgress .ip-warn{color:var(--warn)}
   /* `.lb-bbox-row` 的悬停/选中原本是 `--panel`（= 抽屉底），深色下同色 ⇒ 无反馈，改次面 */
   [data-theme="dark"] .lb-bbox-row:hover,
   [data-theme="dark"] .lb-bbox-row.on{background:var(--surface-2)}
@@ -192,16 +190,6 @@
     display:flex;align-items:center;justify-content:space-between;gap:14px;
     position:sticky;top:0;z-index:20}
   header h1{font-size:17px;margin:0;font-weight:600}
-  /* 标题栏「向量化进度」（ingest_progress.js 渲染）—— 2026-09-18 视觉收口。
-     ⚠️ 两条都是实测踩出来的，勿按"看着还行"改回去：
-     ① 整块必须**统一字号**（继承 header 的 14px）。副信息**不得**复用 `.sub` ——
-        那是给标题副行定义的 12px；句内换字号会让行盒与基线错位
-        （实测：进度内字号集合 = [14px, 12px]，副段 y=24/h=16 vs 主文本 y=22/h=19）。
-     ② header 原无 gap（flex + space-between + u-mla 让进度紧贴用户区，实测间距 = **0**）⇒
-        补 gap:14px。`display:none` 的条目不参与 gap，故进度隐藏时布局不受影响。
-     ③ 蓝底上禁用 `.muted`（灰 #6b7280，对比度约 1.6:1）与 `u-cbad`（红 #dc2626，约 1.9:1）
-        —— 两者都糊成一团；警示改用浅琥珀（--warn-bg），副信息改用继承白 + 降不透明度。 */
-  #ingestProgress{white-space:nowrap}
   table{width:100%;border-collapse:collapse;font-size:var(--fs-base)}
   th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
   th{color:var(--muted);font-weight:600;background:var(--surface-3);white-space:nowrap}
@@ -240,8 +228,6 @@
     *,*::before,*::after{transition-duration:.01ms !important;animation-duration:.01ms !important;animation-iteration-count:1 !important}
   }
   .sub{opacity:.85;font-size:var(--fs-sm)}
-  #ingestProgress .ip-dim{opacity:.85}
-  #ingestProgress .ip-warn{color:var(--warn-bg)}
   .wrap{max-width:1600px;margin:24px auto;padding:0 28px}
   .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-xl);padding:20px;margin-bottom:18px;
     box-shadow:var(--shadow-1)}
@@ -936,10 +922,13 @@ body.ro-contract [data-write]{display:none!important}
      · 本页每行是「6 列数据」，而树行是「缩进 + 名称」，列结构根本不同：
        强行复用 ⇒ `.libtag-pick`(flex:1) 把文件名顶到最左、其余列贴最右，
        **中间必然空一大片**；且当时无表头、明细列不设宽（长文本把行撑成狗牙）。
-   ⚠️ 色值一律走 `:root` 变量（门禁 C5 禁新增硬编码色值）；不写 inline style（C4）。 */
-.ing-wrap{border:1px solid var(--line);border-radius:var(--r-md);overflow:hidden;background:var(--panel)}
+  ⚠️ 色值一律走 `:root` 变量（门禁 C5 禁新增硬编码色值）；不写 inline style（C4）。
+  ⚠️ 2026-12-17：列表加**最大高度 58vh + 纵向滚动**（文件多时不再把整页无限拉高）——
+    表头 `.ing-head` 用 `sticky` 吸顶，滚动时列名仍可见；`overflow-x:hidden` 保住圆角裁切。 */
+.ing-wrap{border:1px solid var(--line);border-radius:var(--r-md);overflow-x:hidden;overflow-y:auto;
+  max-height:58vh;background:var(--panel)}
 .ing-head,.ing-row{display:flex;align-items:center;gap:10px;padding:0 12px;min-width:0}
-.ing-head{height:34px;background:var(--surface-2);border-bottom:1px solid var(--line);
+.ing-head{position:sticky;top:0;z-index:2;height:34px;background:var(--surface-2);border-bottom:1px solid var(--line);
   font-size:var(--fs-xs);font-weight:600;color:var(--muted)}
 .ing-row{height:38px;font-size:var(--fs-sm);border-bottom:1px solid var(--line-3)}
 .ing-row:last-child{border-bottom:0}
@@ -1527,7 +1516,13 @@ input.um-sw[disabled]{cursor:not-allowed;opacity:.5}
          white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.5;height:1.5em}
 .um-sens{margin-top:8px;padding-top:8px;border-top:1px dashed var(--line);font-size:var(--fs-sm)}
 .um-sens-hd{display:block;color:var(--muted-2);font-size:var(--fs-xs);margin-bottom:4px}
-.um-sensrow,.um-sysrow{display:flex;align-items:center;gap:6px;margin:3px 0;min-height:1.5em}
+/* ⚠️ 2026-12-17：全局 `input{width:100%}` 会把这里的 checkbox 拉成整行（框被居中、文字被推到右侧）
+   ⇒ 必须显式归位（与 `.libtag-ck` 同一解药）；勾选框贴左、按首行对齐、与文字间距收到 4px。 */
+.um-sensrow,.um-sysrow{display:flex;align-items:flex-start;gap:4px;margin:3px 0;min-height:1.5em}
+.um-sensrow input[type="checkbox"],.um-sysrow input[type="checkbox"]{
+  width:auto;flex:0 0 auto;margin:3px 0 0;accent-color:var(--brand);cursor:pointer}
+.um-sensrow input[type="checkbox"]:disabled,.um-sysrow input[type="checkbox"]:disabled{
+  cursor:not-allowed;opacity:.45}
 .um-sens-txt{line-height:1.5}
 .um-senshint{display:block;min-height:1.5em;line-height:1.5}
 .um-sysbox{border:1px solid var(--line);border-radius:var(--r-md);padding:10px;margin:0 0 12px;background:var(--surface-1)}

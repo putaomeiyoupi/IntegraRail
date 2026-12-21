@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Optional, Sequence
 
 from sqlalchemy import and_, func, not_, or_, select
@@ -226,20 +227,34 @@ def pick_snippet(
     return (content_text[:window] if content_text else None), None
 
 
-async def fetch_chunk_snippets(
+@dataclass(frozen=True)
+class ChunkSnippetHit:
+    """一条「附件首个命中清洗块」的片段 + 其来源块定位（2026-12-18 加 seq/meta_json）。
+
+    ``meta_json`` 原样带出、不在此解析 —— 页码 / 块类型的键名真源在 ``ingest/chunk.py``，
+    由调用方（MCP server）走 ``parse_geom_meta`` / ``parse_block_meta`` 唯一解析处。
+    """
+    snippet: str
+    seq: int
+    meta_json: Optional[str] = None
+
+
+async def fetch_chunk_snippet_hits(
     db: AsyncSession,
     attachment_ids: Sequence[int],
     kw: Optional[str],
     *,
     window: int = DEFAULT_SNIPPET_WINDOW,
-) -> dict[int, str]:
-    """批量取「每个附件**首个**命中关键字的清洗块片段」，供检索结果展示。
+) -> dict[int, ChunkSnippetHit]:
+    """批量取「每个附件**首个**命中关键字的清洗块」的片段 + ``seq`` / ``meta_json``。
 
     为什么批量：一次查询取回全部命中块，避免逐条附件查询（N+1）。MCP 一次最多返回
     20 条，但一次 IN 查询的代价远低于 20 次往返。
 
     ⚠️ 每附件**只保留首个命中块**（按 `seq` 升序，即文档顺序）—— 展示片段不宜过长，
     且「为什么命中」只需一个例子。上限 `MAX_CHUNK_HIT_ROWS` 防止高频词把结果撑爆。
+    ⚠️ 返回的 ``seq`` / ``meta_json`` 只描述**那个首个命中块**（不是整份文件）——
+    供调用方据此回答「这段片段出自第几页」，无 meta_json ⇒ 页码未知（不猜）。
     """
     ids = [i for i in attachment_ids if i is not None]
     clean_kw = (kw or "").strip()
@@ -248,7 +263,9 @@ async def fetch_chunk_snippets(
     rows = await db.execute(
         select(
             models.AttachmentCleanChunk.attachment_id,
+            models.AttachmentCleanChunk.seq,
             models.AttachmentCleanChunk.content,
+            models.AttachmentCleanChunk.meta_json,
         )
         .where(
             models.AttachmentCleanChunk.attachment_id.in_(ids),
@@ -260,14 +277,31 @@ async def fetch_chunk_snippets(
         )
         .limit(MAX_CHUNK_HIT_ROWS)
     )
-    out: dict[int, str] = {}
-    for att_id, content in rows.all():
+    out: dict[int, ChunkSnippetHit] = {}
+    for att_id, seq, content, meta_json in rows.all():
         if att_id in out:          # 已有首个命中块 ⇒ 跳过后续（按 seq 升序，先到者即首个）
             continue
         snippet = window_around(content, clean_kw, window)
         if snippet:
-            out[att_id] = snippet
+            out[att_id] = ChunkSnippetHit(
+                snippet=snippet, seq=int(seq or 0), meta_json=meta_json
+            )
     return out
+
+
+async def fetch_chunk_snippets(
+    db: AsyncSession,
+    attachment_ids: Sequence[int],
+    kw: Optional[str],
+    *,
+    window: int = DEFAULT_SNIPPET_WINDOW,
+) -> dict[int, str]:
+    """``fetch_chunk_snippet_hits`` 的薄封装：只要片段文本（保持既有调用方兼容）。
+
+    新调用方若需片段来源定位（seq / 页码），直接用 ``fetch_chunk_snippet_hits``。
+    """
+    hits = await fetch_chunk_snippet_hits(db, attachment_ids, kw, window=window)
+    return {aid: h.snippet for aid, h in hits.items()}
 
 
 async def load_chunk_text(

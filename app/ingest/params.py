@@ -129,8 +129,9 @@ TRANSCRIBE = Group(
         "（见本页顶部「数据是否离开本机」），且它<b>替换</b>该页的抽取结果（不是追加）。<br>"
         "⚠️ <b>只对「难页」触发</b>：OCR 出现大量替换符 / 私用区字符、或几乎没读出东西时才调用；"
         "正常页<b>一次都不调用</b>（零成本、零行为变化）。<br>"
-        "⚠️ <b>成本很高</b>：难页约 <b>5–25 秒／页</b>（比 OCR 慢 5–8 倍）；扫描件 PDF 上限 30 页"
-        "⇒ 最坏可达 10 分钟以上，请按需开启。<br>"
+        "⚠️ <b>成本很高</b>：难页约 <b>5–25 秒／页</b>（比 OCR 慢 5–8 倍）；扫描件 PDF 页数由"
+        "「OCR / 扫描件」组的页数上限控制（默认全部页）"
+        "⇒ 页数多时最坏可达数十分钟，请按需开启。<br>"
         "⚠️ <b>六道护栏</b>（任一触发即<b>回落 OCR 原文</b>）：生成上限硬顶、<b>重复内容检测</b>"
         "（实测失控模式会把同一段无限重复到上限）、<b>数字一致性校验</b>（防编造金额/型号）、"
         "长度合理性、失败回落、仅难页触发。转写结果带 <code>[VLM 转写]</code> 前缀标记来源。<br>"
@@ -170,7 +171,7 @@ TRANSCRIBE = Group(
             type=TYPE_SELECT, default=MODE_GARBLED_ONLY,
             options=((MODE_GARBLED_ONLY, "仅难页（默认）"), (MODE_ALWAYS, "所有页（极慢，仅排查）")),
             cls="u-w200", stage=6, risk=RISK_MID,
-            hint="选「所有页」会对每一页都调用 VLM（含扫描件 PDF 的前 30 页），仅用于人工排查",
+            hint="选「所有页」会对每一页都调用 VLM（含扫描件 PDF 的全部 OCR 页），仅用于人工排查",
         ),
         Param(
             key="transcribe.digit_coverage", label="数字一致性下限",
@@ -239,10 +240,11 @@ OCR = Group(
                  "⚠️ 调小 = 更省内存但每次冷启动更慢；调大 = 常驻更快但一直占内存",
         ),
         Param(
-            key="ocr.pdf_max_pages", label="扫描件 OCR 页数上限",
-            type=TYPE_INT, default=30, min=5, max=200, recommended=30,
-            ph="30", cls="u-w92", stage=2, risk=RISK_MID,
-            hint="扫描件 PDF **只 OCR 前 N 页**（每页 ≈2–3s）—— 超出部分<b>没有内容</b>，"
+            key="ocr.pdf_max_pages", label="扫描件 OCR 页数上限（0 = 全部页）",
+            type=TYPE_INT, default=0, min=0, max=200, recommended=0,
+            ph="0", cls="u-w92", stage=2, risk=RISK_MID,
+            hint="扫描件 PDF 每页 OCR ≈2–3s。**0 = 全部页（默认，不设上限）**；填 N（1–200）"
+                 "则**只 OCR 前 N 页** —— 超出部分<b>没有内容</b>，"
                  "但会在降级说明里如实写「只 OCR 了前 N 页」。"
                  "⚠️ 纯成本旋钮：调大只影响耗时，不会提⾼已 OCR 页的质量",
         ),

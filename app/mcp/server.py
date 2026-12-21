@@ -212,14 +212,22 @@ async def _kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limi
         # 命中可能来自**清洗块**（图片 / 扫描件的 OCR、将来的图生文描述）⇒ 批量取命中片段
         # 供展示回落；批量而非逐条，避免 N+1（见 attachment_query.fetch_chunk_snippets）。
         qkw = (q or "").strip()
-        chunk_snips = (
-            await attachment_query.fetch_chunk_snippets(db, [a.id for a in hits], qkw)
+        chunk_hits = (
+            await attachment_query.fetch_chunk_snippet_hits(db, [a.id for a in hits], qkw)
             if qkw else {}
         )
+        chunk_snips = {aid: h.snippet for aid, h in chunk_hits.items()}
         results = []
         for a in hits:
             tags = [t.id for t in (a.tags or [])]
             snippet, snippet_source = _pick_snippet(a, qkw, chunk_snips, allow_plaintext=allow_pt)
+            # 片段页码（2026-12-18）：**只有片段来自清洗块**才有可核查的来源块页码
+            # （content_text 是整篇明文快照、本身不带页码映射 ⇒ null，不猜）。
+            snippet_page = None
+            if snippet_source == "clean_chunks":
+                _hit = chunk_hits.get(a.id)
+                if _hit is not None:
+                    _bbox, snippet_page = chunk_mod.parse_geom_meta(_hit.meta_json)
             results.append({
                 "id": a.id,
                 "owner_type": a.owner_type,
@@ -232,6 +240,9 @@ async def _kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limi
                 "snippet": snippet,
                 # content_text（明文快照）| clean_chunks（**脱敏**清洗产物）| null（兜底取开头）
                 "snippet_source": snippet_source,
+                # 片段来源页码（1 基）；⚠️ null = 无可信页码（snippet_source != clean_chunks，
+                # 或该块没有几何锚定）—— 不得当第 1 页。
+                "snippet_page": snippet_page,
                 **_media_access(user, a),
             })
         # 可见性：被凭据隔离、但内容确实命中该词的附件数（**只给条数**，不泄露内容）。
@@ -350,15 +361,22 @@ async def _kb_resolve_entity(q: str, limit: int = 10) -> dict:
         hits = await search_kb(db, user, q=kw, limit=limit, include_plaintext=allow_pt)
         # 与 _kb_search 同口径：命中可能来自清洗块 ⇒ 同样做片段回落，
         # 否则这类结果会显示一段与关键字无关的 content_text 开头（看起来像命中位置、实则误导）。
-        chunk_snips = await attachment_query.fetch_chunk_snippets(db, [a.id for a in hits], kw)
+        chunk_hits = await attachment_query.fetch_chunk_snippet_hits(db, [a.id for a in hits], kw)
+        chunk_snips = {aid: h.snippet for aid, h in chunk_hits.items()}
         results = []
         for a in hits:
             snippet, snippet_source = _pick_snippet(a, kw, chunk_snips, allow_plaintext=allow_pt)
+            snippet_page = None
+            if snippet_source == "clean_chunks":
+                _hit = chunk_hits.get(a.id)
+                if _hit is not None:
+                    _bbox, snippet_page = chunk_mod.parse_geom_meta(_hit.meta_json)
             results.append({
                 "id": a.id, "owner_type": a.owner_type, "owner_id": a.owner_id,
                 "title": a.title or a.original_name, "original_name": a.original_name,
                 "snippet": snippet,
                 "snippet_source": snippet_source,
+                "snippet_page": snippet_page,
             })
         # 与 _kb_search 同口径的可见性提示（隔离只给条数，不泄露内容）
         isolated_hits = await attachment_query.count_isolated_hits(
@@ -488,6 +506,10 @@ async def _kb_search_chunks(
                 # 老块），**不是** paragraph —— 不要把 null 读成"已判定为段落"。
                 "block_type": h.block_type,
                 "is_table": h.is_table,
+                # 页码（F5b，2026-12-18 下发）：1 基；⚠️ null = 无可信页码
+                # （老块 / 文本层或 Office / 表格结构化或 VLM 转写替换过 / 对齐判据不满足）
+                # —— 不得回落成 1，调用方也不要把 null 当第 1 页。
+                "page": h.page,
                 **_media_access(user, att),
             })
         out = {
@@ -497,7 +519,8 @@ async def _kb_search_chunks(
             "rerank": res.rerank,
             "content_mode": "redacted",
             "content_note": ("内容为**清洗块**（已 PII 脱敏，非原文快照）；"
-                             "seq = 该段在文档中的顺序号，可用 kb_get_chunk 取前后文。"),
+                             "seq = 该段在文档中的顺序号，可用 kb_get_chunk 取前后文；"
+                             "page = 该块来源页码（1 基，null = 无可信页码，勿当第 1 页）。"),
         }
         if degraded:
             out["retrieval_degraded_reason"] = degraded
@@ -566,22 +589,31 @@ async def _kb_get_chunk(file_id: int, seq: int, context: int = 2) -> dict:
             # ⚠️ 两个键**始终存在**：`null` 表示"该块未标注"（老块），与"键缺失 = 服务端太旧"
             #    区分开 —— 后者会让 Agent 把「服务没升级」误读成「这段确实是段落」。
             b_type, b_table = chunk_mod.parse_block_meta(meta_raw)
+            # 页码（F5b）：与 kb_search_chunks 同口径、同唯一解析处（parse_geom_meta）；
+            # 两个键始终存在，null = 无可信页码（不猜）。
+            _bbox, page = chunk_mod.parse_geom_meta(meta_raw)
             chunks.append({
                 "seq": s,
                 "content": c[:1200],
                 "is_target": (s == seq),
                 "block_type": b_type,
                 "is_table": b_table,
+                "page": page,
             })
         await record_search_audit(
             db, actor=user, tool="kb_get_chunk", target_file_id=att.id, target_seq=seq,
             hit_count=len(chunks), include_plaintext=False,
+        )
+        target_page = next(
+            (c["page"] for c in chunks if c["seq"] == seq), None
         )
         return {
             "found": True,
             "file_id": att.id,
             "title": att.title or att.original_name,
             "seq": seq,
+            # 目标块本身的页码（1 基；null = 无可信页码）—— 与 chunks[].page 同源
+            "page": target_page,
             "context": ctx,
             "content_mode": "redacted",
             "chunks": chunks,
@@ -617,8 +649,8 @@ def build_server() -> MCPServer:
             "返回体带 content_mode：redacted（默认）/ plaintext（该令牌已被管理员显式开启明文）。"
             "⚠️ 脱敏模式下载不到明文内容属**预期行为**，不要据此判断文件是空的。"
             "多轮对话中如需原文，先用 kb_search 定位再 kb_get_file 取内容。"
-            "⚠️ 找**具体段落**用 kb_search_chunks（返回文档内 seq 与语义距离/相似度），"
-            "再用 kb_get_chunk(file_id, seq) 取该段前后文；"
+            "⚠️ 找**具体段落**用 kb_search_chunks（返回文档内 seq、来源页码 page 与语义距离/相似度），"
+            "再用 kb_get_chunk(file_id, seq) 取该段前后文；page 为 null 表示无可信页码，不要当第 1 页；"
             "它的 retrieval 字段标明本次**实际**用了哪种检索 —— retrieval=keyword_only 表示"
             "「只匹配了字面、没做语义召回」，此时「没搜到」不代表库里没有相关内容。"
         ),
@@ -638,7 +670,9 @@ def build_server() -> MCPServer:
     async def kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limit: int = 10) -> dict:
         """全文检索资料库文件与归档业务附件。q 为空则仅按标签/来源过滤。
         ⚠️ 默认**脱敏模式**：只匹配 标题/文件名/清洗块（脱敏文本），搜不到明文 PII 本身。
-        返回体带 content_mode 标明当前模式；每条结果含 snippet 与 snippet_source。"""
+        返回体带 content_mode 标明当前模式；每条结果含 snippet 与 snippet_source；
+        `snippet_page` = 片段来源页码（1 基；仅 snippet_source=clean_chunks 时可能非空，
+        null = 无可信页码，勿当第 1 页）。"""
         return await _run_tool(_kb_search, q, tag_ids, owner_types, limit)
 
     @mcp.tool()
@@ -654,14 +688,16 @@ def build_server() -> MCPServer:
         每条结果含 `block_type`：`table`（表格行，含表头）/ `list`（清单条款）/ `paragraph`；
         ⚠️ `null` = 该块**未标注**（本功能上线前清洗的存量块），**不等于** paragraph。
         问「金额 / 型号 / 汇总」这类问题时优先读 `table` 块，命中率更高。
+        每条结果含 `page`：来源页码（1 基；⚠️ null = 无可信页码 —— 老块 / 文本层或 Office /
+        表格结构化或 VLM 转写替换过 / 对齐判据不满足，**不要当第 1 页**）。
         拿到结果后用 kb_get_chunk(file_id, seq) 取该段前后文。"""
         return await _run_tool(_kb_search_chunks, q, tag_ids, owner_types, limit, match_mode)
 
     @mcp.tool()
     async def kb_get_chunk(file_id: int, seq: int, context: int = 2) -> dict:
         """取某段落的前后文（file_id / seq 取自 kb_search_chunks 的结果）。
-        每个 chunk 也带 `block_type` / `is_table`（同 kb_search_chunks 口径，
-        `null` = 该块未标注的老块）。看表格的相邻块时，表头往往落在 `table` 块里。
+        每个 chunk 也带 `block_type` / `is_table` 与 `page`（来源页码，1 基；null = 无可信页码）；
+        顶层 `page` = 目标块（seq）的页码。看表格的相邻块时，表头往往落在 `table` 块里。
         ⚠️ 内容为清洗块（已 PII 脱敏），非原文；context 上限 10。"""
         return await _run_tool(_kb_get_chunk, file_id, seq, context)
 

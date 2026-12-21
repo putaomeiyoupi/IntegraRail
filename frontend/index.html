@@ -29,10 +29,6 @@
     <h1>开往交付｜让项目顺利抵达</h1>
     <div class="sub">版本 <span id="appVersion">—</span></div>
   </div>
-  <!-- 向量化进度（step 4/5）：由 ingest_progress.js 轮询 /ingest/progress 填充；
-       header 是 flex + space-between，u-mla(margin-left:auto) 让它靠右紧贴用户区。
-       ⚠️ 任务跑在服务端，关浏览器不影响；此处仅展示。 -->
-  <div id="ingestProgress" class="hidden u-mla"></div>
   <div id="userbox" class="hidden">
     <span id="uname"></span> · <span id="urole" class="pill"></span>
     <button class="ghost sm u-ml10" id="btn-gohome" data-act="App.showPortal">返回门户</button>
@@ -266,7 +262,6 @@
 <script src="/ui/js/audit.js"></script>
 <script src="/ui/js/numbering.js"></script>
 <script src="/ui/js/settings.js"></script>
-<script src="/ui/js/ingest_progress.js"></script>
 <!-- nav_history.js（2026-12-02）：浏览器历史集成。必须在 app.js **之前**加载 ——
      app.js 的 `_showView` / `switchTab` 会调用 `Nav.*`，虽然运行时才取，
      但顺序写对可避免将来有人把调用改成加载期执行。它不依赖任何模块（只在运行时用 App/Common）。 -->

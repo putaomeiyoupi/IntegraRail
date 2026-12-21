@@ -8,8 +8,6 @@ async function enterApp(){
   $("#loginView").classList.add("hidden");
   $("#userbox").classList.remove("hidden");
   applyUserBadge();
-  // 启动向量化进度轮询（幂等；有活动才高频轮询，空闲自动降频 —— 见 ingest_progress.js）
-  try{ IngestProgress.start(); }catch(e){ console.warn("进度轮询启动失败", e); }
   showPortal();
   // 🔴 浏览器历史集成（2026-12-02）：**必须**在 showPortal 之后。
   //    `Nav.init()` 内部会读 hash 做一次性恢复（刷新时若 hash 指向主界面/资料库，
@@ -297,12 +295,22 @@ async function switchTab(tab){
    *  ⚠️ 用**同源裸 fetch**，不走 `api()` 封装：后者会注入 JWT 并在 401 时 toast + 登出，
    *     登录页（尚未登录）不适用。失败静默保持「—」，绝不让版本提示影响登录流程。
    *  ⚠️ `/healthz` 刻意不返回 environment 等运行形态信息（P2 安全口径），故这里只显示版本。 */
+  function fmtAppVersion(v){
+    // 2026-12-17：内部修订号 `X.Y.ZrN` 在 UI 上显示为 `X.Y.Z rN`（rN 前补空格，避免拥挤）；
+    // 只改展示，VERSION / app/main.py / /healthz 仍保持 `X.Y.ZrN`（version_gate 解析口径不变）。
+    // ⚠️ 正则刻意不用捕获组（`/r\d+$/i` 而非 `/r(\d+)$/i`）：tests/test_wh_audit_ui.py 的词法
+    //    投影器不解析正则，body 出现 `r(` 会被当成 `ident(` 调用形态触发 fail-loud 守卫。
+    const s = String(v == null ? "" : v).trim();
+    if(!s) return "";
+    const m = s.match(/r\d+$/i);
+    return m ? "v" + s.slice(0, m.index) + " " + m[0] : "v" + s;
+  }
   function showAppVersion(){
     const el = document.getElementById("appVersion");
     if(!el) return;
     fetch("/healthz", { headers: { "Accept": "application/json" } })
       .then(r => (r.ok ? r.json() : null))
-      .then(d => { if(d && d.version) el.textContent = "v" + d.version; })
+      .then(d => { const t = fmtAppVersion(d && d.version); if(t) el.textContent = t; })
       .catch(() => {});
   }
 

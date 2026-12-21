@@ -1397,9 +1397,11 @@ async function submitArrival(id){const orderNo=$("#ar_order_no")?$("#ar_order_no
   try{
     const r=await api(`/purchase-contracts/${id}/arrivals`,{method:"POST",body:JSON.stringify(body)});
     if(r && r.id && (window.__arrPendingAdd||[]).length){
+      // 本次到货提交 = 一个批次（2026-12-17）：多个附件逐文件请求共用批号
+      const batchId = global.newBatchId();
       for(const f of window.__arrPendingAdd){
         const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
-        await apiFile(`/attachments?owner_type=purchase_arrival&owner_id=${r.id}&category=${cat}`, f, "files");
+        await apiFile(`/attachments?owner_type=purchase_arrival&owner_id=${r.id}&category=${cat}&batch_id=${encodeURIComponent(batchId)}`, f, "files");
       }
       window.__arrPendingAdd=[];
     }

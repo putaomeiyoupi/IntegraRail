@@ -131,7 +131,12 @@ def register(app, *, dev_tools: bool = True) -> None:
     @app.get("/ui-config.js", include_in_schema=False)
     async def _ui_config_js():
         from .cate_levels import MAX_CATE_LEVEL
-        body = f"window.__SSR_CONFIG__={{cateLevels:{int(MAX_CATE_LEVEL)}}};"
+        from .config import MAX_UPLOAD_BYTES, MAX_UPLOAD_TOTAL_BYTES
+        body = (
+            f"window.__SSR_CONFIG__={{cateLevels:{int(MAX_CATE_LEVEL)},"
+            f"maxUploadBytes:{int(MAX_UPLOAD_BYTES)},"
+            f"maxUploadTotalBytes:{int(MAX_UPLOAD_TOTAL_BYTES)}}};"
+        )
         return Response(body, media_type="application/javascript")
 
     if os.path.isdir(FRONTEND_DIR):

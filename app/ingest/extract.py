@@ -72,9 +72,11 @@ logger = logging.getLogger("app.ingest.extract")
 # 历史：曾是单一 `_MAX_INPUT_BYTES = 4MB`。实测该值会把 15.7MB 的 PDF 手册
 # 整体拦掉（绕过护栏可抽出 22.7 万字符）⇒ 按类型放宽。
 # ⚠️ 数值须 ≥ 上传上限（`config.MAX_UPLOAD_BYTES`），否则「已合法上传却搜不到内容」。
-_MAX_TEXT_BYTES = 8 * 1024 * 1024          # 纯文本：8MB（文本文件天然小）
-_MAX_OFFICE_BYTES = 32 * 1024 * 1024       # OOXML / OLE2：32MB
-_MAX_PDF_BYTES = 64 * 1024 * 1024          # PDF：64MB（手册/说明书常 10–50MB）
+# 2026-12-17 上传上限放到 100MB ⇒ 三类可抽取上限同步放到 100MB（能上传就必须能抽取，
+# 否则 65–100MB 的 PDF/Office/文本会静默跳过、只标 skipped）；RAW 仍 128MB（仅存不抽）。
+_MAX_TEXT_BYTES = 100 * 1024 * 1024        # 纯文本：100MB（与上传上限同值；产出另受 _MAX_TEXT_CHARS 截断）
+_MAX_OFFICE_BYTES = 100 * 1024 * 1024      # OOXML / OLE2：100MB
+_MAX_PDF_BYTES = 100 * 1024 * 1024         # PDF：100MB（手册/说明书常 10–50MB）
 _MAX_RAW_BYTES = 128 * 1024 * 1024         # RAW：128MB（单张 20–60MB，留余量；仅存储不抽取）
 
 # 抽取结果上限（字符）：足够覆盖常规文档正文，防 TEXT 列膨胀
@@ -97,8 +99,8 @@ _GARBLED_PUA_RATIO = 0.05
 # --- PDF 扫描件判定与 OCR ------------------------------------------------------
 #: 文本层字符数低于「页数 × 此值」⇒ 视为扫描件，转渲染 + OCR
 _PDF_TEXT_MIN_PER_PAGE = 20
-#: 扫描件 PDF 只 OCR **前 N 页**（每页 ≈2–3s）。
-#: ⭐ **D28/P2 起可配**：真源 = 注册表 `ocr.pdf_max_pages`（钳制 5–200），
+#: 扫描件 PDF 页数上限：**0 = 全部页（默认）**；>0 = 只 OCR **前 N 页**（每页 ≈2–3s）。
+#: ⭐ **D28/P2 起可配**：真源 = 注册表 `ocr.pdf_max_pages`（钳制 0–200，0 = 全部页），
 #: 经 `ExtractOptions.ocr` 传进来（`_pdf_ocr_text` 是同步函数、拿不到 DB）；
 #: 本常量只是**无 options 时**（CLI / 单测）的回落值。
 _PDF_OCR_MAX_PAGES = image.DEFAULT_PDF_OCR_MAX_PAGES
@@ -118,9 +120,9 @@ def _input_limit(ext: str) -> int:
     | 类型 | 上限 | 依据 |
     |---|---|---|
     | 图片（含 HEIC/TIFF） | `image.OCR_MAX_INPUT_BYTES` | 手机原图常在 3–15MB；且**必须 ≥ 上传上限**，否则「已合法上传的图片搜不到内容」 |
-    | PDF | 64MB | 说明书/手册普遍 10–50MB |
-    | Office（新老） | 32MB | 带图表的文档可达十几 MB |
-    | 纯文本 | 8MB | 文本文件天然小，放宽无收益 |
+    | PDF | 100MB | 说明书/手册普遍 10–50MB；与上传上限同值（能上传就能抽取） |
+    | Office（新老） | 100MB | 与上传上限同值（避免 65–100MB 文档静默跳过） |
+    | 纯文本 | 100MB | 与上传上限同值（产出另受 `_MAX_TEXT_CHARS` 截断） |
     | RAW | 128MB | 仅存储不抽取（护栏只用于「别把巨物读进内存」，此处实际不读） |
     """
     if ext in image.IMAGE_EXTS:
@@ -352,9 +354,10 @@ def _pdf_text(
     ``options`` 里的 ``layout`` / ``transcribe`` 只作用于**降级后的 OCR 分支**
     （有文本层时直接返回）。
 
-    ⚠️ 页数上限 `_PDF_OCR_MAX_PAGES`（30）：每页 OCR ≈ 2–3s，不设限会让一个几百页的
-    扫描件把 worker 占住十几分钟。⚠️ **开了 VLM 转写后成本量级会变**（难页 5–25s/页）
-    ⇒ 30 页全难时可达 10 分钟以上，配置界面必须如实提示。
+    ⚠️ 页数上限 `ocr.pdf_max_pages`（**默认 0 = 全部页**，2026-12-17 起；此前固定 30 页）：
+    填 N 时只 OCR 前 N 页（每页 OCR ≈ 2–3s），不设限会让一个几百页的扫描件把 worker 占住
+    十几分钟。⚠️ **开了 VLM 转写后成本量级会变**（难页 5–25s/页）⇒ 页数多且全难时可达
+    数十分钟，配置界面必须如实提示。
     """
     text = _pdf_text_layer(data)
     if text:
@@ -378,6 +381,17 @@ def _pdf_text(
     return _pdf_ocr_text(data, options, sink=sink, trace=trace, geom=geom) or text
 
 
+def _ocr_page_count(total_pages: int, max_pages: int) -> int:
+    """扫描件 PDF 本次要 OCR 的页数：``max_pages <= 0`` ⇒ **全部页**（默认）；否则取 min(总页数, 上限)。
+
+    ⚠️ 单独抽成纯函数：`0 = 全部页` 的语义（2026-12-17 默认改全部页）要有直接单测钉住，
+    不能只靠 `_pdf_ocr_text` 里那一行 `if`（改错成 `min(0, n)=0` 会让扫描件整篇无内容）。
+    """
+    if max_pages <= 0:
+        return total_pages
+    return min(total_pages, max_pages)
+
+
 def _pdf_ocr_text(
     data: bytes,
     options: options_mod.ExtractOptions,
@@ -398,8 +412,9 @@ def _pdf_ocr_text(
     parts: list[tuple[int, str]] = []
     #: 页数上限（**D28/P2 起可配**）：走 `ExtractOptions.ocr`；无 options（CLI / 单测）⇒ 回落常量。
     #: ⚠️ `_pdf_ocr_text` 是**同步函数**、拿不到 DB ⇒ 只能靠上层解析好再传进来。
+    #: ⚠️ **0（或负数，防御）= 全部页**（2026-12-17 默认改全部页，此前固定前 30 页）。
     _max_pages = options.ocr.pdf_max_pages if options.ocr is not None else _PDF_OCR_MAX_PAGES
-    n = min(len(doc), _max_pages)
+    n = _ocr_page_count(len(doc), _max_pages)
     if len(doc) > n:
         logger.info("扫描件共 %d 页，按上限只 OCR 前 %d 页", len(doc), n)
         # ⭐ 降级上报：**超出的页会被静默丢弃**（内容缺失是用户最需要知道的），必须留痕。

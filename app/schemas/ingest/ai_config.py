@@ -431,7 +431,7 @@ class OcrConfigOut(BaseModel):
 
     #: 空闲超过它即卸载 OCR 引擎（**0 = 从不卸载**）；下次用自动重建
     idle_unload_seconds: float
-    #: 扫描件 PDF **只 OCR 前 N 页**；超出的页没有内容，但会在降级说明里如实写明
+    #: 扫描件 PDF 页数上限：**0 = 全部页（默认）**；>0 = 只 OCR 前 N 页（超出页无内容，但降级说明会写明）
     pdf_max_pages: int
     sources: dict[str, str]
     db_overridden: list[str]

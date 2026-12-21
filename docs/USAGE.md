@@ -1,8 +1,11 @@
 # 使用示例（Usage Examples）
 
 > 面向**开发与联调**：本文档给出 sunshinerose REST API 的实战调用示例与业务全链路演练。
-> 完整的接口清单见 `README.md`「API 总览」；字段级细节以 Swagger `/docs`（非 production 环境）为准。
+> 完整的接口清单以运行实例的 Swagger `/docs` 与 `/openapi.json` 为准（`/docs` 仅非 production 环境开放）。
 > 所有写接口需携带 `Authorization: Bearer <token>`；权限受 `users.permissions` 权限码控制（去角色化）。
+>
+> 本文示例覆盖：认证、往来单位与物资、供货/采购合同、资金匹配、追溯、权限、附件。
+> 仓库管理、调试管理、实物码、物资 BOM、资料库清洗与 MCP 知识库等接口请直接在运行实例的 `/docs` 中查看。
 
 ---
 
@@ -179,8 +182,8 @@ curl -s -X POST http://127.0.0.1:8000/supply-contracts/1/shipments \
   }'
 ```
 
-> 🔗 **联动**：若传 `purchase_item_id`（对应某采购明细），后端会**联动创建采购下单 + 供需匹配**，
-> 并可用 `expected_date` 指定联动采购单预计到货日期。
+> 🔗 **联动**：若传 `purchase_item_id`（对应某采购明细），后端会**联动创建采购下单**
+> （写入 `PurchaseOrder.supply_shipment_id`），并可用 `expected_date` 指定联动采购单预计到货日期。
 
 ### 3.5 到货（SA- 单号；须关联下单单号）
 
@@ -321,23 +324,14 @@ curl -s "http://127.0.0.1:8000/purchase-contracts/candidate-items?material_id=1&
 
 ---
 
-## 5. 匹配、追溯与看板
+## 5. 下单联动、资金匹配、追溯与看板
 
-### 5.1 供需匹配（供货明细 ↔ 采购明细）
+### 5.1 供货下单 → 采购下单联动
 
-```bash
-curl -s -X POST http://127.0.0.1:8000/matches \
-  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{
-    "supply_item_id": 1,
-    "purchase_item_id": 1,
-    "qty": 10,
-    "remark": "首单匹配"
-  }'
-```
+供货下单时传入 `purchase_item_id`（对应某采购合同的明细），后端会联动创建采购下单（`PurchaseOrder.supply_shipment_id`）；
+采购到货（`POST /purchase-contracts/{cid}/arrivals`）会**同事务反推**对应的供货到货，不需要再单独维护匹配数据。
 
-> 母项批量：`POST /matches/batch` 一次提交 1 供货下单项 + N 采购下单项，生成 N 条匹配。
-> 未匹配清单：`GET /matches/unmatched`（供货下单项 + 手工采购下单，未匹配量 > 0）。
+> 旧的供需匹配表、`/matches` 端点与前端页签已被删除（2026-11-11）；现行业务链路是「下单联动 + 采购到货反推供货到货」。
 
 ### 5.2 资金匹配（收款冲付款）
 
@@ -456,7 +450,7 @@ curl -s "http://127.0.0.1:8000/uploads/attachments/library/1/xxx.pdf?token=$TOKE
 
 1. `POST /auth/login` 获取 JWT；
 2. 后续请求携带 `Authorization: Bearer <token>`；
-3. 按本文档 / README 接口表调用 JSON API。
+3. 按本文档与运行实例的 Swagger `/docs` 调用 JSON API。
 
 已做的对接预留：
 
@@ -478,9 +472,10 @@ python -m app.seed
 # 额外注入演示主数据（客户/供应商/物资）+ 业务全链路（合同/下单/匹配/收付款）—— 轻量档
 python -m app.seed --demo-light
 
-# 灌入 dev 库现状快照（fixtures/demo_snapshot/，2026-10-22 起）
-# 源码树与容器内都可跑（2026-10-24 起快照已随镜像分发）：
-#   docker exec <容器名> python -m app.seed --demo
+# 灌入 dev 库现状快照（fixtures/demo_snapshot/，私有/开发环境用）
+# ⚠️ `fixtures/` 只存在于开发仓与私有镜像：公开仓库、公开镜像不含该目录，
+#    公开环境请用上面的 `--demo-light`；私有镜像内可执行：
+#      docker exec <容器名> python -m app.seed --demo
 python -m app.seed --demo
 
 # 数据库 schema 漂移时：彻底重建（开发/演示库，正式库慎用！）

@@ -536,6 +536,29 @@ function uniq(arr){
   return out;
 }
 
+/* 上传批次号（2026-12-17，D26 补漏）：**一次用户动作生成一次**，同一动作的多个上传请求共用。
+ * 后端 `POST /attachments?batch_id=…` 优先采用调用方传入值（缺省才新生成）⇒ 标题栏
+ * 「已处理 a / 需处理 b」才能按「这次提交的几个文件」显示，而不是逐文件各成一批（分母恒 1）。
+ * 优先 crypto.randomUUID（安全上下文：https / localhost）；不可用时退回 getRandomValues / Math.random 拼 v4。 */
+function newBatchId(){
+  try{
+    if(global.crypto && typeof global.crypto.randomUUID === "function") return global.crypto.randomUUID();
+  }catch(e){ /* 非安全上下文可能不可用 ⇒ 走兜底 */ }
+  const hex = "0123456789abcdef";
+  let s = "";
+  try{
+    if(global.crypto && global.crypto.getRandomValues){
+      const b = new Uint8Array(16); global.crypto.getRandomValues(b);
+      for(let i = 0; i < 16; i++) s += hex[(b[i] >> 4) & 15] + hex[b[i] & 15];
+    }
+  }catch(e){ s = ""; }
+  if(s.length !== 32){
+    s = "";
+    for(let i = 0; i < 32; i++) s += hex[Math.floor(Math.random() * 16)];
+  }
+  return s.slice(0,8) + "-" + s.slice(8,12) + "-4" + s.slice(13,16) + "-a" + s.slice(17,20) + "-" + s.slice(20,32);
+}
+
 /* ---------- 表单字段校验（公共，2026-10）----------
  *
  * 存在的原因：`<input type="date">` 里输入非法内容（2026/13/45、20260230…）时，
@@ -1568,6 +1591,7 @@ function ovMountAll(){
   global.hideHoverCard = hideHoverCard;
   global.bindEntityCombo = bindEntityCombo;
   global.uniq = uniq;
+  global.newBatchId = newBatchId;   // 上传批次号（一次用户动作一个；见函数注释）
   global.exportXlsx = exportXlsx;
   global.syncTabCurrent = syncTabCurrent;
   global.openModal = openModal;

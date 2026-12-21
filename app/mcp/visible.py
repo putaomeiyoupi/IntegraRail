@@ -255,6 +255,11 @@ class ChunkHit:
     block_type: Optional[str] = None
     #: 是否表格块；与 `block_type == "table"` **同批写入、必然一致**。
     is_table: Optional[bool] = None
+    #: 来源页码（1 基）—— `F5b` 几何映射写入 `meta_json.page`，此处由
+    #: `chunk.parse_geom_meta` 派生（与 bbox 同一唯一解析处）。
+    #: ⚠️ ``None`` = **没有可信页码**（老块 / 文本层或 Office / 表格结构化或 VLM 转写替换过
+    #: 文本 / 对齐判据不满足）—— 不得回落成 1（"宁可缺席不可猜错"，同 block_type=None 纪律）。
+    page: Optional[int] = None
 
     @property
     def score(self) -> Optional[float]:
@@ -463,6 +468,9 @@ async def search_clean_chunks(
         # ⚠️ 刻意**显式**赋两个关键字参数，不用 `*parse_block_meta(...)` 解包：
         #    解包会与 dataclass 的**字段顺序**耦合，日后调序即静默错位。
         b_type, b_table = chunk_mod.parse_block_meta(row[0].meta_json)
+        # 页码（F5b）：与块类型同性质 —— 从 meta_json 派生、走唯一解析处；
+        # 无可信坐标时 parse_geom_meta 返回 (None, None) ⇒ page=None（不猜）。
+        _bbox, page = chunk_mod.parse_geom_meta(row[0].meta_json)
         pool.append(
             ChunkHit(
                 attachment_id=att.id,
@@ -473,6 +481,7 @@ async def search_clean_chunks(
                 match=mode,
                 block_type=b_type,
                 is_table=b_table,
+                page=page,
             )
         )
         if len(pool) >= recall_target:

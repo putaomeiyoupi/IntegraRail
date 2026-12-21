@@ -152,9 +152,11 @@ async function onArrivalAttAdd(input){
   if(!files.length) return;
   const zone=$("#att_add_zone"); if(zone) zone.textContent=`正在上传 ${files.length} 个文件…`;
   try{
+    // 一次选多个文件 = 一个批次（2026-12-17）：逐文件请求共用批号，标题栏才能按批显示 a/b
+    const batchId = global.newBatchId();
     for(const f of files){
       const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
-      await apiFile(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}&category=${cat}`, f, "files");
+      await apiFile(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}&category=${cat}&batch_id=${encodeURIComponent(batchId)}`, f, "files");
     }
     window._arrivalAtts = await api(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}`);
     input.value="";

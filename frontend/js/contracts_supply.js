@@ -2025,19 +2025,24 @@ async function submitShipment(id, kind){
     const attRe = /\.(png|jpe?g|gif|webp|bmp|tiff?|heic|heif|avif|cr2|cr3|nef|arw|dng|raf|orf|rw2|pef|sr2|raw|pdf)$/i;
     if (pendingFiles.length > 20) { $("#s_err").textContent = "单次最多上传 20 个附件"; return; }
     let totalSize = 0;
+    // 大小上限真源 = 后端 `config.MAX_UPLOAD_BYTES` / `MAX_UPLOAD_TOTAL_BYTES`，经 `/ui-config.js`
+    // 注入（2026-12-17：此前这里硬编码 64MB/256MB，后端放宽到 100MB 后会把合法文件误拦）。
+    const _cfg = window.__SSR_CONFIG__ || {};
+    const maxOne = Number(_cfg.maxUploadBytes) || 100 * 1024 * 1024;
+    const maxTotal = Number(_cfg.maxUploadTotalBytes) || 256 * 1024 * 1024;
     for (const f of pendingFiles) {
       if (!attRe.test(f.name || "")) {
         $("#s_err").textContent = `附件类型不允许：${f.name || "未命名"}（供货到货仅支持图片/PDF）`;
         return;
       }
-      if ((f.size || 0) > 64 * 1024 * 1024) {
-        $("#s_err").textContent = `附件过大：${f.name}（单个附件不得超过 64MB）`;
+      if ((f.size || 0) > maxOne) {
+        $("#s_err").textContent = `附件过大：${f.name}（单个附件不得超过 ${Math.round(maxOne / 1048576)}MB）`;
         return;
       }
       totalSize += (f.size || 0);
     }
-    if (totalSize > 256 * 1024 * 1024) {
-      $("#s_err").textContent = "单次上传附件总大小不得超过 256MB";
+    if (totalSize > maxTotal) {
+      $("#s_err").textContent = `单次上传附件总大小不得超过 ${Math.round(maxTotal / 1048576)}MB`;
       return;
     }
   }

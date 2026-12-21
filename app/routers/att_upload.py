@@ -1,5 +1,6 @@
 """/attachments · 上传（R-0338：从 attachments.py 按域拆出）。"""
 import logging
+import re
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -40,6 +41,33 @@ router = APIRouter(prefix="/attachments", tags=["附件"])
 # 审计 P4-8 / D25：上传失败回滚的留痕（与拆分前同名、同口径）。
 logger = logging.getLogger(__name__)
 
+#: 调用方可传入的批次号格式：8–64 位字母/数字/连字符/下划线（UUID 合规）。
+#: ⚠️ 只用于「标题栏进度按批聚合」，**不授予任何权限**（读侧仍叠 `created_by` 过滤）。
+_BATCH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _resolve_batch_id(raw: Optional[str]) -> str:
+    """解析本次上传的批次号：调用方传入优先，缺省服务端生成。
+
+    为什么需要调用方传入（2026-12-17，D26 补漏）：资料库上传页是**逐文件发请求**
+    （`library_upload.js::go()` 的 for-await 循环），若批号在**每个请求内**生成，
+    一次选 N 个文件就会变成 N 个各含 1 条任务的「批」⇒ 标题栏「已处理 a / 需处理 b」
+    的分母恒为 1（且 `latest` 取最后上传的那个，worker 又是 FIFO ⇒ 全程停在 0/1）。
+    ⇒ 批号必须由**前端在一次用户动作开始时生成一次**、随每个上传请求传进来
+    （`newBatchId()`，见 `frontend/js/common.js`）。缺省仍生成新批号 ⇒ 单文件上传与旧客户端不受影响。
+    """
+    if raw is None:
+        return ingest_worker.new_batch_id()
+    v = raw.strip()
+    if not v:
+        return ingest_worker.new_batch_id()
+    if not _BATCH_ID_RE.match(v):
+        raise HTTPException(
+            status_code=400,
+            detail="batch_id 格式错误：需为 8–64 位字母、数字、连字符或下划线",
+        )
+    return v
+
 
 @router.post(
     "",
@@ -57,6 +85,13 @@ async def upload_attachments(
     tags: Optional[str] = Query(default=None),
     title: Optional[str] = Query(default=None, max_length=200, description="资料标题（仅资料库桶生效；缺省用原始文件名展示）"),
     description: Optional[str] = Query(default=None, description="资料描述（仅资料库桶生效）"),
+    batch_id: Optional[str] = Query(
+        default=None,
+        description=(
+            "本次上传所属批次号（一次用户动作一个，由前端 newBatchId() 生成；"
+            "逐文件上传时同一批共用它，标题栏进度才能按批显示 a/b）。缺省由服务端生成"
+        ),
+    ),
     files: List[UploadFile] = File(...),
     current_user: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -86,6 +121,9 @@ async def upload_attachments(
             status_code=400,
             detail=f"单次最多上传 {MAX_UPLOAD_FILES} 个文件（本次 {len(files)} 个）",
         )
+    # 批号：调用方传入优先（一次用户动作一个，逐文件上传共用），缺省服务端生成。
+    # 格式非法 ⇒ 立刻 400（不静默忽略、也不等到入队才报）。
+    _batch_id = _resolve_batch_id(batch_id)
     # ---- 目标 owner 集合（一次上传 → 多台设备）----
     targets = _parse_owner_targets(owner_id, owner_ids)
     # ⚠️ 权限**逐个**校验（不做部分成功，见 docstring）。
@@ -131,7 +169,7 @@ async def upload_attachments(
 
     # ⚠️ 2026-09-21（D25）：原先这里是 `_chunks()` 生成器（把 16 字节文件头 + 1MB 分块
     # 喂给 `save_stream` 流式落盘）。改为**内容寻址**后必须先拿到全量字节算 sha256，
-    # 故该生成器与 `save_stream` 一并移除（单文件上限 64MB ⇒ 峰值内存可控）。
+    # 故该生成器与 `save_stream` 一并移除（单文件上限 100MB ⇒ 峰值内存可控）。
 
     # D-17 业务附件自动归档：按 owner_type 取「业务附件」来源树子标签并整批预取一次。
     # - 系统级自动挂载，**不要求**调用方具备该标签的 library 写授权（业务用户可能没有
@@ -169,7 +207,7 @@ async def upload_attachments(
     try:
         for f, ext, head in prepared:
             # ---- D25（2026-09-21）：物理文件按**内容寻址**共享 ----
-            # ⚠️ 读全量到内存再算 sha256（单文件上限 64MB ⇒ 峰值可控）；边读边累计大小，
+            # ⚠️ 读全量到内存再算 sha256（单文件上限 100MB ⇒ 峰值可控）；边读边累计大小，
             #    **超限立即中断且此时尚未落盘** —— 比原流式写后再回收半成品更干净。
             buf = bytearray(head)
             while True:
@@ -181,7 +219,7 @@ async def upload_attachments(
                     raise HTTPException(
                         status_code=413,
                         # ⚠️ 文案**必须由常量派生**：2026-09-17 前此处硬编码 "10MB"，
-                        # 上限放宽到 64MB 后会对用户**误报**（说 10MB、实际能传 64MB）。
+                        # 上限先后放宽到 64MB / 100MB 后会对用户**误报**（说 10MB、实际能传 100MB）。
                         detail=(
                             "文件过大，单个附件不得超过 "
                             f"{MAX_UPLOAD_BYTES // (1024 * 1024)}MB"
@@ -272,10 +310,13 @@ async def upload_attachments(
             # ⚠️ **本端点是多文件上传**（一次请求可含 N 个文件 × M 个 owner）⇒ 这些必须属于
             #    **同一个批次**（D26）：`batch_id` 只在此处生成**一次**。若改成"每条生成一个"，
             #    标题栏分母又会退回 1。
-            batch_id = ingest_worker.new_batch_id()
+            # ⚠️ 2026-12-17：**逐文件上传**（资料库上传页）是 N 次独立请求 ⇒ 批号由前端
+            #    一次用户动作生成一次、随每个请求传入（`_resolve_batch_id`）；只在缺省时
+            #    才在此新生成。此前批号在请求内生成 ⇒ 121 个文件 = 117 个「批」、
+            #    每批 1 条 ⇒ 标题栏恒显「已处理 0 / 需处理 1」。
             db.add_all([
                 models.IngestJob(
-                    attachment_id=a.id, created_by=current_user.id, batch_id=batch_id,
+                    attachment_id=a.id, created_by=current_user.id, batch_id=_batch_id,
                 )
                 for a in enqueue_rows
             ])

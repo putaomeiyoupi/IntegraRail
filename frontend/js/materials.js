@@ -642,10 +642,11 @@ async function saveMaterial(id){
       await api(`/materials/${id}`,{method:"PATCH",body:JSON.stringify(patch)});
     }
     else{const created=await api("/materials",{method:"POST",body:JSON.stringify(body)});mid=created.id;}
-    // 上传新增附件（多文件、按类型标记 category）
+    // 上传新增附件（多文件、按类型标记 category）；本次保存 = 一个批次（2026-12-17）
+    const addBatchId = global.newBatchId();
     for(const f of (window.__mPendingAdd||[])){
       const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
-      await apiFile(`/attachments?owner_type=material&owner_id=${mid}&category=${cat}`, f, "files");
+      await apiFile(`/attachments?owner_type=material&owner_id=${mid}&category=${cat}&batch_id=${encodeURIComponent(addBatchId)}`, f, "files");
     }
     // 删除标记为移除的现有附件
     for(const aid of (window.__mPendingRemove||[])){

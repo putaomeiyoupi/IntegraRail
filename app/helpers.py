@@ -144,7 +144,7 @@ async def read_import_excel(
       1. 扩展名白名单：仅 ``.xlsx``（openpyxl 不支持 .xls，模板均导出 .xlsx）；
       2. 大小上限：按 1MB 块流式读取边读边累加，超 ``max_bytes``（默认
          ``config.MAX_UPLOAD_BYTES``，**数值以常量为准、勿在此复述** —— 该常量
-         2026-09-17 已由 10MB 放宽到 64MB，此处复述即会漂移）抛 413——zip bomb 在解压前体积即被卡住；
+         2026-09-17 已由 10MB 放宽到 64MB、2026-12-17 再放到 100MB，此处复述即会漂移）抛 413——zip bomb 在解压前体积即被卡住；
       3. ZIP 魔数：xlsx 本质是 zip，前 4 字节须为 ``PK\\x03\\x04``，防「改扩展名的
          任意文件」进入 openpyxl（解析大文件前的廉价预检）。
 

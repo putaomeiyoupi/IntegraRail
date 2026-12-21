@@ -69,10 +69,10 @@
   //
   // 取值依据：后端所有**长耗时**任务（全量重清洗 `reclean-all` 等）都只入队、不在请求里跑
   // （见 `app/routers/ingest.py::reclean_all` docstring），JSON 端点均为秒级 ⇒ 30s 足够。
-  // 上传单独放宽到 180s：单文件上限 64MB（`app/config.py::MAX_UPLOAD_BYTES`），
-  // 3 Mbps 上行约 170s，再低会误杀正常上传。
+  // 上传单独放宽到 360s：单文件上限 100MB（`app/config.py::MAX_UPLOAD_BYTES`），
+  // 3 Mbps 上行约 270s，再低会误杀正常上传（2026-12-17 随 64MB→100MB 同步上调）。
   const DEFAULT_TIMEOUT_MS = 30000;
-  const UPLOAD_TIMEOUT_MS = 180000;
+  const UPLOAD_TIMEOUT_MS = 360000;
 
   /** 把超时/取消包装成带 `status=0` 的普通 Error。
    *  - 调用方既有的 `catch(e){ toast("…" + e.message) }` 能直接拿到可读文案；
