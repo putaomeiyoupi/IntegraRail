@@ -291,7 +291,7 @@ INFO:     [startup] SSR_CAND_SCOPE = ON  (下单候选采购明细上下文校�
 
 如果这个项目帮到了你，欢迎请作者喝杯咖啡，金额随意，纯属自愿。
 
-想捐助的，可以通过 [GitHub Issues](https://github.com/putaomeiyoupi/sunshinerose/issues) 联系作者获取收款方式。捐助不是买服务，不附带任何承诺，也不影响项目的开源许可。
+想捐助的，可以通过 [GitHub Issues](https://github.com/putaomeiyoupi/IntegraRail/issues) 联系作者获取收款方式。捐助不是买服务，不附带任何承诺，也不影响项目的开源许可。
 
 ---
 

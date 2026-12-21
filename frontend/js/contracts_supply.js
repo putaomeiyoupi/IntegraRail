@@ -148,6 +148,11 @@ async function _loadSupply(rebuildShell){
   const lastPage = Pager.pages(page.total, _supPs);
   if (_supPage > lastPage) { _supPage = lastPage; return _loadSupply(rebuildShell); }
   if (rebuildShell) {
+    // 切页签竞态（2026-12-22）：showMain→switchTab("supply") 的首次请求未回时，
+    //   用户/测试可能已切到 trace / printmanage 等页签；迟到的响应不得重建 #panel 盖掉新页
+    //   （与下方「表体渲染前判 #sup_rows 是否存在」同一防守思路）。
+    const actTab = document.querySelector("#mainView .tab.active");
+    if (actTab && actTab.dataset.tab !== "supply") return;
     $("#panel").innerHTML = `<div class="card"><div class="d-flex u-row-between">
       <b>供货合同（面向甲方/客户）</b>${(!global.canPerm || global.canPerm("supply:write"))?`<button data-act="ContractSupply.newSupply" data-write>+ 新建供货合同</button>`:""}</div>
       <div class="d-flex u-g8 u-aic u-mb8">

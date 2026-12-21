@@ -681,6 +681,10 @@ async function _loadPurchase(rebuildShell){
   const lastPage = Pager.pages(page.total, _purPs);
   if (_purPage > lastPage) { _purPage = lastPage; return _loadPurchase(rebuildShell); }
   if (rebuildShell) {
+    // 切页签竞态（2026-12-22）：同 _loadSupply —— 当前 active 页签已不是采购页就丢弃，
+    //   避免迟到响应覆盖 trace / printmanage 等新页签的 #panel。
+    const actTab = document.querySelector("#mainView .tab.active");
+    if (actTab && actTab.dataset.tab !== "purchase") return;
     $("#panel").innerHTML = `<div class="card"><div class="d-flex u-row-between">
       <b>采购合同（面向供应商）</b>${(!global.canPerm || global.canPerm("purchase:write"))?`<button data-act="ContractPurchase.newPurchase" data-write>+ 新建采购合同</button>`:""}</div>
       <div class="d-flex u-g8 u-aic u-mb8">
