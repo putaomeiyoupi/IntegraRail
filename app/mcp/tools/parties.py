@@ -132,7 +132,7 @@ async def _party_search_impl(
     if ptype in ("", "supplier"):
         targets.append(("supplier", models.Supplier))
 
-    selects: list[Any] = []
+    selects = []
     total = 0
     for name, model in targets:
         conds = _q_conds(model, pattern)
@@ -145,13 +145,8 @@ async def _party_search_impl(
             ).scalar_one()
         )
 
-    # 显式 Any：mypy 2.4.1 对 union_all(*selects) 的 Unpack 展开会内部崩溃（实测）。
-    combined: Any
-    if len(selects) > 1:
-        combined = union_all(*selects)
-    else:
-        combined = selects[0]
-    pq: Any = combined.subquery()
+    combined = union_all(*selects) if len(selects) > 1 else selects[0]
+    pq = combined.subquery()
     rows = (
         await c.db.execute(
             select(pq)

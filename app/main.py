@@ -112,7 +112,7 @@ app = FastAPI(
     title="项目助手",
     description="项目助手 —— 面向系统集成商的合同与物资管理平台（C/S 架构，RESTful API，预留微信小程序对接）。"
     "管理供货合同与采购合同，并提供供需匹配与资金流向追溯。",
-    version="1.23.0",
+    version="1.23.1",
     lifespan=lifespan,
     docs_url="/docs" if DOCS_ENABLED else None,
     redoc_url="/redoc" if DOCS_ENABLED else None,
@@ -296,7 +296,7 @@ async def healthz():
             "worker_in_process": health["in_process"],
         },
         "system": "项目助手",
-        "version": "1.23.0",
+        "version": "1.23.1",
     }
 
 

@@ -1494,6 +1494,10 @@ input.um-sw[disabled]{cursor:not-allowed;opacity:.5}
    ⚠️ `.um-head` 不许换行：窄面板里一旦换行，同样是在制造跳变。 */
 .um-head{flex-wrap:nowrap}
 .um-headnote{flex:0 1 auto;min-width:0;max-width:360px;font-size:var(--fs-sm);color:var(--muted-2);
+             /* 🔎 2026-12-22：显式固定行高/高度 —— 提示槽内容随账号/模板有无与长短变化，
+                含 emoji（🔒/⚠️）时各平台字体回退的行盒高度可能差 1px，进而把下方准入表顶动；
+                固定 20px 后「提示有无/长短」在任何字体下都不影响头部行高（e2e 查单行 + h≤26）。 */
+             line-height:20px;height:20px;
              white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .um-headnote.warn{color:var(--bad-ink)}
 
