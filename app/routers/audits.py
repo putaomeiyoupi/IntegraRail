@@ -9,6 +9,8 @@
   建号/改权/重置密码/签发 MCP 令牌/删号 全程留痕）
 - GET /audits/mcp-search  MCP 检索/取内容审计（mcp_search_audit，`R-0041`，2026-09-23；
   五个「读内容」工具全程留痕：谁在什么时候查了什么、命中多少、是否走了明文）
+- GET /audits/mcp-read  MCP 业务只读工具审计（mcp_read_audit，2026-12-22 · PLAN WP2；
+  业务只读工具每次调用落一行：谁、何时、哪个工具、参数摘要、目标 id、结果、耗时）
 - GET /audits/commissioning-stages  调试阶段变更审计（commissioning_stage_audit，
   `R-0161` §12.10.3 读法甲，2026-09-30；建/改/排序/前置/停用/删/跳阶段/重开 全程留痕）
 
@@ -52,6 +54,9 @@ _VALID_USER_ADMIN_ACTION = (
 # 抄一份的后果是静默漂移 —— 模型加了新工具、端点仍按旧名单挡 400（而 DB 的
 # CheckConstraint 是跟着真源走的，于是「能写进去却查不出来」）。
 _VALID_MCP_TOOL = models.MCP_AUDIT_TOOLS
+# MCP 业务只读审计的白名单也**直接引用模型侧唯一真源**（理由同上）。
+_VALID_MCP_READ_TOOL = models.MCP_READ_AUDIT_TOOLS
+_VALID_MCP_READ_OUTCOME = models.MCP_READ_AUDIT_OUTCOMES
 
 
 def _admin_only(current_user: models.User) -> None:
@@ -380,6 +385,70 @@ async def list_mcp_search_audits(
     limit, offset = _page_clause(page, size)
     rows = (await db.execute(stmt.limit(limit).offset(offset))).scalars().all()
     rets = [schemas.McpSearchAuditRead.model_validate(r) for r in rows]
+    await _fill_user_names(db, rets, "actor_id", "actor_name")
+    return rets
+
+
+@router.get(
+    "/mcp-read",
+    response_model=list[schemas.McpReadAuditRead],
+    summary="MCP 业务只读工具审计（仅管理员）",
+)
+async def list_mcp_read_audits(
+    tool: Optional[str] = None,
+    actor_id: Optional[int] = None,
+    actor_username: Optional[str] = None,
+    outcome: Optional[str] = None,
+    page: int = 1,
+    size: int = 50,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """MCP 业务只读工具调用留痕（`mcp_read_audit`，PLAN WP2 / 设计 §6）。
+
+    覆盖业务只读工具（当前登记 `contract_list` / `contract_get`，随 WP5–WP7 扩展；
+    工具白名单唯一真源 = `models.MCP_READ_AUDIT_TOOLS`）。
+
+    - 过滤：``tool``（非法值 400）/ ``actor_id`` / ``actor_username``（包含匹配，
+      走 users 表的**现行**用户名，LIKE 元字符已转义）/ ``outcome``
+      （``ok`` / ``denied`` / ``error``；``denied`` 仅指已通过令牌鉴权后被权限码 /
+      行级 ACL / 参数校验拒绝；鉴权失败不写本表），可组合；
+    - 返回按 ``id DESC`` 排序，`actor_name` 批量回填（不落库）；
+    - 分页口径与其余审计端点一致（size≤100，page 从 1 起）；
+    - 📌 只记参数摘要与计数，**不记返回内容**；业务工具不做脱敏（无 `include_plaintext` 列）。
+    """
+    _admin_only(current_user)
+    if tool and tool not in _VALID_MCP_READ_TOOL:
+        raise HTTPException(
+            status_code=400,
+            detail="tool 仅支持 " + " / ".join(_VALID_MCP_READ_TOOL),
+        )
+    if outcome and outcome not in _VALID_MCP_READ_OUTCOME:
+        raise HTTPException(
+            status_code=400,
+            detail="outcome 仅支持 " + " / ".join(_VALID_MCP_READ_OUTCOME),
+        )
+    stmt = select(models.McpReadAudit).order_by(models.McpReadAudit.id.desc())
+    if tool:
+        stmt = stmt.where(models.McpReadAudit.tool == tool)
+    if actor_id is not None:
+        stmt = stmt.where(models.McpReadAudit.actor_id == actor_id)
+    if actor_username and actor_username.strip():
+        # 转义 LIKE 元字符（同 mcp-search / user-admin 端点）
+        q = (
+            actor_username.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        stmt = stmt.join(
+            models.User, models.McpReadAudit.actor_id == models.User.id
+        ).where(models.User.username.ilike(f"%{q}%", escape="\\"))
+    if outcome:
+        stmt = stmt.where(models.McpReadAudit.outcome == outcome)
+    limit, offset = _page_clause(page, size)
+    rows = (await db.execute(stmt.limit(limit).offset(offset))).scalars().all()
+    rets = [schemas.McpReadAuditRead.model_validate(r) for r in rows]
     await _fill_user_names(db, rets, "actor_id", "actor_name")
     return rets
 

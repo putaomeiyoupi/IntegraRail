@@ -274,6 +274,11 @@ _RESET_TABLES: tuple = (
     # MCP 检索审计（R-0041，迁移 0061）：actor_id FK→users（默认 RESTRICT），
     # 须在 users 之前清空；审计行跨次累积 ⇒ 必须清（与既有 5 张审计表同策略）。
     "mcp_search_audit",
+    # MCP 业务只读工具审计（2026-12-22，迁移 0041）：actor_id FK→users（默认 RESTRICT），
+    # 须在 users 之前清空。⚠️ 与 mcp_search_audit 同策略放 **_RESET_TABLES**（不是 _PRESERVED）：
+    # 它的出边 FK 指向 users（在清库清单内），放保留表会被 TRUNCATE ... CASCADE 连带清空，
+    # 且 test_preserved_tables_have_no_outbound_fk_into_reset_list 直接判红。
+    "mcp_read_audit",
     # 套装（BOM）变更留痕（P1 / B2，2026-11-10）：actor_id FK→users（RESTRICT 语义同审计表）
     # ⇒ **必须排在 users 之前**；它同时 FK→materials / material_boms（两者在 users 之后，
     # 天然满足「子先于父」）。属业务运行数据（不是纯配置），reset 必须清。

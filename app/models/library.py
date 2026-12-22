@@ -144,19 +144,20 @@ class LibraryTag(Base):
         # flush 时已知，无回读路径，方言安全；clock 偏差在应用/DB 同机部署形态下可忽略。
         onupdate=lambda: datetime.now(timezone.utc),
     )
-    # ⚠️ lazy="noload"（2026-09-10，评审 §3.2 B1 的根因收口）：本集合**全仓无读用点**
-    #   （已核：无任何 `tag.attachments` 访问；标签下的文件数走 `AttachmentTag` GROUP BY
-    #   聚合，见 routers/library_tags.py `_tree_view`）。此前与 `Attachment.tags` 构成
-    #   **双向 lazy="selectin"**：任何 `select(LibraryTag)` 都会额外触发一条
-    #   JOIN attachment_tags 的全量查询（含未请求的关联行）。
-    #   ACL 装载器（library_perm.py）曾用调用点 noload 打了单人补丁，此处从**模型层**
-    #   一次性关掉，使所有装载点（library_tags / attachments / mcp / system_trees /
-    #   archive_tags / library_acl）都受益，也防止将来新增装载点重犯。
+    # ⚠️ lazy="raise"（2026-09-10 定 `lazy="noload"`；2026-12-22 SQLAlchemy 2.1 弃用 noload
+    #   ——「返回 None 产生错误结果」，改 `lazy="raise"` 显式禁止加载/访问）：
+    #   本集合**全仓无读用点**（已核：无任何 `tag.attachments` 访问；标签下的文件数走
+    #   `AttachmentTag` GROUP BY 聚合，见 routers/library_tags.py `_tree_view`）。
+    #   此前与 `Attachment.tags` 构成**双向 lazy="selectin"**：任何 `select(LibraryTag)`
+    #   都会额外触发一条 JOIN attachment_tags 的全量查询（含未请求的关联行）。
+    #   `lazy="raise"` 从**模型层**一次性关掉（不加载；若误访问直接抛 InvalidRequestError），
+    #   使所有装载点（library_tags / attachments / mcp / system_trees / archive_tags /
+    #   library_acl）都受益，也防止将来新增装载点重犯。
     #   需要按标签取文件时请显式 JOIN AttachmentTag，勿改回 selectin。
     attachments: Mapped[list["Attachment"]] = relationship(
         secondary="attachment_tags",
         back_populates="tags",
-        lazy="noload",
+        lazy="raise",
     )
     __table_args__ = (
         UniqueConstraint("parent_id", "name", name="uq_library_tags_parent_name"),

@@ -62,7 +62,10 @@ from .warehouse import (
 )
 # 往来单位地址簿（0108 / 2026-11-06）：客户/供应商多地址，供货下单与移交的目标来源
 from .party_address import PartyAddress
-from .mcp_audit import MCP_AUDIT_TOOLS, McpSearchAudit
+from .mcp_audit import (
+    MCP_AUDIT_TOOLS, MCP_READ_AUDIT_OUTCOMES, MCP_READ_AUDIT_TOOLS,
+    McpReadAudit, McpSearchAudit,
+)
 # 应用级配置（key-value 通用表）：DB 配置 > 环境变量 > 内置默认，见 docs/embedding-service-setup.md §5.3
 from .settings import AppSetting
 

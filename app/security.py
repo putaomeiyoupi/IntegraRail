@@ -176,21 +176,28 @@ def create_media_token(
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
+#: MCP 只读服务令牌的合法 scope 集合（单一真源：签发校验 / MCP 鉴权 / deps 拒绝名单共用）。
+#: - ``mcp_kb:read``：仅资料库 kb_* 工具（既有令牌与默认签发值，**不变**）；
+#: - ``mcp:read``：资料库 + 业务域只读工具（须显式签发，不静默扩权）。
+MCP_TOKEN_SCOPES: tuple[str, ...] = ("mcp_kb:read", "mcp:read")
+MCP_TOKEN_DEFAULT_SCOPE = "mcp_kb:read"
+
+
 def create_mcp_token(
     subject: str | int,
     mcp_token_version: int = 0,
     expires_days: int | None = None,
+    scope: str = MCP_TOKEN_DEFAULT_SCOPE,
 ) -> str:
-    """签发 MCP 只读服务令牌（D-20：外部 Agent 检索资料库用）。
+    """签发 MCP 只读服务令牌（D-20：外部 Agent 调用 MCP server）。
 
-    与主令牌/媒体令牌三族并存的第三种 scope：
-      - ``scope="mcp_kb:read"``：仅被 MCP server（app/mcp/auth.py）接受，指向真实账号；
-      - 主/媒体令牌鉴权依赖均拒绝该 scope，业务 API 与媒体通道对它关门——令牌不可跨用。
-        ⚠️ 两道门机制不同，勿混为一谈：``get_current_user`` 用**黑名单式显式分支**
-        （media 403 / mcp_kb:read 403）；``get_user_bearer_or_query`` 用**scope 白名单**
-        （``not in (None, "media")`` 即 401，见 app/deps.py）。白名单是为了让**将来新增的
-        第四族 scope 默认被媒体通道拒绝**，避免重演 P0-1（评审 §3.8 H1）那类版本号偏移
-        导致的越权下载。回归守卫 tests/api/test_mcp_media_channel.py；
+    与主令牌/媒体令牌三族并存的第三种 scope（取值见 ``MCP_TOKEN_SCOPES``）：
+      - ``scope="mcp_kb:read"``（默认）：仅可调 `kb_*` 资料库工具；
+      - ``scope="mcp:read"``（须显式传入）：可调 `kb_*` + 业务域只读工具；
+      - 两族 scope 都只被 MCP server（app/mcp/auth.py）接受，指向真实账号；主/媒体令牌
+        鉴权依赖均拒绝（``get_current_user`` 显式分支 403；``get_user_bearer_or_query``
+        白名单 ``not in (None, "media")`` 即 401），令牌不可跨用。
+        回归守卫 tests/api/test_mcp_media_channel.py + test_mcp_scope_matrix.py；
       - ``sub`` / ``ver`` 用 **users.mcp_token_version**（迁移 0036，独立版本号）——
         签发/重置 MCP 只 +1 该列，不影响主/媒体令牌（不误踢登录会话）；
         改密/重置密码时该列与 token_version 同时 +1（安全联动，旧 MCP 令牌作废）。
@@ -199,6 +206,8 @@ def create_mcp_token(
     无法事后延长——「续期」= 重置令牌（mcp_token_version+1 全废后重签），
     见 docs/mcp_kb_design.md §4.1.1。
     """
+    if scope not in MCP_TOKEN_SCOPES:
+        raise ValueError(f"非法 MCP 令牌 scope：{scope!r}（只允许 {MCP_TOKEN_SCOPES}）")
     expire = datetime.now(timezone.utc) + timedelta(
         days=expires_days or settings.mcp_token_expire_days
     )
@@ -206,7 +215,7 @@ def create_mcp_token(
         "sub": str(subject),
         "ver": int(mcp_token_version or 0),
         "exp": expire,
-        "scope": "mcp_kb:read",
+        "scope": scope,
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 

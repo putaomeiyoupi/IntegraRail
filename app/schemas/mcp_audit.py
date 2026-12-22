@@ -28,3 +28,22 @@ class McpSearchAuditRead(ORMModel):
     actor_id: int
     actor_name: Optional[str] = None  # 操作人 username（audits router 回填，仅展示不落库）
     created_at: Optional[datetime] = None
+
+
+class McpReadAuditRead(ORMModel):
+    """MCP 业务只读工具审计（审计查询中心 → MCP 业务只读，仅管理员；2026-12-22）。
+
+    与 `McpSearchAuditRead` 同构：落库字段 + 仅展示用的 `actor_name`（router 回填，不落库）。
+    ⚠️ 无 `include_plaintext` —— 业务工具不做脱敏（设计 §6）。
+    """
+
+    id: int
+    tool: str
+    params: Optional[str] = None
+    target_id: Optional[int] = None
+    hit_count: Optional[int] = None
+    outcome: str
+    duration_ms: int
+    actor_id: int
+    actor_name: Optional[str] = None  # 操作人 username（audits router 回填，仅展示不落库）
+    created_at: Optional[datetime] = None

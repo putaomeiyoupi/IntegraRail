@@ -1,10 +1,10 @@
 (function (global) {
   'use strict';
-let _audit = { tab:"perm", page:1, ct:"", act:"", ownerType:"", cform:"supply", cid:0, ntKey:"", uaAct:"", uaQ:"", uaGrant:false, maTool:"", maActor:"", maPlain:"", sgAct:"", sgActor:"", sgStage:"", box:"#um_audit" };
+let _audit = { tab:"perm", page:1, ct:"", act:"", ownerType:"", cform:"supply", cid:0, ntKey:"", uaAct:"", uaQ:"", uaGrant:false, maTool:"", maActor:"", maPlain:"", mrTool:"", mrOutcome:"", mrActor:"", sgAct:"", sgActor:"", sgStage:"", box:"#um_audit" };
 const AUDIT_TABS = [
   ["perm","权限变更"],["rounding","舍入补差"],["printlog","打印日志"],
   ["pricing","计价申请"],["qtyadj","数量调整"],["taxadj","税率调整"],["ntpl","编号规则"],
-  ["usradmin","用户管理"],["mcpaudit","MCP检索"],["stgaudit","调试阶段"],["archive","归档设置"],
+  ["usradmin","用户管理"],["mcpaudit","MCP检索"],["mcpread","MCP数据读取"],["stgaudit","调试阶段"],["archive","归档设置"],
 ];
 function _ctName(t){ return t==="purchase"?"采购":"供货"; }
 function _dt(s){ return global.fmtDt(s,true)||"—"; }
@@ -49,6 +49,7 @@ async function renderAuditCenter(sel){
   if(tab==="ntpl")return renderAuditNtpl();
   if(tab==="usradmin")return renderAuditUsrAdmin();
   if(tab==="mcpaudit")return renderAuditMcpSearch();
+  if(tab==="mcpread")return renderAuditMcpRead();
   if(tab==="stgaudit")return renderAuditStageAudit();
   if(tab==="archive")return renderAuditArchive();
 }
@@ -413,6 +414,59 @@ async function renderAuditMcpSearch(){
   box.innerHTML=head+body+_auditBar(rows.length===20);
 }
 
+/* ⑧b MCP 业务只读工具审计（mcp_read_audit，2026-12-22 · PLAN WP2/WP8）
+ * 12 个业务只读工具每次调用落一行：谁、何时、哪个工具、参数摘要、目标 id、命中数、结果、耗时。
+ * ⚠️ 只记参数与计数，**不记返回内容**；业务字段不做脱敏（无「明文」列，kb_* 仍看「MCP检索」）。 */
+const MCP_READ_TOOL_NAMES = {
+  contract_list:"找合同", contract_get:"看合同详情",
+  party_search:"查往来单位", material_search:"找物资", material_get:"看物资详情",
+  warehouse_stock:"查库存", warehouse_doc_search:"找仓库单据", warehouse_doc_get:"看仓库单据",
+  asset_search:"找实物", asset_get:"看实物详情",
+  commissioning_device_search:"找调试设备", commissioning_device_get:"看设备档案",
+};
+const MCP_READ_OUTCOME_NAMES = { ok:"成功", denied:"拒绝", error:"错误" };
+async function renderAuditMcpRead(){
+  const box=$("#auditSub"); if(!box) return;
+  const p=_audit;
+  const qs=new URLSearchParams({page:p.page,size:20});
+  if(p.mrTool) qs.set("tool",p.mrTool);
+  if(p.mrOutcome) qs.set("outcome",p.mrOutcome);
+  if(p.mrActor) qs.set("actor_username",p.mrActor);
+  let rows=[]; try{ rows=await api("/audits/mcp-read?"+qs.toString()); }catch(e){ box.innerHTML=`<div class="err">${esc(e.message)}</div>`; return; }
+  const head=`<div class="pf-row">
+      <label>工具</label><select data-act="Audit.mcpReadTool" data-ev="change" data-args="[&quot;$value&quot;]">
+        <option value="" ${p.mrTool===""?"selected":""}>全部</option>
+        ${Object.entries(MCP_READ_TOOL_NAMES).map(([k,v])=>`<option value="${k}" ${p.mrTool===k?"selected":""}>${v}</option>`).join("")}
+      </select>
+      <label>结果</label><select data-act="Audit.mcpReadOutcome" data-ev="change" data-args="[&quot;$value&quot;]">
+        <option value="" ${p.mrOutcome===""?"selected":""}>全部</option>
+        ${Object.entries(MCP_READ_OUTCOME_NAMES).map(([k,v])=>`<option value="${k}" ${p.mrOutcome===k?"selected":""}>${v}</option>`).join("")}
+      </select>
+      <label>操作人</label><input id="mrQ" value="${escA(p.mrActor)}" placeholder="按用户名搜索" class="u-w200">
+      <button class="ghost sm" data-act="Audit.mcpReadSearch">查询</button>
+      <span class="muted u-fs12">只记参数摘要与计数，不记返回内容；记录不可删改</span>
+    </div>`;
+  const _outcomePill=(o)=>{
+    if(o==="ok") return '<span class="pill ok">成功</span>';
+    if(o==="denied") return '<span class="pill warn">拒绝</span>';
+    if(o==="error") return '<span class="pill bad">错误</span>';
+    return esc(o);
+  };
+  let body="";
+  if(rows.length){
+    body=`<table><thead><tr><th>时间</th><th>操作人</th><th>工具</th><th>参数</th><th>目标</th><th>命中</th><th>结果</th><th>耗时</th></tr></thead><tbody>`+
+      rows.map(r=>`<tr><td class="wsnp">${_dt(r.created_at)}</td><td>${esc(r.actor_name||r.actor_id)}</td>
+        <td class="wsnp">${MCP_READ_TOOL_NAMES[r.tool]||esc(r.tool)}</td>
+        <td class="u-ellip u-mxw260" title="${escA(r.params)}">${esc(r.params)||"—"}</td>
+        <td>${r.target_id==null?"—":r.target_id}</td>
+        <td>${r.hit_count==null?"—":r.hit_count}</td>
+        <td>${_outcomePill(r.outcome)}</td>
+        <td>${r.duration_ms==null?"—":r.duration_ms+" ms"}</td></tr>`).join("")+
+      `</tbody></table>`;
+  } else { body=_auditEmpty(); }
+  box.innerHTML=head+body+_auditBar(rows.length===20);
+}
+
 /* ⑨ 调试阶段变更审计（commissioning_stage_audit，R-0161 §12.10.3 读法甲，2026-09-30）
  * 建/改/排序/前置/停用/删/跳阶段/重开 全程留痕；`snapshot_json` 存"改结构时当场算的
  * 派生结果快照"（只留痕、永不参与业务判定）。⚠️ 本页只读展示，不提供任何修改入口。 */
@@ -494,6 +548,9 @@ function usrAdminSearch(){_audit.uaQ=(($("#uaQ")||{}).value||"").trim();_audit.p
 function mcpTool(v){_audit.maTool=v||"";_audit.page=1;renderAuditMcpSearch();}
 function mcpPlain(v){_audit.maPlain=v||"";_audit.page=1;renderAuditMcpSearch();}
 function mcpSearch(){_audit.maActor=(($("#maQ")||{}).value||"").trim();_audit.page=1;renderAuditMcpSearch();}
+function mcpReadTool(v){_audit.mrTool=v||"";_audit.page=1;renderAuditMcpRead();}
+function mcpReadOutcome(v){_audit.mrOutcome=v||"";_audit.page=1;renderAuditMcpRead();}
+function mcpReadSearch(){_audit.mrActor=(($("#mrQ")||{}).value||"").trim();_audit.page=1;renderAuditMcpRead();}
 function stageAct(v){_audit.sgAct=v||"";_audit.page=1;renderAuditStageAudit();}
 function stageSearch(){
   _audit.sgStage=(($("#sgStage")||{}).value||"").trim();
@@ -796,6 +853,7 @@ async function arcLoadRuns(){
     renderAuditNtpl,
     renderAuditUsrAdmin,
     renderAuditMcpSearch,
+    renderAuditMcpRead,
     renderAuditStageAudit,
     permCt, permAct, roundingOwnerType,
     printLogCform, printLogCid,
@@ -803,6 +861,7 @@ async function arcLoadRuns(){
     qtyAdjCform, qtyAdjCid, taxAdjCform, taxAdjCid, ntplKey,
     usrAdminAct, usrAdminGrant, usrAdminSearch,
     mcpTool, mcpPlain, mcpSearch,
+    mcpReadTool, mcpReadOutcome, mcpReadSearch,
     stageAct, stageSearch,
     renderAuditArchive, arcMode, arcSave, arcEnable, arcTogglePause, arcRun, arcVerify, arcLoadRuns,
   };

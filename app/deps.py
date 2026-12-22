@@ -7,7 +7,7 @@ from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .database import get_db
-from .security import decode_access_token
+from .security import decode_access_token, MCP_TOKEN_SCOPES
 from . import models
 
 logger = logging.getLogger(__name__)
@@ -70,9 +70,11 @@ async def get_current_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="媒体令牌不能用于 API 调用",
         )
-    # D-20：MCP 只读服务令牌只能被 MCP server（app/mcp/auth.py）消费，
-    # 业务 API 一律拒绝（scope=mcp_kb:read）——双方向合围，令牌不可跨用。
-    if payload.get("scope") == "mcp_kb:read":
+    # D-20：MCP 只读服务令牌（scope ∈ MCP_TOKEN_SCOPES：mcp_kb:read / mcp:read）
+    # 只能被 MCP server（app/mcp/auth.py）消费，业务 API 一律拒绝 —— 双方向合围，令牌不可跨用。
+    # ⚠️ 新增 MCP scope 时必须同步进 app/security.py::MCP_TOKEN_SCOPES（本处按集合判定，
+    #    漏加会表现为「新 MCP 令牌可调业务 API」；守卫 tests/api/test_mcp_scope_matrix.py）。
+    if payload.get("scope") in MCP_TOKEN_SCOPES:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="MCP 服务令牌不能用于 API 调用",

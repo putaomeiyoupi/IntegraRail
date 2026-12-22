@@ -545,6 +545,11 @@ function uMcpToken(id){
       <button class="sm primary" data-act="Users.uSaveMcpPlain" data-args="${escA(JSON.stringify([(u.id)]))}"
         ${canPlain ? "" : "disabled"}>保存内容模式</button>
     </div>
+    <label>令牌范围</label>
+    <select id="mc_scope" class="u-w100">
+      <option value="mcp_kb:read" selected>资料库检索 · mcp_kb:read（默认）</option>
+      <option value="mcp:read">资料库 + 业务数据只读 · mcp:read</option>
+    </select>
     <label>有效期</label>
     <select id="mc_days" class="u-w100">
       <option value="30">30 天</option>
@@ -562,15 +567,16 @@ async function uDoMcpToken(id){
   const err=$("#mc_err");
   if(!err) return;
   const days=parseInt(($("#mc_days")||{}).value||"90",10);   // 兜底与后端默认一致（90d，R-0146 A2）
+  const scope=($("#mc_scope")||{}).value||"mcp_kb:read";     // 默认资料库只读，不静默扩权
   err.textContent="签发中…";
   try{
-    const r=await api(`/users/${id}/mcp-token`,{method:"POST",body:JSON.stringify({expires_days:days})});
+    const r=await api(`/users/${id}/mcp-token`,{method:"POST",body:JSON.stringify({expires_days:days,scope})});
     const modal=$("#modalBody")||document.body;
     // 一次性展示令牌（服务端不存明文）：只读输入框 + 复制按钮 + 醒目警告
     modal.innerHTML=`<div class="sec-title">MCP 令牌已签发 · 仅此一次展示</div>
       <div class="muted u-fs12 u-para u-lh17var u-m6-0-4var">
-        有效期 <b>${esc(r.expires_days)} 天</b>。<span class="u-cbad">请立即复制并保存到 MCP 客户端配置
-        （环境变量 MCP_KB_TOKEN）；关闭本窗口后无法再次查看，遗失需重新签发（会作废旧令牌）。</span>
+        范围 <b>${esc(scope)}</b> · 有效期 <b>${esc(r.expires_days)} 天</b>。<span class="u-cbad">请立即复制并保存到 MCP 客户端配置
+        （stdio 写环境变量 MCP_TOKEN；HTTP 配 Authorization: Bearer 头）；关闭本窗口后无法再次查看，遗失需重新签发（会作废旧令牌）。</span>
       </div>
       <textarea id="mc_out" readonly class="u-w100 mc-token-out"
         data-act="this.select">${esc(r.mcp_token)}</textarea>

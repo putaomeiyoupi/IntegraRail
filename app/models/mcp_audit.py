@@ -1,13 +1,14 @@
 """数据模型（SQLAlchemy 2.0 声明式）—— 包形态。
 
-域：mcp_audit（`R-0041` · MCP 检索审计，2026-09-23 新增）
+域：mcp_audit（`R-0041` · MCP 检索审计，2026-09-23 新增；`mcp_read_audit` · MCP 业务只读审计，
+2026-12-22 新增，设计 `docs/system_design_mcp_data.md` §6 / PLAN WP2）
 
 ⚠️ 本文件**不属**审计批次 C 的机械拆分产物（那批是把原 `app/models.py` 逐字拆开）；
 本文件是新增域，新增/修改模型请改本文件。
 """
 from .base import Base
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, func, text
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, DateTime, ForeignKey, Index, Integer, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column
 from typing import Optional
 
@@ -88,4 +89,81 @@ class McpSearchAudit(Base):
         # 审计查询中心按「工具」过滤是主模式：按 (tool, id desc) 走索引
         Index("ix_msa_tool_id", "tool", "id"),
         Index("ix_msa_actor_id", "actor_id", "id"),
+    )
+
+
+#: MCP **业务只读**工具白名单 —— **唯一真源**（CheckConstraint 与端点校验都引用它）。
+#: WP2 先登记 `contract_list` / `contract_get`；WP5 追加往来/物资 3 个（迁移 0042 重建
+#: `ck_mcp_read_audit_tool`）；WP6 追加仓库/资产 5 个（迁移 0043）；WP7 追加调试 2 个
+#: （迁移 0044）→ 全部 12 个业务工具（见 PLAN WP8 断言）。
+MCP_READ_AUDIT_TOOLS: tuple = (
+    "contract_list",
+    "contract_get",
+    "party_search",
+    "material_search",
+    "material_get",
+    "warehouse_stock",
+    "warehouse_doc_search",
+    "warehouse_doc_get",
+    "asset_search",
+    "asset_get",
+    "commissioning_device_search",
+    "commissioning_device_get",
+)
+
+#: outcome 枚举（`denied` 仅指**已通过令牌鉴权后**被权限码 / 行级 ACL / 参数校验拒绝；
+#: 鉴权失败不写本表，只落日志 —— 设计 §6）。
+MCP_READ_AUDIT_OUTCOMES: tuple = ("ok", "denied", "error")
+
+
+class McpReadAudit(Base):
+    """MCP 业务只读工具审计（append-only，2026-12-22，设计 `system_design_mcp_data.md` §6）。
+
+    与 `mcp_search_audit` 的关系与差异
+    ----------------------------------
+    - 两张表服务不同的工具族：本表覆盖**业务只读**工具（`contract_*` 等 12 个，域主数据），
+      `mcp_search_audit` 覆盖资料库 5 个 `kb_*` 读内容工具（既有表不变）；
+    - 业务工具**不做脱敏**（用户 2026-12-22 拍板）⇒ 本表**不设 `include_plaintext` 列**；
+    - 记 `params`（参数摘要，复用 `app/mcp/audit.py::audit_filters()`，上限 300）、
+      `target_id`（单对象工具目标 id）、`outcome`（`ok`/`denied`/`error`）、`duration_ms`；
+    - **不记录任何返回内容** —— 只记「谁、何时、调了哪个工具、带了什么参数、结果如何、要了多久」；
+    - `actor_id` FK `users.id` 默认 RESTRICT、NOT NULL：**鉴权失败（无 actor）不写本表**。
+
+    查询入口：`GET /audits/mcp-read`（admin-only，见 `app/routers/audits.py`）。
+    """
+
+    __tablename__ = "mcp_read_audit"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", name="fk_mcp_read_audit_actor_users")
+    )
+    #: 工具名（当前最长 27 字符；列宽 64 留扩展余量，契约守卫「注册工具名长度 ≤ 64」）
+    tool: Mapped[str] = mapped_column(String(64))
+    #: 参数摘要（人类可读串，如 `contract_type=supply limit=20`；复用 audit_filters 口径）
+    params: Mapped[Optional[str]] = mapped_column(String(500))
+    #: 单对象类工具的目标 id（列表类工具为空）
+    target_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    #: 返回条数（列表/分节工具 = 本次返回项数；单对象工具 = 1 / 0）
+    hit_count: Mapped[Optional[int]] = mapped_column(Integer)
+    #: 结果：ok / denied / error
+    outcome: Mapped[str] = mapped_column(String(16))
+    #: 本次调用耗时（毫秒）
+    duration_ms: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+    __table_args__ = (
+        # 白名单 SQL 就地现算（`MCP_READ_AUDIT_TOOLS` 是唯一真源；理由同 McpSearchAudit）
+        CheckConstraint(
+            "tool in (" + ", ".join("'%s'" % t for t in MCP_READ_AUDIT_TOOLS) + ")",
+            name="ck_mcp_read_audit_tool",
+        ),
+        CheckConstraint(
+            "outcome in (" + ", ".join("'%s'" % o for o in MCP_READ_AUDIT_OUTCOMES) + ")",
+            name="ck_mcp_read_audit_outcome",
+        ),
+        Index("ix_mra_tool_id", "tool", "id"),
+        Index("ix_mra_actor_id", "actor_id", "id"),
     )

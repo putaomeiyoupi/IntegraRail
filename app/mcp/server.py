@@ -2,16 +2,18 @@
 
 运行方式（二选一，同一份代码）：
 - stdio：  `python -m app.mcp.server`（本地 Agent 子进程拉起）
-- HTTP+SSE：uvicorn 承载本模块的 FastMCP SSE app（跨机/群晖）
+- HTTP：   uvicorn 承载本模块的 MCPServer streamable HTTP app（跨机/群晖）
 
-凭据：环境变量 `MCP_KB_TOKEN` = 管理员签发的 MCP 只读服务令牌（scope=mcp_kb:read）。
-每个工具调用前用该令牌鉴权（对齐 deps 语义：scope + is_active + token_version）。
+凭据（按传输硬隔离，见 app/mcp/auth.py::resolve_mcp_token）：
+- HTTP：每请求 `Authorization: Bearer <token>`（经 SDK 的 `ctx.headers` 取得），**绝不回退 env**；
+- stdio：环境变量 `MCP_TOKEN`（优先）或 `MCP_KB_TOKEN`。
+校验语义对齐 deps：scope ∈ {mcp_kb:read, mcp:read} + is_active + `mcp_token_version`。
 """
 from __future__ import annotations
 
 import logging
-import os
 import sys
+from typing import Mapping
 
 # Windows 下 asyncio.run / uvicorn 默认 Proactor 对部分 asyncpg 操作不友好 → Selector
 if sys.platform == "win32":  # pragma: no cover
@@ -20,6 +22,7 @@ if sys.platform == "win32":  # pragma: no cover
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from sqlalchemy import select
 
@@ -32,49 +35,57 @@ from ..library_perm import build_acl_from_db
 from ..acl_engine import ACCESS_READ
 from ..system_trees import SYSTEM_ROOT_NAMES
 from ..permissions import has_permission, ADMIN_CODE
-from .auth import authenticate_mcp_token, plaintext_allowed, McpAuthError
+from .auth import (
+    McpAuthError,
+    McpPrincipal,
+    authenticate_mcp_principal,
+    plaintext_allowed,
+    resolve_mcp_token,
+)
 from .audit import audit_filters, record_search_audit
 from ..ingest import chunk as chunk_mod  # 块类型键名/取值的真源（parse_block_meta）
 from ..ingest import rerank as rerank_mod
 from .visible import ensure_readonly_user, search_clean_chunks, search_kb
+from .tools import BUSINESS_TOOLS, register_all
 
 logger = logging.getLogger("app.mcp.server")
 
+#: 本 server 全部工具名（`kb_*` 7 个 + 业务注册表派生）；`kb_health` 的 `tools` 由此生成
+KB_TOOL_NAMES: tuple[str, ...] = (
+    "kb_health", "kb_list_trees", "kb_search", "kb_search_chunks",
+    "kb_get_chunk", "kb_get_file", "kb_resolve_entity",
+)
 
-def _load_token() -> str:
-    """从环境变量取 MCP 服务令牌；缺失不拒启（HTTP 模式可能由代理注入），
-    但首个工具调用会因缺 token 报 401 —— 避免 server 静默裸奔。"""
-    return (os.environ.get("MCP_KB_TOKEN") or "").strip()
 
+async def _auth_user(db, headers: Mapping[str, str] | None = None) -> McpPrincipal:
+    """按传输取令牌并校验 → 返回 McpPrincipal（账号 + scope）；缺/无效抛 McpAuthError。
 
-async def _auth_user(db):
-    """校验环境令牌 → 返回用户；缺/无效抛 McpAuthError。"""
-    token = _load_token()
-    if not token:
-        raise McpAuthError("MCP_KB_TOKEN 未配置：请设置只读服务令牌")
-    return await authenticate_mcp_token(db, token)
+    headers 来自工具 handler 的 `ctx.headers`（None=stdio → env；非 None=HTTP → 只认 Authorization 头）。
+    """
+    token = resolve_mcp_token(headers)
+    return await authenticate_mcp_principal(db, token)
 
 
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------
 async def _kb_health() -> dict:
-    """探活 + 能力自述。"""
+    """探活 + 能力自述（`tools` 由注册表派生：kb_* 固定清单 + 业务工具注册表）。"""
     return {
         "ok": True,
         "name": "sunshinerose-kb",
-        "tools": [
-            "kb_health", "kb_list_trees", "kb_search", "kb_search_chunks",
-            "kb_get_chunk", "kb_get_file", "kb_resolve_entity",
-        ],
+        "tools": [*KB_TOOL_NAMES, *BUSINESS_TOOLS.keys()],
         "note": ("检索范围 = 资料库自有文件 + 已归档业务附件（含正文快照）；"
                  "xls/图片/扫描件仅返回存在性。"
                  "kb_search = 附件级（哪份文件）；kb_search_chunks = 块级（具体哪一段，"
-                 "带 seq 与语义距离）；kb_get_chunk = 取某块的前后上下文。"),
+                 "带 seq 与语义距离）；kb_get_chunk = 取某块的前后上下文。"
+                 "业务只读工具（contract_list / contract_get 等）需 mcp:read 范围的令牌，"
+                 "返回业务数据原文（不做字段脱敏，按账号合同权限过滤）；"
+                 "资料库 kb_* 仍默认脱敏（明文须显式授权）。"),
     }
 
 
-async def _kb_list_trees() -> dict:
+async def _kb_list_trees(headers: Mapping[str, str] | None = None) -> dict:
     """列出资料库标签树（扁平节点：id/name/parent_id/level/exclusive/system）。
 
     🔴 标签级 ACL（P1-5，2026-10-03 修复）：本函数原先
@@ -92,7 +103,8 @@ async def _kb_list_trees() -> dict:
     不是放行漏洞），此时才返回全量。
     """
     async with SessionLocal() as db:
-        user = await _auth_user(db)
+        principal = await _auth_user(db, headers)
+        user = principal.user
         await ensure_readonly_user(db, user)
         rows = (await db.execute(select(models.LibraryTag).order_by(models.LibraryTag.id))).scalars().all()
 
@@ -189,7 +201,10 @@ def _media_access(user, att: models.Attachment) -> dict:
     }
 
 
-async def _kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limit: int = 10) -> dict:
+async def _kb_search(
+    q: str = "", tag_ids: str = "", owner_types: str = "", limit: int = 10,
+    headers: Mapping[str, str] | None = None,
+) -> dict:
     """全文检索资料库。参数：
     - q：关键字（**脱敏态**匹配 标题/文件名/清洗块；**明文态**另含正文快照。空=仅按标签/来源过滤）
     - tag_ids：逗号分隔标签 id（多值 AND，含各自子孙）
@@ -199,7 +214,8 @@ async def _kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limi
     返回体带 `content_mode`：`plaintext`（本令牌已开启明文）或 `redacted`（**默认**，只供脱敏内容）。
     """
     async with SessionLocal() as db:
-        user = await _auth_user(db)
+        principal = await _auth_user(db, headers)
+        user = principal.user
         await ensure_readonly_user(db, user)
         # 明/脱敏的唯一判定（权限码 + 账号开关，默认 False = 脱敏）—— 见 mcp/auth.py。
         allow_pt = plaintext_allowed(user)
@@ -267,10 +283,13 @@ async def _kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limi
         return out
 
 
-async def _kb_get_file(file_id: int, want_content: bool = True) -> dict:
+async def _kb_get_file(
+    file_id: int, want_content: bool = True, headers: Mapping[str, str] | None = None,
+) -> dict:
     """取单个文件详情（须对该账号可见）。"""
     async with SessionLocal() as db:
-        user = await _auth_user(db)
+        principal = await _auth_user(db, headers)
+        user = principal.user
         await ensure_readonly_user(db, user)
         att = await db.get(models.Attachment, file_id)
         if att is None:
@@ -345,11 +364,14 @@ async def _kb_get_file(file_id: int, want_content: bool = True) -> dict:
         }
 
 
-async def _kb_resolve_entity(q: str, limit: int = 10) -> dict:
+async def _kb_resolve_entity(
+    q: str, limit: int = 10, headers: Mapping[str, str] | None = None,
+) -> dict:
     """按业务对象名/编号检索相关附件（合同编号 SC-/PC-、物资名等）。先尝试精确到编号/名称，
     找不到则退化为全库关键字搜索。"""
     async with SessionLocal() as db:
-        user = await _auth_user(db)
+        principal = await _auth_user(db, headers)
+        user = principal.user
         await ensure_readonly_user(db, user)
         kw = (q or "").strip()
         if not kw:
@@ -434,6 +456,7 @@ async def _query_embedding(db, kw: str, *, keyword_only: bool):
 async def _kb_search_chunks(
     q: str = "", tag_ids: str = "", owner_types: str = "",
     limit: int = 8, match_mode: str = "semantic",
+    headers: Mapping[str, str] | None = None,
 ) -> dict:
     """**块级**检索：返回具体段落（含文档内序号与语义距离），而不是整份文件。
 
@@ -463,7 +486,8 @@ async def _kb_search_chunks(
       块级也只能拿到脱敏文本（明文快照属 `kb_get_file` 的范畴 —— PII 双轨制）。
     """
     async with SessionLocal() as db:
-        user = await _auth_user(db)
+        principal = await _auth_user(db, headers)
+        user = principal.user
         await ensure_readonly_user(db, user)
         kw = (q or "").strip()
         mode = (match_mode or "semantic").strip().lower()
@@ -554,14 +578,17 @@ async def _kb_search_chunks(
         return out
 
 
-async def _kb_get_chunk(file_id: int, seq: int, context: int = 2) -> dict:
+async def _kb_get_chunk(
+    file_id: int, seq: int, context: int = 2, headers: Mapping[str, str] | None = None,
+) -> dict:
     """取某段落的**前后文**（前后各 `context` 块，`context` 上限 10）。
 
     典型用法：`kb_search_chunks` 命中一段后，用它看这段在讲什么 ——
     切分边界会把一句话劈开，只看单块经常判断不了是否真的是要找的内容。
     """
     async with SessionLocal() as db:
-        user = await _auth_user(db)
+        principal = await _auth_user(db, headers)
+        user = principal.user
         await ensure_readonly_user(db, user)
         att = await db.get(models.Attachment, file_id)
         if att is None:
@@ -662,21 +689,22 @@ def build_server() -> MCPServer:
         return await _run_tool(_kb_health)
 
     @mcp.tool()
-    async def kb_list_trees() -> dict:
+    async def kb_list_trees(ctx: Context) -> dict:
         """列出资料库全部标签树（供 Agent 了解有哪些主题分类后定向检索）。"""
-        return await _run_tool(_kb_list_trees)
+        return await _run_tool(_kb_list_trees, headers=ctx.headers)
 
     @mcp.tool()
-    async def kb_search(q: str = "", tag_ids: str = "", owner_types: str = "", limit: int = 10) -> dict:
+    async def kb_search(ctx: Context, q: str = "", tag_ids: str = "", owner_types: str = "", limit: int = 10) -> dict:
         """全文检索资料库文件与归档业务附件。q 为空则仅按标签/来源过滤。
         ⚠️ 默认**脱敏模式**：只匹配 标题/文件名/清洗块（脱敏文本），搜不到明文 PII 本身。
         返回体带 content_mode 标明当前模式；每条结果含 snippet 与 snippet_source；
         `snippet_page` = 片段来源页码（1 基；仅 snippet_source=clean_chunks 时可能非空，
         null = 无可信页码，勿当第 1 页）。"""
-        return await _run_tool(_kb_search, q, tag_ids, owner_types, limit)
+        return await _run_tool(_kb_search, q, tag_ids, owner_types, limit, headers=ctx.headers)
 
     @mcp.tool()
     async def kb_search_chunks(
+        ctx: Context,
         q: str = "", tag_ids: str = "", owner_types: str = "",
         limit: int = 8, match_mode: str = "semantic",
     ) -> dict:
@@ -691,27 +719,32 @@ def build_server() -> MCPServer:
         每条结果含 `page`：来源页码（1 基；⚠️ null = 无可信页码 —— 老块 / 文本层或 Office /
         表格结构化或 VLM 转写替换过 / 对齐判据不满足，**不要当第 1 页**）。
         拿到结果后用 kb_get_chunk(file_id, seq) 取该段前后文。"""
-        return await _run_tool(_kb_search_chunks, q, tag_ids, owner_types, limit, match_mode)
+        return await _run_tool(
+            _kb_search_chunks, q, tag_ids, owner_types, limit, match_mode, headers=ctx.headers
+        )
 
     @mcp.tool()
-    async def kb_get_chunk(file_id: int, seq: int, context: int = 2) -> dict:
+    async def kb_get_chunk(ctx: Context, file_id: int, seq: int, context: int = 2) -> dict:
         """取某段落的前后文（file_id / seq 取自 kb_search_chunks 的结果）。
         每个 chunk 也带 `block_type` / `is_table` 与 `page`（来源页码，1 基；null = 无可信页码）；
         顶层 `page` = 目标块（seq）的页码。看表格的相邻块时，表头往往落在 `table` 块里。
         ⚠️ 内容为清洗块（已 PII 脱敏），非原文；context 上限 10。"""
-        return await _run_tool(_kb_get_chunk, file_id, seq, context)
+        return await _run_tool(_kb_get_chunk, file_id, seq, context, headers=ctx.headers)
 
     @mcp.tool()
-    async def kb_get_file(file_id: int, want_content: bool = True) -> dict:
+    async def kb_get_file(ctx: Context, file_id: int, want_content: bool = True) -> dict:
         """取单个文件详情与正文（须对当前账号可见）。
         ⚠️ 默认**脱敏模式**（content_mode=redacted）：正文取清洗块（已脱敏），不返回明文快照。
         字段 content_source 标明来源：content_text（明文，仅明文模式）/ clean_chunks（脱敏）。"""
-        return await _run_tool(_kb_get_file, file_id, want_content)
+        return await _run_tool(_kb_get_file, file_id, want_content, headers=ctx.headers)
 
     @mcp.tool()
-    async def kb_resolve_entity(q: str, limit: int = 10) -> dict:
+    async def kb_resolve_entity(ctx: Context, q: str, limit: int = 10) -> dict:
         """按合同编号/物资名等业务对象词检索相关附件（退化=全库关键字搜索）。"""
-        return await _run_tool(_kb_resolve_entity, q, limit)
+        return await _run_tool(_kb_resolve_entity, q, limit, headers=ctx.headers)
+
+    # 业务只读工具（工具名/实现见 app/mcp/tools/；需 mcp:read 范围令牌）
+    register_all(mcp)
 
     return mcp
 

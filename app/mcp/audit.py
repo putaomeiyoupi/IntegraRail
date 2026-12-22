@@ -1,4 +1,8 @@
-"""MCP 检索审计写入（`R-0041`，2026-09-23）。
+"""MCP 审计写入（`R-0041` 检索审计 2026-09-23；业务只读审计 2026-12-22 · PLAN WP2）。
+
+两张表、两个写入口、同一套纪律：
+- `record_search_audit` → `mcp_search_audit`（资料库 5 个 `kb_*` 读内容工具）；
+- `record_read_audit` → `mcp_read_audit`（业务只读工具，12 个，设计 `system_design_mcp_data.md` §6）。
 
 为什么**不吞异常**
 ------------------
@@ -14,11 +18,11 @@
 **表现恰好是「看起来有审计、其实没记」**（本条是实测出来的，不是推演）。
 
 ⚠️ 因此本函数**自带事务提交**：调用方的事务边界会因此改变。
-只在「会话内除审计外无其它写入」（= 当前 5 个 MCP 读工具）的场景下使用；
+只在「会话内除审计外无其它写入」（= MCP 只读工具）的场景下使用；
 若日后要在有写操作的事务里记审计，必须改为由调用方统一 commit（否则会提前提交半截事务）。
-守卫：`tests/api/test_mcp_search_audit.py`（库里查不到即变红）。
+守卫：`tests/api/test_mcp_search_audit.py` / `tests/api/test_mcp_read_audit.py`（库里查不到即变红）。
 
-⚠️ **只落检索词与计数，绝不落命中内容** —— 内容的可见性仍由 attachments / 清洗块的既有 ACL 决定。
+⚠️ **只落查询词 / 参数摘要与计数，绝不落命中内容** —— 内容的可见性仍由既有 ACL 决定。
 """
 from __future__ import annotations
 
@@ -83,5 +87,56 @@ async def record_search_audit(
     db.add(row)
     # ⚠️ flush 之后再 commit：分开写是为了让「行已构造好但约束拒绝」这类错误在 flush 处
     #    就带着完整上下文抛出（否则只能看到一个笼统的 commit 失败）。
+    await db.flush()
+    await db.commit()
+
+
+async def record_read_audit(
+    db: AsyncSession,
+    *,
+    actor: models.User,
+    tool: str,
+    params: Optional[str] = None,
+    target_id: Optional[int] = None,
+    hit_count: Optional[int] = None,
+    outcome: str,
+    duration_ms: int,
+) -> None:
+    """写一行 MCP **业务只读**工具审计并**提交**（事务纪律同 `record_search_audit`）。
+
+    参数口径（PLAN WP2 / 设计 §6）：
+    - `params`：调用方用 `audit_filters(**入参)` 生成的人类可读摘要（上限 300）；
+      本函数再做一次 300 截断兜底（列宽 500 留余量，不另设 500 上限）；
+    - `outcome`：`ok` / `denied` / `error`。**`denied` 仅指已通过令牌鉴权后**被权限码 /
+      行级 ACL / 参数校验拒绝；鉴权失败（401/过期/作废/停用）无 actor，**不写本表**；
+    - `duration_ms`：本次调用耗时（毫秒）；
+    - ⚠️ **不记录任何返回内容**（只记参数摘要、目标 id、返回条数、结果与耗时）。
+
+    - `tool` 不属于 `models.MCP_READ_AUDIT_TOOLS` / `outcome` 不在枚举内 ⇒ 立刻抛
+      `ValueError`（DB 侧 CheckConstraint 兜底）；
+    - 写失败**不吞异常**（审计是合规要求：失败即让本次调用失败）。
+    """
+    if tool not in models.MCP_READ_AUDIT_TOOLS:
+        raise ValueError(
+            "未知的 MCP 业务审计工具：%s（白名单 %s）" % (tool, models.MCP_READ_AUDIT_TOOLS)
+        )
+    if outcome not in models.MCP_READ_AUDIT_OUTCOMES:
+        raise ValueError(
+            "未知的 MCP 审计结果：%s（白名单 %s）" % (outcome, models.MCP_READ_AUDIT_OUTCOMES)
+        )
+    row = models.McpReadAudit(
+        actor_id=actor.id,
+        tool=tool,
+        params=(params or None),
+        target_id=target_id,
+        hit_count=hit_count,
+        outcome=outcome,
+        duration_ms=int(duration_ms),
+    )
+    # 参数摘要截断兜底：正常路径已由 audit_filters() 截到 300；这里防调用方直接传长串。
+    if row.params is not None:
+        row.params = row.params[:_FILTERS_MAX] or None
+    db.add(row)
+    # 同 record_search_audit：先 flush 让约束错误带完整上下文抛出，再 commit 落盘。
     await db.flush()
     await db.commit()

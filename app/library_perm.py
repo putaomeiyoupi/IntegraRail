@@ -11,7 +11,8 @@ TreeAclContext（术语与语义见 acl_engine 模块 docstring）：
 - visible_nodes ↔ 引擎 visible_nodes（无配置树 → None 全量可见）
 
 S2 优化（评审 §3.1）原样保留在本壳：
-- build_acl_from_db 装载查询 load_only(id, parent_id) + noload(attachments)；
+- build_acl_from_db 装载查询 load_only(id, parent_id) + raiseload(attachments)（显式禁止加载/访问附件关系；
+  SQLAlchemy 2.1 已弃用 `noload`，`selectinload` 会反向主动多查一次，勿用）；
 - 进程级缓存 30s TTL（TtlContextCache 双检锁）+ 写端点 invalidate_acl_cache() 失效
   （失效调用点：routers/library_acl.py、routers/library_tags.py 三处）；
 - super-admin 恒直通仍由调用方在模块级权限通过后传入（本层不判 admin）。
@@ -76,20 +77,22 @@ def invalidate_acl_cache() -> None:
 async def build_acl_from_db(db) -> LibraryAclContext:
     """从 DB 一次装载标签全量 + 授权全量 → 判定上下文（各路由共用，单一装载点）。
 
-    S2 优化（评审 §3.1，查询构造原样保留）：
+    S2 优化（评审 §3.1，查询构造原样保留；2026-12-22 loader 选项换非弃用写法）：
     - load_only(id, parent_id) 跳开 name/exclusive/timestamps/关系
-    - noload(attachments) 避免 selectin 触发整张 attachment_tags 表 JOIN
+    - raiseload(attachments)：**显式禁止**加载/访问附件关系（SQLAlchemy 2.1 弃用 `noload`
+      —— 其返回 None 会产生错误结果；`selectinload` 反而会主动多拉一次 attachment_tags，
+      属反向操作）。模型层 `LibraryTag.attachments` 亦为 `lazy="raise"`，双重显式收口
     - 进程级缓存（默认 30s TTL）+ 写端点 invalidate_acl_cache() 失效
     """
     from . import models
     from sqlalchemy import select
-    from sqlalchemy.orm import noload, load_only  # 局部导入：顶层导入会 500（S2 实测）
+    from sqlalchemy.orm import raiseload, load_only  # 局部导入：顶层导入会 500（S2 实测）
 
     nodes_q = (
         select(models.LibraryTag)
         .options(
             load_only(models.LibraryTag.id, models.LibraryTag.parent_id),
-            noload(models.LibraryTag.attachments),  # 关键：避免 selectin 拉 attachment_tags 全表
+            raiseload(models.LibraryTag.attachments),  # 显式禁止加载（替代已弃用的 noload）
         )
     )
     rows_q = (

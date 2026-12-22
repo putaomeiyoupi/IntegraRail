@@ -70,7 +70,7 @@ from .acl import (
     UserContractPermissionRead,
 )
 from .numbering import NumberingTemplateAuditRead, NumberingTemplateRead, NumberingTemplateUpdate
-from .mcp_audit import McpSearchAuditRead
+from .mcp_audit import McpReadAuditRead, McpSearchAuditRead
 from .printing import (
     PRINT_CONTENT, PRINT_FORM, PrintLogRead, PrintQrSignRequest, PrintQrSignResponse,
     PrintQrVerifyRequest, PrintQrVerifyResponse, PrintTemplateCreate, PrintTemplateRead,

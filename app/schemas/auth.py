@@ -9,7 +9,7 @@ from ..security import validate_password_policy
 from .common import MIN_PASSWORD_LENGTH, _PASSWORD_POLICY_HELP, _check_password_policy
 from pydantic import BaseModel, Field, field_validator
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 # ------------------------- 认证 -------------------------
 class Token(BaseModel):
@@ -35,7 +35,14 @@ class MediaTokenOut(BaseModel):
 class McpTokenIssueIn(BaseModel):
     """MCP 服务令牌签发请求体（POST /users/{id}/mcp-token，user:manage）。"""
     expires_days: Optional[int] = Field(
-        default=None, ge=1, le=3650, description="有效期天数；缺省取服务端默认（365）"
+        default=None, ge=1, le=3650, description="有效期天数；缺省取服务端默认（90）"
+    )
+    scope: Literal["mcp_kb:read", "mcp:read"] = Field(
+        default="mcp_kb:read",
+        description=(
+            "令牌范围（默认 mcp_kb:read 不变，不静默扩权）："
+            "mcp_kb:read=仅资料库检索；mcp:read=资料库 + 业务域只读（须显式选择）"
+        ),
     )
 
 

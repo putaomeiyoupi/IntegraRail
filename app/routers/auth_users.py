@@ -595,7 +595,10 @@ async def issue_mcp_token(
     db: AsyncSession = Depends(get_db),
     operator: models.User = Depends(require_permission(ADMIN_CODE)),
 ):
-    """为指定账号签发一枚 MCP 只读服务令牌（scope=mcp_kb:read，供外部 Agent 检索资料库）。
+    """为指定账号签发一枚 MCP 只读服务令牌（scope 由请求体指定，默认 `mcp_kb:read`）。
+
+    - `scope=mcp_kb:read`（默认，**不静默扩权**）：仅可调 `kb_*` 资料库检索工具；
+    - `scope=mcp:read`（须显式选择）：可调 `kb_*` + 业务域只读工具（docs/system_design_mcp_data.md §4.3）。
 
     「签发」与「重置」二合一（D-20，2026-09-06 bugfix）：每次调用都会
     ``mcp_token_version += 1`` 使该账号**此前签发的全部 MCP 令牌**立即作废，再按当前
@@ -616,15 +619,21 @@ async def issue_mcp_token(
         raise HTTPException(status_code=400, detail="该账号已停用，无法签发 MCP 服务令牌")
     user.mcp_token_version = int(user.mcp_token_version or 0) + 1
     expires_days = payload.expires_days or settings.mcp_token_expire_days
-    mcp_token = create_mcp_token(user.id, user.mcp_token_version, expires_days=expires_days)
+    mcp_token = create_mcp_token(
+        user.id, user.mcp_token_version, expires_days=expires_days, scope=payload.scope
+    )
     _audit_user_admin(
         db,
         actor_id=operator.id,
         action="issue_mcp_token",
         target_user_id=user.id,
         target_username=user.username,
-        # ⚠️ 只记有效期与版本号，**不记令牌原文**（令牌只该在响应里出现一次）
-        detail={"expires_days": expires_days, "mcp_token_version": user.mcp_token_version},
+        # ⚠️ 只记有效期、版本号与 scope，**不记令牌原文**（令牌只该在响应里出现一次）
+        detail={
+            "expires_days": expires_days,
+            "mcp_token_version": user.mcp_token_version,
+            "scope": payload.scope,
+        },
     )
     await db.commit()
     return schemas.McpTokenOut(mcp_token=mcp_token, expires_days=expires_days)
