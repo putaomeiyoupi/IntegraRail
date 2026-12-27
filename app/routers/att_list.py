@@ -15,6 +15,7 @@ from ..library_perm import ACCESS_READ, build_acl_from_db
 from ..permissions import ADMIN_CODE, has_permission
 
 from .attachments import (
+    ARCHIVE_OWNER_TYPES,
     LIB_OWNER_TYPES,
     _apply_q_filter,
     _apply_tag_filters,
@@ -61,8 +62,10 @@ async def list_attachments(
     stmt = _apply_q_filter(stmt, q)
     rows = (await db.execute(stmt)).scalars().all()
     capacity_note("attachments", len(rows))  # B3：全表装载越线告警（不改行为）
-    # 标签级 ACL（读）：资料库文件须「所有标签放行」才可见；未配置授权的树保持开放。
-    if owner_type in LIB_OWNER_TYPES and not has_permission(current_user, ADMIN_CODE):
+    # 标签级 ACL（读）：资料库文件与**归档业务附件**均须「所有标签放行」才可见（B5-36）；
+    # 未配置授权的树保持开放。
+    if (owner_type in LIB_OWNER_TYPES or owner_type in ARCHIVE_OWNER_TYPES) \
+            and not has_permission(current_user, ADMIN_CODE):
         ctx = await build_acl_from_db(db)
         if ctx.configured_roots:
             rows = [r for r in rows
@@ -97,7 +100,8 @@ async def list_attachment_chunks(
     if att is None:
         raise HTTPException(status_code=404, detail="附件不存在")
     await _ensure_attachment_access(
-        request, current_user, db, att.owner_type, att.owner_id, need_write=False
+        request, current_user, db, att.owner_type, att.owner_id, need_write=False,
+        attachment=att,
     )
     # 🔴 审计 P6 B-1（2026-10-03）：原先**无分页无 limit** ⇒ 多页扫描件单响应体无界
     #   （每块带 `content` + `bbox`，100 页扫描件可达数千块 ⇒ 几十万字符一次性回传）。

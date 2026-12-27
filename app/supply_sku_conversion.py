@@ -11,6 +11,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import assembly_service, models, warehouse_movement as wmv
+from .inventory_actions import stock_in
 from .constants import ASSET_IN_STOCK, DOC_ASSET_DELIVER, FULFILLMENT_PENDING, FULFILLMENT_STOCK, SKU_CONVERSION_COMPLETED, SKU_CONVERSION_VOIDED
 from .numbering_alloc import allocate_no
 
@@ -159,6 +160,8 @@ async def convert(
         from_item_id=int(from_item.id), to_item_id=int(to_item.id),
         from_qty=need, to_qty=q,
         from_arrival_ids=[int(a.id) for a, _ in picks],
+        # B3-04：记下逐张扣减额（作废时按此回补，不再把全部加回第一张）
+        from_arrival_split=[[int(a.id), str(_q(take))] for a, take in picks],
         to_arrival_id=int(ship.id), status=SKU_CONVERSION_COMPLETED, created_by=user_id,
     )
     db.add(rec)
@@ -223,30 +226,28 @@ async def void_conversion(
         supply_contract_id=int(contract.id), asset_ids=prod_ids,
         remark=reason[:200],
     )
-    # 子件回库：原码恢复在库 + 余额加回 + 流水
+    # 子件回库：原码恢复在库 + 统一入库动作（一物一码动台账+事件流水；数量物料加余额）
     comp_amount = sum((_q(ln.amount or 0) for ln in comp_lines), Decimal("0"))
     need = _q(rec.from_qty)
-    await wmv.ensure_balance_rows(db, int(asm.warehouse_id), [(int(from_item.material_id), None)])
-    bal = await wmv.lock_balance(db, int(asm.warehouse_id), int(from_item.material_id), None)
-    new_qty, new_amt = wmv.apply_in(bal, need, comp_amount)
-    wmv.set_balance(bal, new_qty, new_amt)
-    await wmv.write_move_doc(
-        db, warehouse_id=int(asm.warehouse_id), location_id=None,
-        material_id=int(from_item.material_id), biz_type="in_assemble",
-        qty_delta=need, amount_delta=comp_amount,
-        unit_cost=(comp_amount / need) if need else Decimal("0"),
-        balance_qty=new_qty, balance_amount=new_amt, user_id=user_id,
-        doc_type="sku_conversion_void", doc_id=int(rec.id), doc_no=asm.order_no,
-        supply_contract_id=int(contract.id), remark=reason[:200],
-    )
+    comp_wh = await db.get(models.Warehouse, int(asm.warehouse_id))
+    if comp_wh is None:
+        raise HTTPException(400, "转换对应组装单的仓库不存在")
+    restore: list[models.InventoryAsset] = []
     for ln in comp_lines:
         if ln.asset_id is None:
             continue
         a = await db.get(models.InventoryAsset, int(ln.asset_id), with_for_update=True)
-        if a is None:
-            continue
-        a.status = ASSET_IN_STOCK
-        a.parent_asset_id = None
+        if a is not None:
+            restore.append(a)
+    await stock_in(
+        db, warehouse=comp_wh, location_id=None, material_id=int(from_item.material_id),
+        qty=need, amount=comp_amount, unit_cost=(comp_amount / need) if need else Decimal("0"),
+        biz_type="in_assemble", doc_type="sku_conversion_void", doc_id=int(rec.id),
+        doc_no=asm.order_no, user_id=user_id, entry_origin="auto",
+        supply_contract_id=int(contract.id), remark=reason[:200],
+        assets=restore or None,
+        asset_attrs={"status": ASSET_IN_STOCK, "parent_asset_id": None} if restore else None,
+    )
 
     # 到货量回退：子件回、成品减
     await db.execute(
@@ -255,8 +256,19 @@ async def void_conversion(
     await db.execute(
         text("UPDATE supply_items SET arrived_qty=round(CAST(arrived_qty - :q AS NUMERIC),4) WHERE id=:iid"),
         {"q": _q(rec.to_qty), "iid": int(to_item.id)})
-    # 子件到货数量加回第一张来源到货
-    if rec.from_arrival_ids:
+    # B3-04：子件到货数量按「逐张扣减额」回补（跨多张到货时各回各的）
+    split = rec.from_arrival_split or []
+    if split:
+        for pair in split:
+            try:
+                aid_s, q_s = int(pair[0]), Decimal(str(pair[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            src = await db.get(models.SupplyShipment, aid_s, with_for_update=True)
+            if src is not None:
+                src.qty = _q(src.qty) + _q(q_s)
+    elif rec.from_arrival_ids:
+        # 历史单（无逐张明细）：回退旧行为（全部加回第一张）
         src = await db.get(models.SupplyShipment, int(rec.from_arrival_ids[0]), with_for_update=True)
         if src is not None:
             src.qty = _q(src.qty) + need

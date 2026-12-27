@@ -27,21 +27,13 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from fastapi import APIRouter, HTTPException
-from sqlalchemy import delete as sa_delete, func, select, text
+from sqlalchemy import delete as sa_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import asset_service, models
-from ..constants import ASSET_DELIVERED, ASSET_IN_STOCK, ASSET_SCRAPPED, DOC_DRAFT
-# 出入库计价原语的**唯一实现**在 warehouse_movement：本文件以前各有一份等价副本
-# （`_apply_out` / `_apply_out_supplier` / `_avg_cost` / `_apply_in`），改一处漏一处，
-# 2026-11-08 统一为别名，调用点不变。
-from ..warehouse_movement import (
-    apply_in as _apply_in,
-    apply_out_normal as _apply_out,
-    apply_out_supplier as _apply_out_supplier,
-    avg_cost as _avg_cost,
-    contracts_of_source as _contracts_of_source,
-)
+from .. import models
+from ..constants import ASSET_IN_STOCK, DOC_DRAFT
+# 出入库原语 / 流水写入的唯一实现已收口到 `app/inventory_actions.py`
+# （B5-24 方案 C′：入库 / 出库 只此两条路）；本文件不再保留任何库存写入 helper。
 from ..money import _d, r2, r4
 from ..permissions import require_any, require_permission
 router = APIRouter(prefix="/warehouse", tags=["仓库管理"])
@@ -110,6 +102,9 @@ _MOVE_BIZ_LABELS = {
     "stocktake_adjust": "盘点调整",
     # 套装组装（2026-11-07）：只在移交事务内出现，不参与"移交↔移动单"对账
     "out_assemble": "组装耗用", "in_assemble": "组装产出",
+    # B5-35：退回类业务码（wh_return.py 写入）
+    "out_purchase_return": "采购退货出库", "in_purchase_return": "采购退货入库",
+    "out_return": "客户退回出库",
 }
 
 
@@ -272,48 +267,10 @@ async def _owned_warehouse_ids(db: AsyncSession) -> List[int]:
     return list((await db.execute(
         select(models.Warehouse.id).where(models.Warehouse.owner_type == models.OWNER_SELF)
     )).scalars().all())
-async def _ensure_balance_rows(
-    db: AsyncSession, warehouse_id: int, keys: Iterable[Tuple[int, Optional[int]]]
-) -> None:
-    """铺平库存行（幂等）。
-
-    ⚠️ 必须用 `ON CONFLICT DO NOTHING`（不带 target）：
-    库存余额的唯一性是**两条部分唯一索引**（有库位 / 无库位各一条），
-    指定单列 target 在 `location_id IS NULL` 时匹配不上，会退化成 500。
-    """
-    for material_id, location_id in {(int(m), (int(l) if l else None)) for m, l in keys}:
-        await db.execute(
-            text(
-                "INSERT INTO stock_balances "
-                "(warehouse_id, location_id, material_id, qty, amount, updated_at) "
-                "VALUES (:wid, :lid, :mid, 0, 0, now()) "
-                "ON CONFLICT DO NOTHING"
-            ),
-            {"wid": warehouse_id, "lid": location_id, "mid": material_id},
-        )
-
-
-async def _lock_balance(
-    db: AsyncSession, warehouse_id: int, material_id: int, location_id: Optional[int]
-) -> models.StockBalance:
-    stmt = select(models.StockBalance).where(
-        models.StockBalance.warehouse_id == warehouse_id,
-        models.StockBalance.material_id == material_id,
-    )
-    if location_id is None:
-        stmt = stmt.where(models.StockBalance.location_id.is_(None))
-    else:
-        stmt = stmt.where(models.StockBalance.location_id == location_id)
-    bal = (await db.execute(stmt.with_for_update())).scalar_one_or_none()
-    if bal is None:
-        # `_ensure_balance_rows` 已铺过，正常不会走到；留兜底避免静默 NPE
-        #   报错带参数：只有「请重试」时根本查不出是哪个仓/物料/库位（2026-12-03 踩过）
-        raise HTTPException(
-            500,
-            f"库存行初始化失败：warehouse_id={warehouse_id} material_id={material_id} "
-            f"location_id={location_id}（ensure_balance_rows 之后仍取不到）",
-        )
-    return bal
+# 余额原语唯一实现在 `inventory_actions`（B5-24 方案 C′）；这里 re-export 保留既有导入路径
+# （各 wh_* 子模块仍 `from .warehouse import _ensure_balance_rows, _lock_balance`）。
+from ..inventory_actions import ensure_balance_rows as _ensure_balance_rows  # noqa: E402
+from ..inventory_actions import lock_balance as _lock_balance  # noqa: E402
 
 
 def _recalc_totals(order, items) -> None:
@@ -324,56 +281,6 @@ def _recalc_totals(order, items) -> None:
     """
     order.total_qty = _q4(sum((_d(i.qty) for i in items), _ZERO))
     order.total_amount = _q2(sum((_d(i.amount) for i in items), _ZERO))
-
-
-async def _write_move(
-    db: AsyncSession,
-    *,
-    warehouse_id: int,
-    location_id: Optional[int],
-    material_id: int,
-    biz_type: str,
-    qty_delta: Decimal,
-    amount_delta: Decimal,
-    unit_cost: Decimal,
-    balance_qty: Decimal,
-    balance_amount: Decimal,
-    user_id: Optional[int],
-    doc_type: Optional[str] = None,
-    doc_id: Optional[int] = None,
-    doc_no: Optional[str] = None,
-    doc_item_id: Optional[int] = None,
-    source_type: Optional[str] = None,
-    source_id: Optional[int] = None,
-    source_no: Optional[str] = None,
-    remark: Optional[str] = None,
-) -> models.StockMove:
-    # R-0291 P2：来源派生 —— movement 一律业务单据驱动（auto）；入库/出库单是人工建单（manual）；
-    #   期初与盘点调整属 system。显式写，不依赖 server_default（那只是历史回填用的）。
-    entry_origin = (
-        "auto" if doc_type in ("movement", "transfer")
-        else "system" if doc_type in ("init_import", "stocktake")
-        else "manual"
-    )
-    # R-0291 P3（L1）：两步调拨也由业务单据驱动，流水要带合同维度。
-    #   路由层的 _write_move 没有 movement 对象（只有 doc_type/doc_id），按 doc_id 反查再派生。
-    pc = sc = None
-    if doc_type == "transfer" and doc_id:
-        _mv = await db.get(models.WhTransferOrder, int(doc_id))
-        if _mv is not None:
-            pc, sc = await _contracts_of_source(db, _mv)
-    mv = models.StockMove(
-        warehouse_id=warehouse_id, location_id=location_id, material_id=material_id,
-        biz_type=biz_type, qty_delta=qty_delta, amount_delta=amount_delta, unit_cost=unit_cost,
-        balance_qty=balance_qty, balance_amount=balance_amount,
-        doc_type=doc_type, doc_id=doc_id, doc_no=doc_no, doc_item_id=doc_item_id,
-        source_type=source_type, source_id=source_id, source_no=source_no,
-        operator_id=user_id, remark=remark, entry_origin=entry_origin,
-        purchase_contract_id=pc, supply_contract_id=sc,
-    )
-    db.add(mv)
-    await db.flush()
-    return mv
 
 
 # ============================== 单据公共 ==============================
@@ -561,81 +468,6 @@ async def _sync_doc_assets(
             asset_id=int(asset_id), role="deliver",
         ))
     await db.flush()
-
-
-async def _apply_outbound_asset_states(
-    db: AsyncSession, order: models.WhOutboundOrder,
-    items: "Sequence[models.WhOutboundItem]", user_id: int,
-) -> None:
-    """出库过账时推进一物一码资产状态（R-0291 P3-B）。
-
-    映射（PLAN §7.2）：
-      sale_out    → delivered + customer_id + 客户仓
-      project_out → delivered + project_node_id + 合同/客户快照（不进仓）
-      scrap_out   → scrapped（保留最后位置）
-      other_out   → delivered（无客户无项目）
-    """
-    mats = {int(m.id): m for m in (await db.execute(
-        select(models.Material).where(
-            models.Material.id.in_({int(i.material_id) for i in items}))
-    )).scalars().all()}
-    node = await db.get(models.ProjectNode, int(order.project_node_id)) if order.project_node_id else None
-    contract = (await db.get(models.SupplyContract, int(node.contract_id))
-                if node is not None and node.contract_id else None)
-    cwh_id = None
-    if order.biz_type == "sale_out" and order.to_customer_id:
-        cwh = await _customer_default_warehouse(db, int(order.to_customer_id))
-        cwh_id = int(cwh.id)
-
-    for it in items:
-        m = mats.get(int(it.material_id))
-        if m is None or (m.tracking_mode or "quantity") != "serial":
-            continue
-        picked = (await db.execute(
-            select(models.InventoryAsset)
-            .join(models.WhDocAsset, models.WhDocAsset.asset_id == models.InventoryAsset.id)
-            .where(
-                models.WhDocAsset.doc_type == "outbound",
-                models.WhDocAsset.doc_id == order.id,
-                models.WhDocAsset.doc_item_id == it.id,
-            )
-        )).scalars().all()
-        n = int(_d(it.qty))
-        if len(picked) != n:
-            raise HTTPException(
-                400,
-                f"物资「{m.name}」数量 {n}，但只关联了 {len(picked)} 件；"
-                "一物一码物料必须逐件指定",
-            )
-        for a in picked:
-            if a.status != ASSET_IN_STOCK:
-                raise HTTPException(409, f"资产 {a.asset_code} 当前状态为 {a.status}，不能出库")
-            if a.warehouse_id is None or int(a.warehouse_id) != int(order.warehouse_id):
-                raise HTTPException(409, f"资产 {a.asset_code} 不在本仓，不能过账")
-            # v7 不变量：已绑合同的码必须有供货到货记录（历史“绑而无到货”在出库/领用前拦住）
-            await asset_service.assert_asset_has_supply_arrival(db, a)
-            a.outbound_doc_type = "outbound"
-            a.outbound_doc_id = int(order.id)
-            a.outbound_at = _now()
-            # ⚠️ 状态必须用 `constants.ASSET_*` 而非字面量：字面量与 `ASSET_STATUSES`
-            #    是两个真源，改名/加状态时不会有任何东西报错（2026-12-12 收敛）。
-            if order.biz_type == "scrap_out":
-                a.status = ASSET_SCRAPPED
-            else:
-                a.status = ASSET_DELIVERED
-                if order.biz_type == "sale_out":
-                    a.customer_id = order.to_customer_id
-                    a.warehouse_id = cwh_id
-                elif order.biz_type == "project_out":
-                    a.project_node_id = order.project_node_id
-                    if node is not None:
-                        # 无合同项目（内部研发/改造/维保）只落项目节点：客户与合同快照留空，
-                        # 这是事实而非缺数据（2026-12-13 解耦）。
-                        a.contract_id = node.contract_id
-                        a.customer_id = contract.customer_id if contract else None
-                    a.warehouse_id = None
-                else:
-                    a.warehouse_id = None
 
 
 # 🔴 子路由聚合在 `app/main.py`（2026-12-06 导入环修复）。

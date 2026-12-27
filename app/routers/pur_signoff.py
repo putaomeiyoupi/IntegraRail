@@ -45,6 +45,8 @@ async def create_signoff(
     )).scalar_one_or_none()
     if not arr:
         raise HTTPException(status_code=400, detail="关联到的采购到货单不存在或不属于本合同")
+    if arr.voided_at is not None:  # B4-06：作废到货单不可再签收
+        raise HTTPException(status_code=400, detail="该到货单已作废，不可签收")
     # ⚠️ 数量必须大于 0：schema 仅 ge=0，qty=0 可穿透 guard（0 > 剩余可签收量 恒假 → 放行）落库，
     #    污染列表与打印。与 create_arrival 同口径前置拦截。
     if float(payload.qty) <= 1e-9:
@@ -145,7 +147,10 @@ async def list_arrivals_for_signoff(cid: int,
     """
     arrs = await paginate(
         db,
-        select(models.PurchaseArrival).where(models.PurchaseArrival.contract_id == cid),
+        select(models.PurchaseArrival).where(
+            models.PurchaseArrival.contract_id == cid,
+            models.PurchaseArrival.voided_at.is_(None),  # B4-07：作废到货不进候选
+        ),
         response=response, limit=limit, offset=offset,
     )
     if not arrs:

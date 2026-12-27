@@ -1,8 +1,10 @@
 """供货 · 收款（甲方回款 / 收款冲销）与计价共用取数 helper。
 
 R-0341（2026-12-07）：本文件原有 851 行 / 7 个端点，按域拆为两个模块，本文件保留
-收款域（新建 / 冲销 / 列表）与计价侧也需要的共享 helper（`_applied_pending_supply`、
-`_applied_pending_supply_batch`、`fill_collection_shares`）：
+收款域（新建 / 冲销 / 列表）与共享 helper（`fill_collection_shares`）：
+
+⚠️ 2026-12-27（B4-02）：原与 `supply.py` 逐字重复的 `_applied_pending_supply` /
+`_applied_pending_supply_batch` 已删除 —— 唯一真源在 `supply.py`（两份副本曾各自演化、修一处漏一处）。
 
 - ``sup_pricing``：计价申请（提交 / 作废 / Excel 解析 / 列表）
 
@@ -15,7 +17,7 @@ from decimal import Decimal
 # R-0320：Decimal 与 float 直接比较会让 mypy 推断退化，也违反金额精度纪律（§⑱）
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import case, func, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
@@ -49,6 +51,8 @@ async def create_collection(
     pa = await db.get(models.PricingApply, payload.pricing_apply_id)
     if not pa or pa.contract_id != cid:
         raise HTTPException(status_code=400, detail="所选对应请款不存在或不属于该合同")
+    if pa.voided_at is not None:  # B4-05：作废是终态，不得再挂收款
+        raise HTTPException(status_code=400, detail="所选对应请款已作废，不可收款")
     # 无具体项目请款（整笔请款）不支持指定归属明细：需求 3 要求固定在「不指定」，
     # 收款在全合同范围内按各设备金额占比分摊。客户端若传了 supply_item_id 属违规。
     if pa.is_lump_sum and payload.supply_item_id is not None:
@@ -67,7 +71,8 @@ async def create_collection(
     # 前端 collectionCap 同源同式）；无项目请款自身不被核销 ⇒ 按全额。
     received = await db.scalar(
         select(func.sum(models.SupplyCollection.amount))
-        .where(models.SupplyCollection.pricing_apply_id == pa.id)
+        .where(models.SupplyCollection.pricing_apply_id == pa.id,
+               models.SupplyCollection.voided_at.is_(None))  # B4-01：作废收款不计入已收
     ) or 0.0
     deducted = 0.0 if pa.is_lump_sum else float(await db.scalar(
         select(func.coalesce(func.sum(models.SupplyPricingDeduction.amount), 0))
@@ -194,110 +199,6 @@ async def create_collection(
     await fill_creator(db, [ret])  # 回填操作账号（username），供前端展示
     await fill_collection_shares(db, [ret])  # 回充分摊明细（含设备名），供前端「分摊」弹窗
     return ret
-
-
-async def _applied_pending_supply(db: AsyncSession, cid: int) -> tuple[float, float]:
-    """本合同「已请款（净额口径）+ 待抵扣」（R-0203，合同详情/提交校验/弹窗展示同一出处）。
-
-    已请款 = Σ普通(含税 − 本笔抵扣) + Σ无项目请款(全额)
-    待抵扣 = Σ无项目请款 − Σ已抵扣（max(0,·) 兜底，理论上校验保证非负）
-
-    ⚠️ 2026-10-18 口径切换：原 applied = Σ全部 amount_with_tax（无项目与普通混算）；
-       用户拍板「净额入账」后改为上式。**无抵扣记录的老合同**两式结果完全一致
-       （deductions 为空 ⇒ 净额=全额），历史显示零漂移。
-    """
-    ded_sub = (
-        select(
-            models.SupplyPricingDeduction.pricing_apply_id.label("pid"),
-            func.coalesce(func.sum(models.SupplyPricingDeduction.amount), 0).label("ded"),
-        )
-        .group_by(models.SupplyPricingDeduction.pricing_apply_id)
-        .subquery()
-    )
-    applied = await db.scalar(
-        select(
-            func.coalesce(
-                func.sum(
-                    case(
-                        (models.PricingApply.is_lump_sum.is_(True), models.PricingApply.amount_with_tax),
-                        else_=models.PricingApply.amount_with_tax - func.coalesce(ded_sub.c.ded, 0),
-                    )
-                ),
-                0,
-            )
-        )
-        .select_from(models.PricingApply)
-        .outerjoin(ded_sub, ded_sub.c.pid == models.PricingApply.id)
-        .where(models.PricingApply.contract_id == cid)
-    )
-    lump_total = await db.scalar(
-        select(func.coalesce(func.sum(models.PricingApply.amount_with_tax), 0))
-        .where(models.PricingApply.contract_id == cid,
-               models.PricingApply.is_lump_sum.is_(True),
-               models.PricingApply.voided_at.is_(None))  # R-0239 V4：作废行不算数
-    )
-    deducted = await db.scalar(
-        select(func.coalesce(func.sum(models.SupplyPricingDeduction.amount), 0))
-        .join(models.PricingApply, models.PricingApply.id == models.SupplyPricingDeduction.pricing_apply_id)
-        .where(models.PricingApply.contract_id == cid,
-               models.PricingApply.voided_at.is_(None))
-    )
-    return float(applied or 0), max(0.0, float(lump_total or 0) - float(deducted or 0))
-
-
-async def _applied_pending_supply_batch(db: AsyncSession, cids: list) -> dict:
-    """``_applied_pending_supply`` 的列表批量版（审计 P2 同款：GROUP BY 各 1 条，无 N+1）。"""
-    ded_sub = (
-        select(
-            models.SupplyPricingDeduction.pricing_apply_id.label("pid"),
-            func.coalesce(func.sum(models.SupplyPricingDeduction.amount), 0).label("ded"),
-        )
-        .group_by(models.SupplyPricingDeduction.pricing_apply_id)
-        .subquery()
-    )
-    applied_rows: dict[int, Decimal] = dict((await db.execute(
-        select(
-            models.PricingApply.contract_id,
-            func.coalesce(
-                func.sum(
-                    case(
-                        (models.PricingApply.is_lump_sum.is_(True), models.PricingApply.amount_with_tax),
-                        else_=models.PricingApply.amount_with_tax - func.coalesce(ded_sub.c.ded, 0),
-                    )
-                ),
-                0,
-            ),
-        )
-        .select_from(models.PricingApply)
-        .outerjoin(ded_sub, ded_sub.c.pid == models.PricingApply.id)
-        .where(models.PricingApply.contract_id.in_(cids))
-        .group_by(models.PricingApply.contract_id)
-    )).all())
-    lump_rows: dict[int, Decimal] = dict((await db.execute(
-        select(
-            models.PricingApply.contract_id,
-            func.coalesce(func.sum(models.PricingApply.amount_with_tax), 0),
-        )
-        .where(models.PricingApply.contract_id.in_(cids), models.PricingApply.is_lump_sum.is_(True))
-        .group_by(models.PricingApply.contract_id)
-    )).all())
-    ded_rows: dict[int, Decimal] = dict((await db.execute(
-        select(
-            models.PricingApply.contract_id,
-            func.coalesce(func.sum(models.SupplyPricingDeduction.amount), 0),
-        )
-        .select_from(models.SupplyPricingDeduction)
-        .join(models.PricingApply, models.PricingApply.id == models.SupplyPricingDeduction.pricing_apply_id)
-        .where(models.PricingApply.contract_id.in_(cids))
-        .group_by(models.PricingApply.contract_id)
-    )).all())
-    return {
-        cid: (
-            float(applied_rows.get(cid, 0) or 0),
-            max(0.0, float(lump_rows.get(cid, 0) or 0) - float(ded_rows.get(cid, 0) or 0)),
-        )
-        for cid in cids
-    }
 
 
 async def fill_collection_shares(db, reads) -> None:

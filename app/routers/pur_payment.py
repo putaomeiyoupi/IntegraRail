@@ -7,7 +7,7 @@ _EPS = Decimal("1e-9")
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Response, Query
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +48,8 @@ async def create_payment(
     pa = await db.get(models.PurchasePricingApply, payload.pricing_apply_id)
     if not pa or pa.contract_id != cid:
         raise HTTPException(status_code=400, detail="所选对应请款不存在或不属于该合同")
+    if pa.voided_at is not None:  # B4-05：作废是终态，不得再挂付款
+        raise HTTPException(status_code=400, detail="所选对应请款已作废，不可付款")
     # 无具体项目请款（整笔请款）不支持指定归属明细：付款在全合同范围内按各设备金额占比分摊。
     if pa.is_lump_sum and payload.purchase_item_id is not None:
         raise HTTPException(status_code=400, detail="无具体项目请款不支持指定归属明细，请保持「不指定」")
@@ -65,7 +67,8 @@ async def create_payment(
     # pending_amount、前端 paymentCap 同源同式）；无项目请款自身不被核销 ⇒ 按全额。
     paid = await db.scalar(
         select(func.sum(models.PurchasePayment.amount))
-        .where(models.PurchasePayment.pricing_apply_id == pa.id)
+        .where(models.PurchasePayment.pricing_apply_id == pa.id,
+               models.PurchasePayment.voided_at.is_(None))  # B4-01：作废付款不计入已付
     ) or 0.0
     deducted = 0.0 if pa.is_lump_sum else float(await db.scalar(
         select(func.coalesce(func.sum(models.PurchasePricingDeduction.amount), 0))
@@ -237,6 +240,26 @@ async def void_purchase_pricing_apply(
             status_code=400,
             detail="该计价申请仍有未作废的付款单引用，请先作废对应付款",
         )
+    # B4-03：作废整笔请款前，须先作废抵扣它的普通申请（否则抵扣池与已抵扣额失衡）
+    if p.is_lump_sum:
+        used = await db.scalar(
+            select(func.count(models.PurchasePricingDeduction.id))
+            .select_from(models.PurchasePricingDeduction)
+            .join(models.PurchasePricingApply,
+                  models.PurchasePricingApply.id == models.PurchasePricingDeduction.pricing_apply_id)
+            .where(models.PurchasePricingDeduction.lump_pricing_apply_id == paid,
+                   models.PurchasePricingApply.voided_at.is_(None))
+        )
+        if used:
+            raise HTTPException(
+                status_code=400,
+                detail="该无项目请款已被其他计价申请抵扣，请先作废对应抵扣方申请",
+            )
+    # B4-03：作废后释放本笔作为抵扣方占用的额度
+    await db.execute(
+        delete(models.PurchasePricingDeduction)
+        .where(models.PurchasePricingDeduction.pricing_apply_id == paid)
+    )
 
     for it in (p.items or []):
         if not isinstance(it, dict):
@@ -391,6 +414,8 @@ async def create_purchase_pricing_apply(
     contract = await db.get(models.PurchaseContract, cid)
     if not contract:
         raise HTTPException(status_code=404, detail="采购合同不存在")
+    # B4-12：合同级资金互斥（与供货侧 create_pricing_apply 对齐）——必须在任何校验读取之前
+    await lock_contract_money(db, "purchase", cid)
     # 期数唯一性（与供货侧对称）：同一合同下不允许重复提交相同计价期数。
     if await db.scalar(
         select(models.PurchasePricingApply.id).where(
@@ -515,9 +540,12 @@ async def create_purchase_pricing_apply(
     await db.flush()  # 拿 rec.id 供抵扣行外键（R-0203）
     if d > Decimal("0.001"):
         # FIFO：按无项目请款 id 升序消化本次抵扣额（可跨多笔，Σ == d 由校验①保证可分完）
+        # B4-03：选池排除作废整笔请款；已占用额只统计「抵扣方未作废」的抵扣行
         lumps = (await db.execute(
             select(models.PurchasePricingApply)
-            .where(models.PurchasePricingApply.contract_id == cid, models.PurchasePricingApply.is_lump_sum.is_(True))
+            .where(models.PurchasePricingApply.contract_id == cid,
+                   models.PurchasePricingApply.is_lump_sum.is_(True),
+                   models.PurchasePricingApply.voided_at.is_(None))
             .order_by(models.PurchasePricingApply.id)
         )).scalars().all()
         taken: dict = {}
@@ -529,7 +557,10 @@ async def create_purchase_pricing_apply(
                         models.PurchasePricingDeduction.lump_pricing_apply_id,
                         func.coalesce(func.sum(models.PurchasePricingDeduction.amount), 0),
                     )
-                    .where(models.PurchasePricingDeduction.lump_pricing_apply_id.in_([lump.id for lump in lumps]))
+                    .join(models.PurchasePricingApply,
+                          models.PurchasePricingApply.id == models.PurchasePricingDeduction.pricing_apply_id)
+                    .where(models.PurchasePricingDeduction.lump_pricing_apply_id.in_([lump.id for lump in lumps]),
+                           models.PurchasePricingApply.voided_at.is_(None))
                     .group_by(models.PurchasePricingDeduction.lump_pricing_apply_id)
                 )).all()
             }
@@ -623,7 +654,8 @@ async def list_purchase_pricing_applies(cid: int,
                 models.PurchasePayment.pricing_apply_id,
                 func.sum(models.PurchasePayment.amount),
             )
-            .where(models.PurchasePayment.pricing_apply_id.in_([a.id for a in applies]))
+            .where(models.PurchasePayment.pricing_apply_id.in_([a.id for a in applies]),
+                   models.PurchasePayment.voided_at.is_(None))  # B4-01：作废付款不计入
             .group_by(models.PurchasePayment.pricing_apply_id)
         )).all()
         paid_map = {pid: total for pid, total in rows}

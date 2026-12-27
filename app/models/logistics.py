@@ -390,6 +390,9 @@ class SupplySkuConversion(Base):
     from_qty: Mapped[Decimal] = mapped_column(NUMERIC(18, 4, asdecimal=True))
     to_qty: Mapped[Decimal] = mapped_column(NUMERIC(18, 4, asdecimal=True))
     from_arrival_ids: Mapped[Optional[list]] = mapped_column(JSONB, default=None)
+    # B3-04：逐张来源到货的扣减明细 `[[arrival_id, qty_str], ...]`（作废按此逐张回补，
+    #   不再把全部数量加回第一张；存量/无此列值的记录回退旧行为）
+    from_arrival_split: Mapped[Optional[list]] = mapped_column(JSONB, default=None)
     to_arrival_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("supply_shipments.id", name="fk_sku_conv_arrival", ondelete="SET NULL"), default=None)
     status: Mapped[str] = mapped_column(String(20), default="completed", server_default=text("'completed'"))

@@ -1006,7 +1006,7 @@ async function purSub(kind,id){
           ? (canGotoWh ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', a.wh_doc_id]))}">${esc(a.wh_doc_no)} · ${a.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
             : `<span class="muted u-fs12" title="无仓库查看权限（warehouse:read），不能跳转">${esc(a.wh_doc_no)} · ${a.wh_doc_status==='draft'?'待过账':'已过账'}</span> `)
           : '<span class="muted u-fs12">—</span> ')
-          + `<button class="ghost sm" data-act="ContractPurchase.voidArrival" data-write data-args="${escA(JSON.stringify([(id), (a.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['purchase_arrival', (a.id)]))}">查看/编辑</button></td></tr>`;});
+          + `<button class="ghost sm" data-act="ContractPurchase.voidArrival" data-write data-args="${escA(JSON.stringify([(id), (a.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['purchase_arrival', (a.id), (id), !!_purCanWrite]))}">查看/编辑</button></td></tr>`;});
     box.innerHTML=h+`</tbody></table><div id="pur_pg_arrivals"></div>`;
     _purPgRender("arrivals", id, list.length);
   }else if(kind==="signoffs"){
@@ -1021,7 +1021,7 @@ async function purSub(kind,id){
     //   不写这句时，现场会拿签收单当"已结算"的依据，财务再按到货单算一次就重复了。
     let h=`<div class="muted u-fs12 u-mb8">交接凭证：签收只确认「货已交到现场」，<b>不参与计价与付款</b> —— 金额以到货单与计价申请为准。</div><button class="sm" data-act="ContractPurchase.newSignoff" data-write data-args="${escA(JSON.stringify([(id)]))}">+ 签收</button><table><thead><tr><th>签收单号</th><th>仓库</th><th>设备名称</th><th>品牌</th><th>规格</th><th>数量</th><th>日期</th><th>经手人</th><th>附件</th><th>操作</th></tr></thead><tbody>`;
     if(!list.length){ h+=`<tr><td colspan="10" class="muted">暂无签收记录</td></tr>`; }
-    pageRows.forEach(t=>{const it=t.item_id?im[t.item_id]:null;h+=`<tr><td>${esc(t.signoff_no||"—")}</td><td>${esc(t.warehouse_name||("仓#"+(t.warehouse_id||"—")))}</td><td>${esc(it?it.name:"—")}</td><td>${esc(it?it.material_brand:"—")}</td><td>${esc(it?it.spec:"—")}</td><td>${fmt(t.qty)}</td><td>${esc(t.signoff_date)}</td><td>${esc(t.handler)}</td><td><button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['purchase_signoff', (t.id), (id)]))}">查看/编辑</button></td><td><button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['purchase', 'signoff', (id), (t.id)]))}">打印</button></td></tr>`;});
+    pageRows.forEach(t=>{const it=t.item_id?im[t.item_id]:null;h+=`<tr><td>${esc(t.signoff_no||"—")}</td><td>${esc(t.warehouse_name||("仓#"+(t.warehouse_id||"—")))}</td><td>${esc(it?it.name:"—")}</td><td>${esc(it?it.material_brand:"—")}</td><td>${esc(it?it.spec:"—")}</td><td>${fmt(t.qty)}</td><td>${esc(t.signoff_date)}</td><td>${esc(t.handler)}</td><td><button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['purchase_signoff', (t.id), (id), !!_purCanWrite]))}">查看/编辑</button></td><td><button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['purchase', 'signoff', (id), (t.id)]))}">打印</button></td></tr>`;});
     box.innerHTML=h+`</tbody></table><div id="pur_pg_signoffs"></div>`;
     _purPgRender("signoffs", id, list.length);
   }else if(kind==="payments"){
@@ -1064,7 +1064,7 @@ async function purSub(kind,id){
         // 表头刻意用方向中性的「核销」而非「抵扣」（与 FIFO 核销实现同词）。0 显示 —（无噪音）。
         const dedV = r.is_lump_sum ? (+r.lump_deducted_amount||0) : (+r.deducted_amount||0);
         const dedCell = dedV>1e-9 ? fmtMoney(dedV) : '<span class="muted">—</span>';
-        h+=`<tr><td>${esc(r.period)}${lumpTag}</td><td>${esc(r.apply_date)}</td><td>${r.count}</td>`
+        h+=`<tr><td>${esc(r.period)}${lumpTag}${voidTag(r)}</td><td>${esc(r.apply_date)}</td><td>${r.count}</td>`
           +`<td>${fmtMoney(r.amount_no_tax)}</td><td>${fmtMoney(r.amount_with_tax)}</td>`
           +`<td>${dedCell}</td>`
           +`<td>${fmtMoney(r.received_amount)}</td><td>${fmtMoney(r.pending_amount)}</td>`
@@ -1317,6 +1317,7 @@ async function newArrival(id){
       ? whOptionsHtml(_sl, whDefaultId(_sl))
       : '<option value="">— 该供应商暂无仓库，保存时自动创建虚拟仓 —</option>'; }
   window.__arrPendingAdd=[];
+  window.__arrCreated=null;   // F2-08：重开弹窗清空「已建单」锚点
   bindEntityCombo("ar_item","ar_item_box",list,"输入物资编码或名称搜索…", (selId)=>{ loadPurchaseArriveOrders(id, selId); }, (m)=>`${esc(m.code||'')} | ${esc(m.name||'')}${m.spec?(' | '+esc(m.spec)):''} | 未到货 ${fmt(m.unarrive)} ${esc(m.unit||'')}`);
   const arItem=$("#ar_item");
   if(list.length){ const f=list[0]; arItem.value=`${f.code} | ${f.name}${f.spec?(' | '+f.spec):''} | 未到货 ${fmt(f.unarrive)} ${f.unit}`; arItem.setAttribute("data-sel", f.id); loadPurchaseArriveOrders(id, f.id); }
@@ -1398,19 +1399,44 @@ async function submitArrival(id){const orderNo=$("#ar_order_no")?$("#ar_order_no
   // 源仓选填：留空 ⇒ 后端按「下单源仓 → 供应商仓（无则补建）」解析
   if(fromWhId) body.from_warehouse_id=fromWhId;
   if(serialNumbers) body.serial_numbers=serialNumbers;
+  // F2-08：建单与附件拆两段容错 —— 建单成功即锁定（存 __arrCreated，重试只补剩余附件，不重复建单）；
+  //        已成功的附件逐个从待传列表移除，失败项保留可续传。
+  const _aBtn = document.querySelector('#modalBody button[data-act="ContractPurchase.submitArrival"]');
+  if (_aBtn) { if (_aBtn.disabled) return; _aBtn.disabled = true; }
   try{
-    const r=await api(`/purchase-contracts/${id}/arrivals`,{method:"POST",body:JSON.stringify(body)});
-    if(r && r.id && (window.__arrPendingAdd||[]).length){
+    let r = window.__arrCreated;
+    if (!r) {
+      r = await api(`/purchase-contracts/${id}/arrivals`,{method:"POST",body:JSON.stringify(body)});
+      window.__arrCreated = r;   // 建单成功锚点
+    }
+    const pending = window.__arrPendingAdd || [];
+    if(r && r.id && pending.length){
       // 本次到货提交 = 一个批次（2026-12-17）：多个附件逐文件请求共用批号
       const batchId = global.newBatchId();
-      for(const f of window.__arrPendingAdd){
+      const failed = [];
+      for(const f of pending){
         const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
-        await apiFile(`/attachments?owner_type=purchase_arrival&owner_id=${r.id}&category=${cat}&batch_id=${encodeURIComponent(batchId)}`, f, "files");
+        try{
+          await apiFile(`/attachments?owner_type=purchase_arrival&owner_id=${r.id}&category=${cat}&batch_id=${encodeURIComponent(batchId)}`, f, "files");
+          window.__arrPendingAdd = (window.__arrPendingAdd||[]).filter(x => x !== f);
+        }catch(err){
+          failed.push((f.name || "附件") + "：" + ((err && err.message) || err));
+        }
       }
-      window.__arrPendingAdd=[];
+      if (window.Attach && window.Attach.renderArrAttachments) window.Attach.renderArrAttachments();
+      if (failed.length){
+        $("#ar_err").textContent = `到货单已创建${(r&&r.arrival_no)?("（单号 "+r.arrival_no+"）"):""}，但部分附件上传失败：${failed.join("；")}。请再次点「保存」继续上传（不会重复建单）。`;
+        return;   // 不关弹窗、不清已建单锚点
+      }
     }
+    window.__arrPendingAdd=[];
+    window.__arrCreated=null;
     toast(`已到货${(r&&r.arrival_no)?("，单号 "+r.arrival_no):""}，已按业务单据自动过账库存`,true);closeModal();purSub("arrivals",id); Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));
-  }catch(e){$("#ar_err").textContent=e.message;}}
+  }catch(e){
+    $("#ar_err").textContent = window.__arrCreated
+      ? `到货单已创建，但保存未完成：${e.message}。请再次点「保存」继续（不会重复建单）。`
+      : e.message;
+  } finally { if (_aBtn && _aBtn.isConnected) _aBtn.disabled = false; }}
 // 采购签收：镜像供货侧 newTransfer（ContractSupply.newTransfer）——
 // 关联到货单必选（仅列剩余可签收 > 0 的），数量受该到货单剩余可签收量约束
 // （后端 purchase_signoff_guard 同口径），序列号从到货单已录序列号中勾选子集。
@@ -1504,13 +1530,17 @@ async function newPayment(id){
   // ⚠️ 缓存到模块级 let 供 onPurPaymentPricingApplyChange 判定「无具体项目请款」（不再挂 window）
   _curPurPricingApplies = applies || [];
   let options = '<option value="" selected disabled>请选择对应请款</option>';
-  const open = (_curPurPricingApplies).filter(a => (a.pending_amount || 0) > 0);
+  // F2-07：作废的计价申请不可再被选为「对应请款」（与后端 B4-05 同步）
+  const livePurApplies = (_curPurPricingApplies).filter(a => !a.voided_at);
+  const open = livePurApplies.filter(a => (a.pending_amount || 0) > 0);
   if(applies && applies.length>0){
     if(open.length>0){
       // 申请金额显示**净额请款额**（R-0203）：普通申请 = 含税 − 本笔抵扣，无项目请款按全额
       //   —— 与下拉里的「待付款金额」同口径，避免出现「申请 10 万却只待付 8 万」的矛盾展示。
       const netAmt=(a)=> a.is_lump_sum ? (+a.amount_with_tax||0) : ((+a.amount_with_tax||0) - (+a.deducted_amount||0));
       options += open.map(a=>`<option value="${escA(a.id)}">期数 ${esc(a.period)} | 请款金额 ${fmtMoney(netAmt(a))} | 待付款金额 ${fmtMoney(a.pending_amount)}</option>`).join('');
+    }else if(livePurApplies.length === 0){
+      options += '<option value="" disabled>该合同计价申请均已作废</option>';
     }else{
       options += '<option value="" disabled>该合同计价申请均已全额付款</option>';
     }

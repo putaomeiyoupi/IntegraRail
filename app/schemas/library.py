@@ -65,6 +65,8 @@ class LibraryTagRead(ORMModel):
     child_count: int = 0
     file_count: int = 0    # 挂载本标签（含子孙）的文件数
     system: bool = False   # 系统管理树节点（合同/物资/业务附件）——前端据此隐藏编辑入口
+    #: F6-07：当前账号对该标签子树是否有写授权（上传/改标签页据此把只读标签置灰；None=未计算）
+    can_write: Optional[bool] = None
 
 
 # ------------------------- 资料库标签级权限（2026-09-05） -------------------------

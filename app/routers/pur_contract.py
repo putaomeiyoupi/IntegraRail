@@ -411,6 +411,9 @@ async def update_purchase_contract(
     assert_fresh(c, payload.expected_updated_at, label="该采购合同")
     data = payload.model_dump(exclude_unset=True)
     data.pop("expected_updated_at", None)   # 不是列，别让它走到 setattr
+    # B4-14：改挂的供应商必须存在（不存在直接 400，不让 FK 抛 500/IntegrityError）
+    if data.get("supplier_id") is not None and await db.get(models.Supplier, data["supplier_id"]) is None:
+        raise HTTPException(status_code=400, detail="所选供应商不存在")
     # 审计 P2-#6（保守 A）：采购合同无 effective/expiry 列，故只过状态守卫；
     # 传合并后的最终状态（只看入参放不住「未改状态却仍被拦」这类误伤）。
     ensure_contract_write(

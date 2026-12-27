@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from sqlalchemy import select
+from sqlalchemy import func, select, delete as sa_delete
 from sqlalchemy.ext.asyncio import AsyncSession
 from .. import models, schemas
 from ..constants import ASSET_IN_STOCK, STOCKTAKE_COUNTING, STOCKTAKE_DRAFT, STOCKTAKE_POSTED, STOCKTAKE_RECHECK, STOCKTAKE_VOID
@@ -16,14 +16,13 @@ from fastapi.concurrency import run_in_threadpool
 from ..numbering_alloc import allocate_no
 from ..deps import get_current_user
 from ..money import _d
-from ..warehouse_movement import set_balance as _set_balance
+from ..inventory_actions import stock_adjust
 
 from .warehouse import (
     _ADJUST, _READ, _WRITE, _ZERO,
-    _assert_location_scope, _assert_non_empty, _assert_self_warehouse, _get_stocktake,
+    _assert_location_scope, _assert_self_warehouse, _get_stocktake,
     _get_warehouse, _lock_balance, _material_map, _name_map,
     _now, _q2, _q4, _q6,
- _write_move,
 )
 
 router = APIRouter()
@@ -115,6 +114,18 @@ async def create_stocktake(payload: schemas.StocktakeCreate, db: AsyncSession = 
     return item
 
 
+async def _has_serial_assets(db: AsyncSession, warehouse_id: int, scope) -> bool:
+    """该盘点范围（全仓 / 部分物料）内是否存在在仓一物一码资产（B5-24：真源是资产台账）。"""
+    stmt = select(func.count()).select_from(models.InventoryAsset).where(
+        models.InventoryAsset.warehouse_id == int(warehouse_id),
+        models.InventoryAsset.status == ASSET_IN_STOCK,
+    )
+    if getattr(scope, "scope_type", None) == "partial" and getattr(scope, "material_ids", None):
+        stmt = stmt.where(models.InventoryAsset.material_id.in_(
+            [int(x) for x in scope.material_ids]))
+    return (await db.scalar(stmt) or 0) > 0
+
+
 @router.post("/stocktakes/quick-start", response_model=schemas.StocktakeRead,
              dependencies=[Depends(_WRITE)])
 async def quick_start_stocktake(
@@ -147,7 +158,8 @@ async def quick_start_stocktake(
             stmt = stmt.where(models.StockBalance.location_id.in_(
                 [int(x) for x in payload.location_ids]))
     bals = (await db.execute(stmt.order_by(models.StockBalance.material_id))).scalars().all()
-    if not bals:
+    if not bals and not await _has_serial_assets(db, payload.warehouse_id, payload):
+        # B5-24：一物一码库存真源是资产台账（无数量余额）—— 只有条码的仓也可发起盘点（走扫码）
         raise HTTPException(400, "该范围内没有库存，无需盘点")
 
     # —— 以下才开始写；编号分配行锁持有到唯一 commit ——
@@ -223,7 +235,7 @@ async def start_stocktake(
         if location_ids:
             stmt = stmt.where(models.StockBalance.location_id.in_([int(x) for x in location_ids]))
     bals = (await db.execute(stmt.order_by(models.StockBalance.material_id))).scalars().all()
-    if not bals:
+    if not bals and not await _has_serial_assets(db, wh.id, payload or order):
         raise HTTPException(400, "该范围内没有库存，无需盘点")
 
     for bal in bals:
@@ -321,7 +333,14 @@ async def post_stocktake(sid: int, allow_unlisted: bool = Query(
     items = (await db.execute(
         select(models.WhStocktakeItem).where(models.WhStocktakeItem.order_id == sid)
     )).scalars().all()
-    _assert_non_empty(items, "盘点明细")
+    if not items:
+        # 只有一物一码资产的盘点：明细走扫码记录（WhStocktakeAsset），无数量余额行可调
+        n_scans = await db.scalar(
+            select(func.count()).select_from(models.WhStocktakeAsset)
+            .where(models.WhStocktakeAsset.order_id == sid)
+        ) or 0
+        if not n_scans:
+            raise HTTPException(400, "盘点明细不能为空")
 
     # 未录入的行：默认拒绝（防漏盘），显式 allow_unlisted=true 时按账面数（无差异）处理。
     # ⚠️ 不能默认静默按账面数 —— 那会让"漏盘"看起来像"账实相符"。
@@ -347,6 +366,9 @@ async def post_stocktake(sid: int, allow_unlisted: bool = Query(
                 f"盘点期间发生了出入库或另一张单据已调账。请重新启动盘点后再提交。",
             )
 
+    wh = await db.get(models.Warehouse, int(order.warehouse_id))
+    if wh is None:
+        raise HTTPException(404, "盘点仓不存在")
     adjusted = 0
     for it in items:
         final = _q4(
@@ -360,19 +382,13 @@ async def post_stocktake(sid: int, allow_unlisted: bool = Query(
         it.diff_qty, it.diff_amount = diff_qty, diff_amount
         if diff_qty == 0 and diff_amount == 0:
             continue
-        bal = await _lock_balance(db, order.warehouse_id, it.material_id, it.location_id)
-        new_qty = final
-        new_amount = _q2(_d(it.book_amount) + diff_amount)
-        if new_qty == 0:
-            new_amount = _ZERO
-        _set_balance(bal, new_qty, new_amount)
-        await _write_move(
-            db, warehouse_id=order.warehouse_id, location_id=it.location_id, material_id=it.material_id,
-            biz_type="stocktake_adjust", qty_delta=diff_qty, amount_delta=diff_amount,
-            unit_cost=_q6(it.book_avg_cost),
-            balance_qty=new_qty, balance_amount=new_amount,
-            user_id=user.id, doc_type="stocktake", doc_id=order.id, doc_no=order.order_no,
-            doc_item_id=it.id, remark=it.diff_reason or f"盘点单 {order.order_no} 调账",
+        # 盘点调账 = 统一入库/出库动作（正差入库、负差出库；零数量只调金额）
+        await stock_adjust(
+            db, warehouse=wh, location_id=it.location_id, material_id=int(it.material_id),
+            qty_delta=diff_qty, amount_delta=diff_amount, biz_type="stocktake_adjust",
+            doc_type="stocktake", doc_id=order.id, doc_no=order.order_no, doc_item_id=it.id,
+            user_id=user.id, unit_cost=_q6(it.book_avg_cost),
+            remark=it.diff_reason or f"盘点单 {order.order_no} 调账",
         )
         adjusted += 1
 
@@ -407,6 +423,9 @@ async def delete_stocktake(sid: int, db: AsyncSession = Depends(get_db)):
     order = await _get_stocktake(db, sid)
     if order.status != STOCKTAKE_DRAFT:
         raise HTTPException(400, "只有草稿状态的盘点单可以删除；已启动请作废")
+    # B5-32：清理多态关联（adopt 可能建出 doc_type="stocktake" 的 wh_doc_assets 行）
+    await db.execute(sa_delete(models.WhDocAsset).where(
+        models.WhDocAsset.doc_type == "stocktake", models.WhDocAsset.doc_id == sid))
     await db.delete(order)
     await db.commit()
     return {"ok": True}

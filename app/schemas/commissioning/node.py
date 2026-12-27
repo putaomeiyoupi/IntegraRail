@@ -2,12 +2,26 @@
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..common import ORMModel
 
 
-class ProjectNodeCreate(BaseModel):
+class _NameStripped:
+    """名称字段统一 strip + 非空（B5-20）：`"   "` 不得落成空串。"""
+
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def _strip_name(cls, v):
+        if v is None:
+            return v
+        s = v.strip()
+        if not s:
+            raise ValueError("名称不能为空或纯空白")
+        return s
+
+
+class ProjectNodeCreate(_NameStripped, BaseModel):
     """新建项目节点。parent_id 缺省 = 根（项目一级）。
 
     ⚠️ `contract_id`：**建根时可省略**（= 无合同的内部项目，2026-12-13 订正）；
@@ -23,7 +37,7 @@ class ProjectNodeCreate(BaseModel):
     remark: Optional[str] = Field(default=None, max_length=2000)
 
 
-class ProjectNodeUpdate(BaseModel):
+class ProjectNodeUpdate(_NameStripped, BaseModel):
     """改节点（改名/类型/排序/启停/备注/所属合同）。
 
     ⚠️ `contract_id` 三态：**不传** = 不改；传 `null` = 清空（仅树根，级联子树）；
@@ -61,7 +75,7 @@ class ProjectNodeRead(ORMModel):
 
 
 # ---- 系统分类树（每项目一棵，任意深度） ----
-class CommissioningCategoryCreate(BaseModel):
+class CommissioningCategoryCreate(_NameStripped, BaseModel):
     """向某项目分类树加节点。parent_id 缺省 = 该项目分类树顶级（系统级）。"""
     project_id: int
     parent_id: Optional[int] = None
@@ -70,7 +84,7 @@ class CommissioningCategoryCreate(BaseModel):
     remark: Optional[str] = Field(default=None, max_length=2000)
 
 
-class CommissioningCategoryUpdate(BaseModel):
+class CommissioningCategoryUpdate(_NameStripped, BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     sort_order: Optional[int] = None
     is_active: Optional[bool] = None

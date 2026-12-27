@@ -20,9 +20,13 @@ async function enterApp(){
  *
  *  `opts.fromNav === true` = 由浏览器历史恢复调用（nav_history.js::restore）：
  *  此时不再写历史，否则「后退」会变成「后退 + 新压一条」，历史栈无限增长。 */
+/** 顶层视图 ID 全量清单（F1-02）：`_showView` 与 `auth.logout()` 共用一份 ——
+ *  此前两处各写一份清单，登出漏隐藏 warehouseView/materialView/assetView。 */
+const VIEW_IDS = ["loginView","portalView","mainView","libraryView","userManageView","commissioningView","warehouseView","materialView","assetView"];
+
 function _showView(id, opts){
-  // ⚠️ 新增独立视图必须登记到这里，否则 _showView 只显示目标、不隐藏旧视图 ⇒ 两页叠加
-  ["loginView","portalView","mainView","libraryView","userManageView","commissioningView","warehouseView","materialView","assetView"].forEach(v=>{
+  // ⚠️ 新增独立视图必须登记到 VIEW_IDS，否则 _showView 只显示目标、不隐藏旧视图 ⇒ 两页叠加
+  VIEW_IDS.forEach(v=>{
     const el=document.getElementById(v); if(el) el.classList.add("hidden");
   });
   const el=document.getElementById(id); if(el) el.classList.remove("hidden");
@@ -150,7 +154,7 @@ async function showCommissioning(){
   // 审计 P1-4：懒加载失败时给出可见提示并中止（旧写法会继续调 Commissioning.render() → 白屏）
   try{ await global.lazyLoad("/ui/js/commissioning.js"); }
   catch(e){ toast("调试管理模块加载失败，请检查网络后重试"); return; }
-  Commissioning.render();
+  await Commissioning.render();   // F3-03：等首个页签渲染落定再返回（防与后续 setTab('print') 竞态）
 }
 
 /** 用户管理页（门户→用户管理进入；仅 admin 即 user:manage 可见入口）。
@@ -284,7 +288,7 @@ async function switchTab(tab){
 
   // `_showView` 导出给 nav_history.js::restore 用（按历史重建视图；不对外称作 API，
   // 前缀下划线即"仅限内部调用"——业务代码请走 showMain/showLibrary 等具名入口）。
-  global.App = { enterApp, showPortal, showMain, showLibrary, showCommissioning, showWarehouse, showMaterial, showAsset, showUserManage, gotoWarehouseDoc, _portalAct, closeAllColFilterPops, switchTab, _showView };
+  global.App = { VIEW_IDS, enterApp, showPortal, showMain, showLibrary, showCommissioning, showWarehouse, showMaterial, showAsset, showUserManage, gotoWarehouseDoc, _portalAct, closeAllColFilterPops, switchTab, _showView };
 
   /** 版本提示（2026-10-24）：header 副标题显示**当前运行中后端**的版本号。
    *

@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, File, UploadFile, Query, Response
 from fastapi.concurrency import run_in_threadpool
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,7 +25,7 @@ from .supply import (
 )
 
 
-from .sup_collection import _applied_pending_supply
+from .supply import _applied_pending_supply
 
 router = APIRouter(prefix="/supply-contracts", tags=["供货合同管理"])
 
@@ -116,6 +116,26 @@ async def void_pricing_apply(
             status_code=400,
             detail="该计价申请仍有未作废的收款单引用，请先作废对应收款",
         )
+    # B4-03：作废整笔请款前，须先作废抵扣它的普通申请（否则抵扣池与已抵扣额失衡）
+    if p.is_lump_sum:
+        used = await db.scalar(
+            select(func.count(models.SupplyPricingDeduction.id))
+            .select_from(models.SupplyPricingDeduction)
+            .join(models.PricingApply,
+                  models.PricingApply.id == models.SupplyPricingDeduction.pricing_apply_id)
+            .where(models.SupplyPricingDeduction.lump_pricing_apply_id == paid,
+                   models.PricingApply.voided_at.is_(None))
+        )
+        if used:
+            raise HTTPException(
+                status_code=400,
+                detail="该无项目请款已被其他计价申请抵扣，请先作废对应抵扣方申请",
+            )
+    # B4-03：作废后释放本笔作为抵扣方占用的额度（删除其抵扣行，后续申请不再被它挡住）
+    await db.execute(
+        delete(models.SupplyPricingDeduction)
+        .where(models.SupplyPricingDeduction.pricing_apply_id == paid)
+    )
 
     for it in (p.items or []):
         if not isinstance(it, dict):
@@ -284,9 +304,11 @@ async def create_pricing_apply(
     await db.flush()  # 拿 rec.id 供抵扣行外键（R-0203）
     if d > Decimal("0.001"):
         # FIFO：按无项目请款 id 升序消化本次抵扣额（可跨多笔，Σ == d 由校验①保证可分完）
+        # B4-03：选池排除作废整笔请款；已占用额只统计「抵扣方未作废」的抵扣行（与 deducted 同口径）。
         lumps = (await db.execute(
             select(models.PricingApply)
-            .where(models.PricingApply.contract_id == cid, models.PricingApply.is_lump_sum.is_(True))
+            .where(models.PricingApply.contract_id == cid, models.PricingApply.is_lump_sum.is_(True),
+                   models.PricingApply.voided_at.is_(None))
             .order_by(models.PricingApply.id)
         )).scalars().all()
         taken: dict = {}
@@ -298,7 +320,10 @@ async def create_pricing_apply(
                         models.SupplyPricingDeduction.lump_pricing_apply_id,
                         func.coalesce(func.sum(models.SupplyPricingDeduction.amount), 0),
                     )
-                    .where(models.SupplyPricingDeduction.lump_pricing_apply_id.in_([lump.id for lump in lumps]))
+                    .join(models.PricingApply,
+                          models.PricingApply.id == models.SupplyPricingDeduction.pricing_apply_id)
+                    .where(models.SupplyPricingDeduction.lump_pricing_apply_id.in_([lump.id for lump in lumps]),
+                           models.PricingApply.voided_at.is_(None))
                     .group_by(models.SupplyPricingDeduction.lump_pricing_apply_id)
                 )).all()
             }
@@ -403,7 +428,8 @@ async def list_pricing_applies(cid: int,
                 models.SupplyCollection.pricing_apply_id,
                 func.sum(models.SupplyCollection.amount),
             )
-            .where(models.SupplyCollection.pricing_apply_id.in_([a.id for a in applies]))
+            .where(models.SupplyCollection.pricing_apply_id.in_([a.id for a in applies]),
+                   models.SupplyCollection.voided_at.is_(None))  # B4-01：作废收款不计入
             .group_by(models.SupplyCollection.pricing_apply_id)
         )).all()
         recv_map = {pid: total for pid, total in rows}

@@ -615,13 +615,26 @@ async def _process_one(db: AsyncSession, job_id: int) -> None:
             logger.exception("[ingest-worker] 任务 #%s（只重算向量）未捕获异常", job.id)
         await _finish_job(db, job, att, ok=err is None, error=err)
     else:
+        att_id = att.id
         try:
             await pipeline.process_attachment(db, att, cfg, worker=job.worker)
+            await _finish_job(db, job, att)
         except Exception as e:  # noqa: BLE001  pipeline 内部已消化异常，此处为最后兜底
-            att.clean_status = CLEAN_FAILED
-            att.clean_error = f"{type(e).__name__}: {e}"[:1000]
-            logger.exception("[ingest-worker] 任务 #%s 处理时未捕获异常", job.id)
-        await _finish_job(db, job, att)
+            # B2-01：DB 异常后会话可能已 aborted ⇒ 先回滚，再重取 att/job 写失败态
+            #   （否则 commit 抛 PendingRollbackError，任务卡 processing 且失败原因丢失）
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                logger.warning("[ingest-worker] 任务 #%s 失败后回滚异常", job_id, exc_info=True)
+            fresh_att = await db.get(Attachment, att_id)
+            fresh_job = await db.get(IngestJob, job_id)
+            if fresh_att is None or fresh_job is None:
+                logger.exception("[ingest-worker] 任务 #%s 处理异常且记录已不可用", job_id)
+                return
+            fresh_att.clean_status = CLEAN_FAILED
+            fresh_att.clean_error = f"{type(e).__name__}: {e}"[:1000]
+            logger.exception("[ingest-worker] 任务 #%s 处理时未捕获异常", job_id)
+            await _finish_job(db, fresh_job, fresh_att)
 
     await db.commit()
 

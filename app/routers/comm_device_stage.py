@@ -9,6 +9,7 @@ from .. import models, schemas
 from ..database import get_db
 from ..permissions import require_any
 
+from .comm_location import location_subtree_ids
 from .commissioning import (
     _get_category,
     _get_device,
@@ -33,6 +34,7 @@ async def devices_stage_summary(
     node_id: Optional[int] = None,
     category_id: Optional[int] = None,
     template_id: Optional[int] = None,
+    location_id: Optional[int] = None,   # 安装位置子树筛选（与 list_devices 同口径，B5-12）
     frozen: Optional[int] = None,
     status: Optional[str] = None,
     active_state: Optional[str] = None,   # active|inactive|all（空=全部）
@@ -56,8 +58,8 @@ async def devices_stage_summary(
     特化，读不受约束 §12.5 红线）。⚠️ 因此**不返回** `can_write`（那是详情页提交弹窗才要的
     能力提示，列表点串不需要）。
     """
-    if node_id is None and category_id is None and template_id is None:
-        raise HTTPException(422, "请至少按 节点/分类/模板 之一过滤")
+    if node_id is None and category_id is None and template_id is None and location_id is None:
+        raise HTTPException(422, "请至少按 节点/分类/模板/位置 之一过滤")
     if limit < 1 or limit > 1000:
         raise HTTPException(422, "limit 应在 1..1000 之间")
     if offset < 0:
@@ -85,7 +87,7 @@ async def devices_stage_summary(
                     continue
                 ids.add(cur)
                 stack.extend(children_of.get(cur, []))
-    stmt = select(models.Device).order_by(models.Device.id).limit(limit).offset(offset)
+    stmt = select(models.Device).order_by(models.Device.id)
     if node_id is not None:
         stmt = stmt.where(models.Device.project_node_id.in_(ids or {node_id}))
     if category_id is not None:
@@ -94,6 +96,12 @@ async def devices_stage_summary(
     if template_id is not None:
         await _get_template(db, template_id)
         stmt = stmt.where(models.Device.template_id == template_id)
+    if location_id is not None:
+        loc_ids = await location_subtree_ids(db, location_id)
+        stmt = stmt.where(models.Device.location_id.in_(loc_ids))
+    # B5-11：可见性下推 SQL（与 list_devices 同构）—— 先分页后 Python 过滤会让受限账号某页缺行
+    if vis is not None:
+        stmt = stmt.where(models.Device.project_node_id.in_(vis))
     if frozen is not None:
         stmt = stmt.where(models.Device.is_frozen.is_(bool(frozen)))
     if status is not None:
@@ -115,9 +123,8 @@ async def devices_stage_summary(
             stmt = stmt.where(models.Device.is_void.is_(True))
         elif void_state != "all":
             raise HTTPException(422, "void_state 仅支持 registered|void|all")
+    stmt = stmt.limit(limit).offset(offset)
     rows = (await db.execute(stmt)).scalars().all()
-    if vis is not None:
-        rows = [d for d in rows if d.project_node_id in vis]
     if not rows:
         return []
     dev_ids = [d.id for d in rows]
@@ -182,6 +189,10 @@ async def device_stage_progress(
       （手工建档 / 存量未回填设备会命中）。
     """
     dev = await _get_device(db, device_id)
+    # B5-10：与同域 `list_device_records` 同口径的节点 ACL 读闸（缺失时跨项目可读阶段进度）。
+    vis = await _visible_node_ids(db, user)
+    if vis is not None and dev.project_node_id not in vis:
+        raise HTTPException(403, "无权查看该设备")
     project_id = await _project_root_of(db, dev.project_node_id)
     stages = await _stages_of_project(db, project_id)          # 含停用（skipped 要显示）
     states = await _stage_states_of_device(db, dev.id)

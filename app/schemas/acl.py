@@ -82,6 +82,9 @@ class ContractPermissionMatrixRow(BaseModel):
 
     user_id: int
     username: str
+    # F5-02：矩阵行是合同级授权段的**行来源**（后端全量用户，含停用）⇒ 带上展示所需的姓名/状态。
+    full_name: Optional[str] = None
+    is_active: bool = True
     is_super_admin: bool
     global_codes: List[str] = Field(default_factory=list)
     contract_effects: dict[str, str] = Field(default_factory=dict)  # code -> 'grant'|'deny'

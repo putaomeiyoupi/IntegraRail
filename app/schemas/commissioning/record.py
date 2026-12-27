@@ -7,6 +7,15 @@ from pydantic import BaseModel, Field, model_validator
 from ..common import ORMModel
 
 
+def _no_dup_item_no(items):
+    """B5-14：同一轮内 item_no 不得重复（否则撞 uq_cri_record_item ⇒ 500）。"""
+    nos = [it.item_no for it in items]
+    if len(nos) != len(set(nos)):
+        dup = sorted({n for n in nos if nos.count(n) > 1})
+        raise ValueError(f"调试项编号重复：{dup}")
+    return items
+
+
 class RecordItemIn(BaseModel):
     item_no: int = Field(ge=1)
     result: Literal["passed", "failed"]
@@ -88,6 +97,7 @@ class RecordCreateIn(BaseModel):
         """
         if self.asset_code and self.external:
             raise ValueError("实物码与「非本公司采购（无实物码）」只能二选一")
+        _no_dup_item_no(self.items)
         return self
 
 
@@ -103,6 +113,12 @@ class RecordUpdateIn(BaseModel):
     performer_name: Optional[str] = Field(default=None, max_length=200)
     items: Optional[List[RecordItemIn]] = None
     summary: Optional[str] = Field(default=None, max_length=4000)
+
+    @model_validator(mode="after")
+    def _items_unique(self):
+        if self.items is not None:
+            _no_dup_item_no(self.items)
+        return self
 
 
 class RecordItemRead(ORMModel):

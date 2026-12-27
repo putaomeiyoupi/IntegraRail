@@ -212,12 +212,21 @@ class PricingApplyRow(BaseModel):
 
 
 class PricingApplyCreate(BaseModel):
-    period: str = Field(max_length=60)
+    period: str = Field(min_length=1, max_length=60)
     apply_date: date
     rows: List[PricingApplyRow]                       # 普通计价申请明细；无具体项目请款时为空
     is_lump_sum: bool = False                          # 无具体项目请款（整笔请款）：True 时不挂明细，只填含税请款金额
     amount_with_tax: Optional[float] = Field(default=None, ge=0, le=MAX_AMOUNT)  # 无具体项目请款的含税金额；is_lump_sum=True 时必填
     deduct_amount: float = Field(default=0, ge=0, le=MAX_AMOUNT)  # 本次抵扣（R-0203）：普通申请声明「本笔含税金额中核销历史无项目请款的部分」；is_lump_sum=True 时忽略
+
+
+    @field_validator("period", mode="before")
+    @classmethod
+    def _period_stripped(cls, v):
+        """B5-02：期数去首尾空白后再做非空校验（空串会占掉 uq_pricing_applies_period）。"""
+        if isinstance(v, str):
+            v = v.strip()
+        return v
 
 
 class PricingApplyRead(ORMModel):
@@ -341,6 +350,7 @@ class SupplyQtyAdjustImportResult(BaseModel):
     missing_code: int                     # 缺少物资编码的行数
     bad_value: int                        # 调整后数量非法的行数
     below_child: int = 0                  # 调整后数量低于已发生业务量的行数
+    ambiguous: int = 0                    # 物资编码匹配到多条明细（同物资多分类）的行数（B4-11）
     no_change: int                        # 调整后数量与原计划量相同/留空的跳过行数
     adjusted_count: int                   # 实际发生变更的行数
     log: List[SupplyQtyAdjustImportLogItem]
@@ -524,12 +534,21 @@ class PurchasePricingApplyRow(BaseModel):
 
 
 class PurchasePricingApplyCreate(BaseModel):
-    period: str = Field(max_length=60)
+    period: str = Field(min_length=1, max_length=60)
     apply_date: date
     rows: List[PurchasePricingApplyRow]                   # 普通计价申请明细；无具体项目请款时为空
     is_lump_sum: bool = False                          # 无具体项目请款（整笔请款）：True 时不挂明细，只填含税请款金额
     amount_with_tax: Optional[float] = Field(default=None, ge=0, le=MAX_AMOUNT)  # 无具体项目请款的含税金额；is_lump_sum=True 时必填
     deduct_amount: float = Field(default=0, ge=0, le=MAX_AMOUNT)  # 本次抵扣（R-0203）：普通申请声明「本笔含税金额中核销历史无项目请款的部分」；is_lump_sum=True 时忽略
+
+
+    @field_validator("period", mode="before")
+    @classmethod
+    def _period_stripped(cls, v):
+        """B5-02：期数去首尾空白后再做非空校验（空串会占掉 uq_pricing_applies_period）。"""
+        if isinstance(v, str):
+            v = v.strip()
+        return v
 
 
 class PurchasePricingApplyRead(ORMModel):

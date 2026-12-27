@@ -609,14 +609,39 @@ def _maybe_transcribe(
 
 
 # --- OOXML（zip + XML）--------------------------------------------------------
+# B2-03：OOXML 解压上限（防 zip bomb 在 worker 进程里 OOM —— 100MB 的压缩上传可解出 GB 级 XML）
+_ZIP_MAX_MEMBER_BYTES = 50 * 1024 * 1024
+_ZIP_MAX_TOTAL_BYTES = 200 * 1024 * 1024
+_ZIP_MAX_RATIO = 100
+_ZIP_RATIO_MIN_SIZE = 1 * 1024 * 1024   # 小于 1MB 的成员不按压缩比拦（正常 XML 压缩比可较高）
+
+
 def _zip_xml_text(data: bytes, member_pred, tag_pattern: re.Pattern) -> str | None:
-    """通用 OOXML 文本抽取：从 zip 成员里抓指定标签的文本内容。"""
+    """通用 OOXML 文本抽取：从 zip 成员里抓指定标签的文本内容。
+
+    B2-03：读取前按 zip 目录中的 `file_size`/`compress_size` 判上限（成员 ≤50MB、
+    合计 ≤200MB、>1MB 的成员压缩比 ≤100），并用 `zf.open` 流式读取截断上限。
+    """
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         parts: list[str] = []
+        total = 0
         for name in zf.namelist():
             if not member_pred(name):
                 continue
-            xml = zf.read(name).decode("utf-8", errors="replace")
+            zi = zf.getinfo(name)
+            if zi.file_size > _ZIP_MAX_MEMBER_BYTES:
+                raise ValueError(f"压缩包成员 {name} 解压后过大（{zi.file_size} 字节）")
+            total += int(zi.file_size or 0)
+            if total > _ZIP_MAX_TOTAL_BYTES:
+                raise ValueError("压缩包解压总量超过上限")
+            if (zi.compress_size and zi.file_size >= _ZIP_RATIO_MIN_SIZE
+                    and zi.file_size / zi.compress_size > _ZIP_MAX_RATIO):
+                raise ValueError(f"压缩包成员 {name} 压缩比异常（>{_ZIP_MAX_RATIO}）")
+            with zf.open(name) as fh:
+                raw = fh.read(_ZIP_MAX_MEMBER_BYTES + 1)
+            if len(raw) > _ZIP_MAX_MEMBER_BYTES:
+                raise ValueError(f"压缩包成员 {name} 解压后过大")
+            xml = raw.decode("utf-8", errors="replace")
             # 按「文本节点」切：<w:t>正文</w:t> —— 先抽各文本标签内容再拼接
             for m in tag_pattern.finditer(xml):
                 inner = _XML_TAG.sub("", m.group(1))

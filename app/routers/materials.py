@@ -575,6 +575,8 @@ async def copy_material(mid: int, payload: schemas.MaterialCopyIn,
         category=src.category,
         version_tag=payload.version_tag,
         is_whole_unit=(src.is_whole_unit if payload.is_whole_unit is None else bool(payload.is_whole_unit)),
+        # B5-38：schema 已支持 tracking_mode（缺省继承源物资），此前未读取 ⇒ serial 被复制成 quantity
+        tracking_mode=(payload.tracking_mode or src.tracking_mode or "quantity"),
         supersedes_material_id=int(src.id),
         is_active=True,
     )

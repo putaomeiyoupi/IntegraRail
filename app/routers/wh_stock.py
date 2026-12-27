@@ -24,11 +24,13 @@ from ..export_xlsx import (
 from ..helpers import paginate_rows, read_import_excel, read_import_excel
 from ..money import _d
 from ..permissions import require_any
-from ..warehouse_movement import avg_cost as _avg_cost, set_balance as _set_balance
+from ..warehouse_movement import avg_cost as _avg_cost
+from .. import inventory_ledger as ledger
+from ..inventory_actions import stock_adjust
 from .warehouse import (
     MAX_IMPORT_ROWS, _LIKE_ESCAPE, _MOVE_BIZ_LABELS, _POST, _Q4, _READ, _ZERO,
     _ensure_balance_rows, _get_warehouse, _lock_balance, _name_map,
-    _owned_warehouse_ids, _q2, _q4, _q6, _write_move, escape_like,
+    _owned_warehouse_ids, _q2, _q4, _q6, escape_like,
 )
 
 router = APIRouter()
@@ -70,7 +72,54 @@ def _stock_stmt(
         stmt = stmt.where(or_(
             models.Material.code.ilike(kw, escape=_LIKE_ESCAPE), models.Material.name.ilike(kw, escape=_LIKE_ESCAPE), models.Material.spec.ilike(kw, escape=_LIKE_ESCAPE),
         ))
+    # B5-24 方案 C′：一物一码库存真源是 inventory_assets（不再维护数量余额），
+    # 余额侧查询排除 serial，由 `_stock_rows` 用资产台账派生行合并。
+    stmt = stmt.where(or_(models.Material.tracking_mode.is_(None),
+                          models.Material.tracking_mode != "serial"))
     return stmt
+
+
+async def _stock_rows(
+    db: AsyncSession, *,
+    warehouse_id: Optional[int] = None, material_id: Optional[int] = None,
+    q: Optional[str] = None, only_nonzero: bool = True,
+    include_external: bool = False, location_id: Optional[int] = None,
+) -> list[tuple]:
+    """库存总览的合并行（数量物料读余额 + 一物一码读资产台账，按仓序/物料码排序）。
+
+    返回元组形状与 `_stock_stmt` 的 select 完全一致：
+    ``(bal, wh_name, wh_code, loc_code, Material, owner_type, owner_name, is_virtual)``；
+    一物一码行的 `bal` 是 `ledger.DerivedBalance`（同形只读视图）。
+    """
+    rows = list((await db.execute(_stock_stmt(
+        warehouse_id=warehouse_id, material_id=material_id, q=q,
+        only_nonzero=only_nonzero, include_external=include_external, location_id=location_id,
+    ))).all())
+    serial = await ledger.serial_stock_rows(
+        db, warehouse_id=warehouse_id, material_id=material_id, location_id=location_id,
+        q=q, include_external=include_external,
+    )
+    sort_ids = {int(r[0].warehouse_id) for r in rows} | {r["warehouse_id"] for r in serial}
+    sort_map: dict[int, int] = {}
+    if sort_ids:
+        sort_map = {int(i): int(so or 0) for i, so in (await db.execute(
+            select(models.Warehouse.id, models.Warehouse.sort_order)
+            .where(models.Warehouse.id.in_(sort_ids))
+        )).all()}
+    merged: list[tuple] = list(rows)
+    for r in serial:
+        if not only_nonzero and r["qty"] == 0:
+            continue
+        bal = ledger.DerivedBalance(
+            id=0, warehouse_id=r["warehouse_id"], location_id=r["location_id"],
+            material_id=r["material_id"], qty=r["qty"], amount=r["amount"],
+            updated_at=r["updated_at"],
+        )
+        merged.append((bal, r["wh_name"], r["wh_code"], r["loc_code"], r["material"],
+                       r["owner_type"], r["owner_name"], r["is_virtual"]))
+    merged.sort(key=lambda t: (sort_map.get(int(t[0].warehouse_id), 0),
+                               int(t[0].warehouse_id), t[4].code or ""))
+    return merged
 
 
 @router.get("/stock", response_model=List[schemas.StockBalanceRead], dependencies=[Depends(_READ)])
@@ -86,13 +135,12 @@ async def list_stock(
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = _stock_stmt(
-        warehouse_id=warehouse_id, material_id=material_id, q=q,
+    # ⚠️ 多列 select 不能用 helpers.paginate（它走 .scalars()，会把行压成单列 ⇒ 解包 TypeError）
+    # ⇒ 先取全量再交给 paginate_rows（内存版，不做 scalars，X-Total-Count 由它写）
+    all_rows = await _stock_rows(
+        db, warehouse_id=warehouse_id, material_id=material_id, q=q,
         only_nonzero=only_nonzero, include_external=include_external, location_id=location_id,
     )
-    # ⚠️ 多列 select 不能用 helpers.paginate（它走 .scalars()，会把行压成单列 ⇒ 解包 TypeError）
-    # ⇒ 先 `.all()` 再交给 paginate_rows（内存版，不做 scalars，X-Total-Count 由它写）
-    all_rows = (await db.execute(stmt)).all()
     rows = paginate_rows(all_rows, response=response, limit=limit, offset=offset,
                          capacity_name="stock_balances")
     out = []
@@ -141,11 +189,10 @@ async def export_stock(
     db: AsyncSession = Depends(get_db),
 ):
     """库存总览导出 xlsx（筛选口径与列表页**同一个** ``_stock_stmt``）。"""
-    stmt = _stock_stmt(
-        warehouse_id=warehouse_id, material_id=material_id, q=q,
+    rows = await _stock_rows(
+        db, warehouse_id=warehouse_id, material_id=material_id, q=q,
         only_nonzero=only_nonzero, include_external=include_external, location_id=location_id,
     )
-    rows = (await db.execute(stmt)).all()
     data = await run_in_threadpool(build_stock_balances_xlsx, rows)
     return xlsx_response(data, "stock_balances.xlsx")
 
@@ -255,8 +302,11 @@ async def import_stock(
         if w.owner_type == models.OWNER_SELF and w.is_active
     }
     wh_all_codes = {str(w.code).strip().lower() for w in wh_all}
+    # B5-31：只收启用中的库位（停用库位不得再被期初建账命中）
     loc_rows = (await db.execute(select(models.WarehouseLocation))).scalars().all()
-    loc_by_key = {(int(loc.warehouse_id), str(loc.code).strip().lower()): loc for loc in loc_rows}
+    loc_by_key = {(int(loc.warehouse_id), str(loc.code).strip().lower()): loc
+                  for loc in loc_rows if loc.is_active}
+    loc_all_keys = {(int(loc.warehouse_id), str(loc.code).strip().lower()) for loc in loc_rows}
     mat_all = (await db.execute(select(models.Material))).scalars().all()
     mat_by_code = {str(m.code).strip().lower(): m for m in mat_all if m.is_active}
     mat_all_codes = {str(m.code).strip().lower() for m in mat_all}
@@ -304,9 +354,16 @@ async def import_stock(
         loc_code = _imp_cell(row, idx["loc_code"])
         loc = None
         if loc_code:
-            loc = loc_by_key.get((int(wh.id), loc_code.strip().lower()))
+            loc_key = (int(wh.id), loc_code.strip().lower())
+            loc = loc_by_key.get(loc_key)
             if loc is None:
-                failed.append({"row": i, "reason": f"该仓下没有库位编码「{loc_code}」",
+                reason = ("该库位已停用：期初导入只允许启用中的库位" if loc_key in loc_all_keys
+                          else f"该仓下没有库位编码「{loc_code}」")
+                failed.append({"row": i, "reason": reason,
+                               "warehouse_code": wh_code, "material_code": mat_code})
+                continue
+            if not wh.location_enabled:
+                failed.append({"row": i, "reason": "该仓未启用库位管理，不能填库位编码",
                                "warehouse_code": wh_code, "material_code": mat_code})
                 continue
         elif wh.location_enabled:
@@ -336,21 +393,19 @@ async def import_stock(
         # M6：所有数值/非负校验通过后再占用去重键，失败行不得挡住后续同键合法行
         seen.add(key)
 
-        await _ensure_balance_rows(db, int(wh.id), [(int(mat.id), int(loc.id) if loc else None)])
-        bal = await _lock_balance(db, int(wh.id), int(mat.id), int(loc.id) if loc else None)
+        loc_id = int(loc.id) if loc else None
+        await _ensure_balance_rows(db, int(wh.id), [(int(mat.id), loc_id)])
+        bal = await _lock_balance(db, int(wh.id), int(mat.id), loc_id)
         cur_qty, cur_amt = _q4(_d(bal.qty)), _q2(_d(bal.amount))
         dq, da = _q4(target_qty - cur_qty), _q2(target_amt - cur_amt)
         if dq == 0 and da == 0:
             unchanged += 1
             continue
-        _set_balance(bal, target_qty, target_amt)
-        await _write_move(
-            db, warehouse_id=int(wh.id), location_id=int(loc.id) if loc else None,
-            material_id=int(mat.id), biz_type="init",
-            qty_delta=dq, amount_delta=da,
-            unit_cost=_q6(da / dq) if dq else _ZERO,
-            balance_qty=target_qty, balance_amount=target_amt,
-            user_id=user.id, doc_type="init_import",
+        # 期初导入 = 按差额走统一入库/出库动作（正差入库、负差出库、零数量只调金额）
+        await stock_adjust(
+            db, warehouse=wh, location_id=loc_id, material_id=int(mat.id),
+            qty_delta=dq, amount_delta=da, biz_type="init", doc_type="init_import",
+            doc_id=None, user_id=user.id, unit_cost=_q6(da / dq) if dq else _ZERO,
             remark=(_imp_cell(row, idx["remark"]) or "") + f"（期初导入 第{i}行）",
         )
         net_qty_delta += dq
@@ -631,9 +686,13 @@ async def stock_material_options(
         select(models.StockBalance, models.Material)
         .join(models.Material, models.Material.id == models.StockBalance.material_id)
         .where(models.StockBalance.warehouse_id == warehouse_id)
+        # B5-24：一物一码不进数量余额（其可用量下面由资产台账派生）
+        .where(or_(models.Material.tracking_mode.is_(None),
+                   models.Material.tracking_mode != "serial"))
         .order_by(models.Material.code)
         .limit(limit)
     )
+    kit_ids: set[int] = set()
     if exclude_kits:
         kit_ids = await bom.product_ids(db)
         if kit_ids:
@@ -643,7 +702,7 @@ async def stock_material_options(
         stmt = stmt.where(or_(models.Material.code.ilike(kw, escape=_LIKE_ESCAPE), models.Material.name.ilike(kw, escape=_LIKE_ESCAPE),
                              models.Material.spec.ilike(kw, escape=_LIKE_ESCAPE)))
     rows = (await db.execute(stmt)).all()
-    return [
+    out = [
         {
             "material_id": m.id, "code": m.code, "name": m.name, "spec": m.spec, "unit": m.unit,
             # 一物一码标记（2026-12-10）：出库表单要据此把该行切成「选码」模式 ——
@@ -654,5 +713,22 @@ async def stock_material_options(
         }
         for bal, m in rows
     ]
+    # B5-24 方案 C′：一物一码不进数量余额 ⇒ 可用物料从资产台账派生（按物料汇总，仅本仓）
+    seen = {int(v) for v in (x["material_id"] for x in out) if isinstance(v, int)}
+    for r in await ledger.serial_stock_rows(db, warehouse_id=warehouse_id, q=q):
+        m = r["material"]
+        if int(m.id) in seen:
+            continue
+        if exclude_kits and m.id in kit_ids:
+            continue
+        qty = _d(r["qty"])
+        out.append({
+            "material_id": m.id, "code": m.code, "name": m.name, "spec": m.spec, "unit": m.unit,
+            "tracking_mode": "serial", "location_id": r["location_id"],
+            "qty": float(qty),
+            "avg_cost": float(_q6(_d(r["amount"]) / qty)) if qty else 0.0,
+        })
+        seen.add(int(m.id))
+    return out[:limit]
 
 

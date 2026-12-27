@@ -192,17 +192,12 @@ def _matchable(a: str, b: str) -> bool:
     )
 
 
-def align(content: str, src_lines: Sequence[str]) -> tuple[list[int], str]:
-    """把块内每一行**贪心单调**锚到 ``src_lines`` 的下标（允许行缺席）。
-
-    返回 ``(下标列表, 判定)``；判定 ∈ ``ok`` / ``short_only`` / ``no_anchor`` /
-    ``low_coverage`` / ``span_too_wide``。**判定不是 ``ok`` 就不要用它的下标**。
-    """
+def _align_full(content: str, src_lines: Sequence[str]) -> tuple[list[int], str, float]:
+    """``align`` 的内部实现：额外返回真实覆盖率 ``matched / len(eff)``（B2-05）。"""
     a = [norm(ln) for ln in content_lines(content)]
     eff = [i for i, t in enumerate(a) if len(t) >= _MIN_LINE]
     if not eff:
-        # 全是短行 ⇒ **无法判定**（不是"锚不上"；与失败分开统计）
-        return [], "short_only"
+        return [], "short_only", 0.0
     b = [norm(s) for s in src_lines]
     j = 0
     mapped: list[int] = []
@@ -220,14 +215,24 @@ def align(content: str, src_lines: Sequence[str]) -> tuple[list[int], str]:
         if i in eff:
             matched += 1
     if not mapped or not matched:
-        return [], "no_anchor"
+        return [], "no_anchor", 0.0
     ratio = matched / len(eff)
     span_ratio = (max(mapped) - min(mapped) + 1) / len(mapped)
     if ratio < MIN_COVERAGE:
-        return mapped, "low_coverage"
+        return mapped, "low_coverage", ratio
     if span_ratio > MAX_SPAN_RATIO:
-        return mapped, "span_too_wide"
-    return mapped, "ok"
+        return mapped, "span_too_wide", ratio
+    return mapped, "ok", ratio
+
+
+def align(content: str, src_lines: Sequence[str]) -> tuple[list[int], str]:
+    """把块内每一行**贪心单调**锚到 ``src_lines`` 的下标（允许行缺席）。
+
+    返回 ``(下标列表, 判定)``；判定 ∈ ``ok`` / ``short_only`` / ``no_anchor`` /
+    ``low_coverage`` / ``span_too_wide``。**判定不是 ``ok`` 就不要用它的下标**。
+    """
+    mapped, verdict, _ratio = _align_full(content, src_lines)
+    return mapped, verdict
 
 
 def locate(content: str, pages: Sequence[PageGeom]) -> Optional[ChunkGeom]:
@@ -238,7 +243,7 @@ def locate(content: str, pages: Sequence[PageGeom]) -> Optional[ChunkGeom]:
     for pg in pages:
         if not pg.usable:
             continue
-        idx, verdict = align(content, pg.lines)
+        idx, verdict, matched_ratio = _align_full(content, pg.lines)
         if verdict != "ok":
             continue
         xs0 = [pg.rects[i][0] for i in idx]
@@ -251,9 +256,8 @@ def locate(content: str, pages: Sequence[PageGeom]) -> Optional[ChunkGeom]:
         clamp = lambda v: min(1.0, max(0.0, v))
         bbox = (clamp(min(xs0) / w), clamp(min(ys0) / h),
                 clamp(max(xs1) / w), clamp(max(ys1) / h))
-        eff = [i for i, t in enumerate(norm(ln) for ln in content_lines(content))
-               if len(t) >= _MIN_LINE]
-        cov = (sum(1 for i in idx if i in eff) / len(eff)) if eff else 0.0
+        # B2-05：覆盖率直接取 align 判定的同一分子/分母（旧实现拿源行下标与块内行下标错位取交集）
+        cov = matched_ratio
         span_ratio = (max(idx) - min(idx) + 1) / len(idx)
         return ChunkGeom(bbox=bbox, page=pg.page, coverage=cov, span_ratio=span_ratio)
     return None

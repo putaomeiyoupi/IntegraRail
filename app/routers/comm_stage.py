@@ -38,6 +38,7 @@ from sqlalchemy.exc import IntegrityError  # 审计 P3-3：delete_stage / delete
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
+from ..constants import COMMISSIONING_PENDING
 from ..commissioning_perm import project_node_write_reason, stage_write_reason
 from ..database import get_db
 from ..permissions import require_permission, require_any
@@ -397,7 +398,9 @@ async def delete_stage(
                         .where(models.CommissioningRecord.stage_id == stage.id))) or 0:
         raise HTTPException(400, "该阶段已有调试记录，不能删除（可停用）")
     if (await db.scalar(select(func.count(models.CommissioningDeviceStageState.id))
-                        .where(models.CommissioningDeviceStageState.stage_id == stage.id))) or 0:
+                        .where(models.CommissioningDeviceStageState.stage_id == stage.id,
+                               models.CommissioningDeviceStageState.status
+                               != COMMISSIONING_PENDING))) or 0:
         raise HTTPException(400, "该阶段已有设备结论，不能删除（可停用）")
     dependents = (await db.execute(
         select(models.CommissioningStage.name)

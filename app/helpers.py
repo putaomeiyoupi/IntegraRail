@@ -124,11 +124,15 @@ def load_xlsx_rows(content: bytes):
     返回 ``None`` 表示工作簿没有活动工作表（调用方按「Excel 文件无工作表」400 处理）；
     解析失败由 openpyxl 自然抛异常，调用方统一翻成「无法解析 Excel 文件」。
     """
-    wb = load_workbook(io.BytesIO(content), read_only=False, data_only=True)
-    ws = wb.active
-    if ws is None:
-        return None
-    return list(ws.iter_rows(values_only=True))
+    # B6-08：read_only=True 流式解析（不建全量 Cell/样式对象）—— 100MB 级 .xlsx 不再内存放大数倍
+    wb = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        if ws is None:
+            return None
+        return list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
 
 
 async def read_import_excel(

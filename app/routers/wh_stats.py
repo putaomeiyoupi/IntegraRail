@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import models, schemas
+from .. import inventory_ledger as ledger, models, schemas
+from ..constants import ASSET_DELIVERED, ASSET_SCRAPPED, ASSET_STATUSES
 from ..database import get_db
 from ..money import _d
 from .warehouse import (
@@ -15,6 +16,57 @@ from .warehouse import (
 )
 
 router = APIRouter()
+
+
+async def _customer_on_hand(db: AsyncSession, wh_ids: list[int]):
+    """客户处现存：数量物料读客户仓余额 + 一物一码读资产台账（在仓状态，按仓×物料）。"""
+    on_hand: dict[int, list[Decimal]] = {}
+    by_wh: dict[int, list] = {wid: [0, _ZERO, _ZERO] for wid in wh_ids}
+    if not wh_ids:
+        return on_hand, by_wh
+
+    def _acc(wid: int, mid: int, q: Decimal, a: Decimal) -> None:
+        slot = on_hand.setdefault(mid, [_ZERO, _ZERO])
+        slot[0] += q; slot[1] += a
+        row = by_wh.setdefault(wid, [0, _ZERO, _ZERO])
+        row[0] += 1; row[1] += q; row[2] += a
+
+    rows = (await db.execute(text(
+        "SELECT b.warehouse_id, b.material_id, SUM(b.qty) AS q, SUM(b.amount) AS a "
+        "  FROM stock_balances b "
+        "  JOIN materials m ON m.id = b.material_id "
+        " WHERE b.warehouse_id = ANY(:ids) AND b.qty <> 0 "
+        "   AND COALESCE(m.tracking_mode, 'quantity') <> 'serial' "
+        " GROUP BY b.warehouse_id, b.material_id"
+    ), {"ids": wh_ids})).all()
+    for r in rows:
+        _acc(int(r.warehouse_id), int(r.material_id), _d(r.q), _d(r.a))
+    for wid, mid, q, a in await ledger.serial_warehouse_map(db, wh_ids):
+        _acc(wid, mid, q, a)
+    return on_hand, by_wh
+
+
+async def _customer_delivered(db: AsyncSession, wh_ids: list[int], customer_id: int):
+    """客户累计交付：数量物料读客户仓流水（净额）+ 一物一码读已交付且归属该客户的资产。"""
+    delivered: dict[int, list[Decimal]] = {}
+    if wh_ids:
+        rows = (await db.execute(text(
+            "SELECT v.material_id, SUM(v.qty_delta) AS q, SUM(v.amount_delta) AS a "
+            "  FROM stock_moves v "
+            "  JOIN materials m ON m.id = v.material_id "
+            " WHERE v.warehouse_id = ANY(:ids) "
+            "   AND COALESCE(m.tracking_mode, 'quantity') <> 'serial' "
+            "   AND v.biz_type NOT IN ('out_sale','out_project','out_scrap','out_other','transfer_out') "
+            " GROUP BY v.material_id"
+        ), {"ids": wh_ids})).all()
+        for r in rows:
+            delivered[int(r.material_id)] = [_d(r.q), _d(r.a)]
+    for mid, (q, a) in (await ledger.serial_asset_map(
+        db, statuses=(ASSET_DELIVERED,), customer_id=customer_id
+    )).items():
+        acc = delivered.setdefault(mid, [_ZERO, _ZERO])
+        acc[0] += q; acc[1] += a
+    return delivered
 
 
 # ============================== 客户交付统计 ==============================
@@ -26,9 +78,9 @@ async def customer_summary(customer_id: int = Query(..., description="客户 id"
 
     口径
     ----
-    - **现存**：该客户名下所有客户仓的余额合计（非自有仓 ⇒ 不计入我方库存）；
-    - **累计交付**：从客户仓出库的 + 自有仓直发该客户的（`to_customer_id`），**只算已过账**；
-      作废单据不计入（`status = 'posted'` 已排除 draft / void）。
+    - **现存**：该客户名下所有客户仓的余额合计（quantity）+ 客户仓内 serial 资产件数（B5-24）；
+    - **累计交付**：quantity = 客户仓入库流水净额；serial = 状态已交付且归属该客户的资产；
+      作废单据不计入。
     """
     customer = await db.get(models.Customer, customer_id)
     if customer is None:
@@ -41,36 +93,8 @@ async def customer_summary(customer_id: int = Query(..., description="客户 id"
     )).scalars().all()
     wh_ids = [int(w.id) for w in whs]
 
-    # ① 现存（余额按物料汇总 + 按仓汇总）
-    on_hand: dict[int, list[Decimal]] = {}
-    by_wh: dict[int, list] = {int(w.id): [0, _ZERO, _ZERO] for w in whs}
-    if wh_ids:
-        rows = (await db.execute(text(
-            "SELECT warehouse_id, material_id, SUM(qty) AS q, SUM(amount) AS a "
-            "FROM stock_balances WHERE warehouse_id = ANY(:ids) AND qty <> 0 "
-            "GROUP BY warehouse_id, material_id"
-        ), {"ids": wh_ids})).all()
-        for r in rows:
-            mid = int(r.material_id)
-            q, a = _d(r.q), _d(r.a)
-            acc = on_hand.setdefault(mid, [_ZERO, _ZERO])
-            acc[0] += q; acc[1] += a
-            slot = by_wh.setdefault(int(r.warehouse_id), [0, _ZERO, _ZERO])
-            slot[0] += 1; slot[1] += q; slot[2] += a
-
-    # ② 累计交付（v4：客户仓的入库 = 直供入库 + 移交入库；作废移动的冲销行会抵消）
-    #    - 客户仓上的所有流水，排除「从客户仓再发出」的类别（那些不改变累计交付）
-    delivered: dict[int, list[Decimal]] = {}
-    if wh_ids:
-        rows = (await db.execute(text(
-            "SELECT material_id, SUM(qty_delta) AS q, SUM(amount_delta) AS a "
-            "  FROM stock_moves "
-            " WHERE warehouse_id = ANY(:ids) "
-            "   AND biz_type NOT IN ('out_sale','out_project','out_scrap','out_other','transfer_out') "
-            " GROUP BY material_id"
-        ), {"ids": wh_ids})).all()
-        for r in rows:
-            delivered[int(r.material_id)] = [_d(r.q), _d(r.a)]
+    on_hand, by_wh = await _customer_on_hand(db, wh_ids)
+    delivered = await _customer_delivered(db, wh_ids, customer_id)
 
     mats = await _material_map(db, set(on_hand) | set(delivered))
     rows_out: list[schemas.CustomerSummaryRow] = []
@@ -145,6 +169,19 @@ async def supplier_summary(supplier_id: int = Query(..., description="供应商 
             acc = by_mat.setdefault(int(r.material_id), [_ZERO, _ZERO])
             acc[0] += q
             acc[1] += a
+
+    # 一物一码采购量：不进供应商仓数量余额（B5-24）→ 按入库采购合同所属供应商从资产台账派生
+    # （作废到货的资产已置 scrapped，不计入；其余状态都算「买过」）
+    serial_statuses = tuple(st for st in ASSET_STATUSES if st != ASSET_SCRAPPED)
+    for mid, (q, a) in (await ledger.serial_asset_map(
+        db, statuses=serial_statuses, supplier_id=supplier_id
+    )).items():
+        acc = by_mat.setdefault(mid, [_ZERO, _ZERO])
+        acc[0] += q; acc[1] += a
+        if whs:
+            home = next((w for w in whs if w.is_default), whs[0])
+            slot = by_wh.setdefault(int(home.id), [0, _ZERO, _ZERO])
+            slot[0] += 1; slot[1] += q; slot[2] += a
 
     mats = await _material_map(db, set(by_mat))
     rows_out = []

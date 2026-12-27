@@ -172,8 +172,10 @@ async def _reconcile_balance_moves(db: AsyncSession, issues: list[dict]) -> None
           ) m ON m.warehouse_id = b.warehouse_id
              AND m.material_id  = b.material_id
              AND m.location_id IS NOT DISTINCT FROM b.location_id
-         WHERE b.qty <> COALESCE(m.sum_qty, 0)
-            OR b.amount <> COALESCE(m.sum_amount, 0)
+         JOIN materials mat ON mat.id = b.material_id
+         WHERE COALESCE(mat.tracking_mode, 'quantity') <> 'serial'
+           AND (b.qty <> COALESCE(m.sum_qty, 0)
+                OR b.amount <> COALESCE(m.sum_amount, 0))
          ORDER BY b.warehouse_id, b.material_id
     """))).all()
     for r in rows:
@@ -205,8 +207,9 @@ async def _reconcile_balance_snapshot(db: AsyncSession, issues: list[dict]) -> N
           ) lm ON lm.warehouse_id = b.warehouse_id
               AND lm.material_id  = b.material_id
               AND lm.location_id IS NOT DISTINCT FROM b.location_id
-         WHERE lm.balance_qty <> b.qty
-            OR lm.balance_amount <> b.amount
+         JOIN materials mat ON mat.id = b.material_id
+         WHERE COALESCE(mat.tracking_mode, 'quantity') <> 'serial'
+           AND (lm.balance_qty <> b.qty OR lm.balance_amount <> b.amount)
          ORDER BY b.warehouse_id, b.material_id
     """))).all()
     for r in rows:
@@ -312,6 +315,7 @@ async def _reconcile_kit_negative(db: AsyncSession, issues: list[dict]) -> None:
           JOIN warehouses w ON w.id = b.warehouse_id
           JOIN materials m ON m.id = b.material_id
          WHERE w.owner_type = 'self' AND b.qty < 0
+           AND COALESCE(m.tracking_mode, 'quantity') <> 'serial'
          ORDER BY b.warehouse_id, b.material_id
     """))).all()
     for r in rows:
@@ -380,17 +384,14 @@ async def _reconcile_arrival_dest(db: AsyncSession, issues: list[dict]) -> schem
 
 
 async def _reconcile_assets(db: AsyncSession, issues: list[dict]) -> None:
-    """⑦ 一物一码 ↔ 余额：命中即向 issues 追加差异行。"""
-    # ⑦ R-0291 P2：一物一码 ↔ 余额（serial 物料在库资产成本合计 vs 余额金额）
-    #    双写漂移的兜底：两边同事务写，但一旦有人绕过写路径（直接 UPDATE 余额），这里会报。
-    for a in await asset_service.asset_vs_balance_issues(db):
+    """⑦ 一物一码资产台账自洽性：命中即向 issues 追加差异行（B5-24 方案 C′ 改口径）。"""
+    # B5-24 方案 C′：一物一码真源 = inventory_assets（不再维护数量余额）⇒ 对账 ⑦ 改查
+    # 资产台账自洽性（在库件有仓 / 客户仓交付件归属一致 / 外部仓不得挂我方资产）
+    for a in await asset_service.asset_ledger_issues(db):
         issues.append({
-            "group": "asset_vs_balance",
-            "key": f"物料 #{a['material_id']}",
-            "note": (
-                f"在库资产成本合计 {a['asset_amount']:.2f} ≠ 余额金额 {a['balance_amount']:.2f}"
-                f"（差 {a['diff']:.2f}）"
-            ),
+            "group": "asset_ledger",
+            "key": f"资产 {a['asset_code']}（#{a['asset_id']}）",
+            "note": f"资产台账不自洽：状态 {a['status']}，所在仓 {a['warehouse_id']}",
         })
 
     # R-0328：疑似重复待核实条数（独立计数，不混进 issues —— 它不是账不平）

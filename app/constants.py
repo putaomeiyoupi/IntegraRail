@@ -350,7 +350,6 @@ STATUS_ZH_BY_FAMILY: dict[str, dict[str, str]] = {
     "template_copy": TEMPLATE_COPY_STATUS_ZH,
 }
 
-__all__ = [name for name in globals() if name.isupper()]
 #: 供货下单履约方式（v7，2026-12-14）：待定 / 采购同物料 / 库存销售
 FULFILLMENT_PENDING = "pending"
 FULFILLMENT_PURCHASE = "purchase"
@@ -364,3 +363,7 @@ RESERVATION_RELEASED = "released"
 #: 同合同 SKU 转换状态（v7 P4）
 SKU_CONVERSION_COMPLETED = "completed"
 SKU_CONVERSION_VOIDED = "voided"
+
+# B6-06：__all__ 必须在文件**末尾**求值 —— 以前写在文件中段，其后定义的
+# FULFILLMENT_* / RESERVATION_* / SKU_CONVERSION_* 共 9 个常量不在 __all__ 里。
+__all__ = [name for name in globals() if name.isupper()]

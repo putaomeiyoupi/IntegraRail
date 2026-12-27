@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import models, schemas
+from .. import inventory_ledger as ledger, models, schemas
 from ..constants import CONTRACT_ACTIVE, CONTRACT_DRAFT, DOC_DRAFT, TRANSFER_SHIPPED
 from ..database import get_db
 from ..deps import get_current_user
@@ -129,10 +129,12 @@ async def warehouse_overview(db: AsyncSession = Depends(get_db)):
     不能与「Σ个体成本」或「销售额」比较。逐行口径见 `GET /warehouse/stock` 的
     `tracking_mode` 字段；完整口径表见 `docs/REPORT_BASIS.md`。
 
-    本接口**只读 stock_balances，不读 inventory_assets** —— 这一点很重要：
-    serial 双写余额与资产，若两处都读再相加，金额会翻倍且看起来完全正常。
+    本接口 = 数量物料余额汇总 + 一物一码资产台账派生（B5-24 方案 C′ 后 serial 不再写余额），
+    两者**按物料口径互斥**（serial 只看资产、quantity 只看余额），不会重复相加。
     """
     owned = await _owned_warehouse_ids(db)
+    # B5-24 方案 C′：一物一码不进数量余额 —— 概览 = 数量物料余额汇总 + 资产台账派生
+    serial_sku, serial_qty, serial_amt, serial_low = await ledger.serial_overview(db, owned or [0])
     total_wh = await db.scalar(select(func.count()).select_from(models.Warehouse)) or 0
     active_wh = await db.scalar(
         select(func.count()).select_from(models.Warehouse).where(models.Warehouse.is_active.is_(True))
@@ -183,12 +185,12 @@ async def warehouse_overview(db: AsyncSession = Depends(get_db)):
     return {
         "warehouse_count": int(total_wh),
         "active_warehouse_count": int(active_wh),
-        "sku_count": int(sku),
-        "total_qty": float(_d(qty_sum)),
-        "total_amount": float(_d(amt_sum)),
+        "sku_count": int(sku) + int(serial_sku),
+        "total_qty": float(_d(qty_sum) + serial_qty),
+        "total_amount": float(_d(amt_sum) + serial_amt),
         "transit_qty": float(_d(transit_qty)),
         "transit_amount": float(_d(transit_amt)),
-        "low_stock_count": int(low),
+        "low_stock_count": int(low) + int(serial_low),
         "pending_inbound": int(pending_in),
         "pending_outbound": int(pending_out),
     }

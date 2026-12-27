@@ -76,7 +76,11 @@
       (c.items || []).forEach((it) => {
         const priced = (it.priced_qty == null ? 0 : it.priced_qty);
         const tp = (input[it.id] !== undefined) ? input[it.id] : ((it.arrived_qty || 0) - priced);
-        if (Math.abs(tp) > 1e-9) { const amt = round2((it.unit_price || 0) * tp); count++; sumNoTax += amt; sumTax += round2(amt * (1 + (it.tax_rate || 0))); }
+        // F2-02：与后端 sup_pricing/pur_payment 同口径 —— 逐行**不提前舍入**，先精确累加，末尾统一 round2
+        if (Math.abs(tp) > 1e-9) {
+          const amt = (it.unit_price || 0) * tp;
+          count++; sumNoTax += amt; sumTax += amt * (1 + (it.tax_rate || 0));
+        }
       });
       return { count, sumNoTax: round2(sumNoTax), sumTax: round2(sumTax) };
     }
@@ -217,23 +221,30 @@
       // setDeduct 返回钳制后的值，与后端 0 ≤ d ≤ min(待抵扣, 含税) 同口径。
       const dEl = $("#pzDeduct");
       const deduct = dEl ? setDeduct(dEl.value) : 0;
+      let rec = null;
       try {
         const body = { period, apply_date: date, rows };
         if (dEl) body.deduct_amount = deduct;
-        const rec = await api(`${apiBase}${c.id}/pricing-applies`, { method: "POST", body: JSON.stringify(body) });
-        // 重新拉取合同数据（已申请数量已累加）与申请记录列表，刷新所有相关表格
+        rec = await api(`${apiBase}${c.id}/pricing-applies`, { method: "POST", body: JSON.stringify(body) });
+      } catch (e) { toast('提交失败：' + (e && e.message || e)); return; }
+      // F2-10：POST 成功后的刷新独立容错 —— 刷新失败不得报成「提交失败」（否则用户重试撞期数唯一约束）
+      try {
         const nc = await api(`${apiBase}${c.id}`);
         cfg.data.set(nc);
         clearInput();   // 本期申请已提交：本次申请数量归位默认，避免重复提交累加
         try { cfg.logs.set(await apiAll(`${apiBase}${c.id}/pricing-applies`)); } catch (e) { }
         cfg.render();   // 刷新当前「计价申请」页（已申请数量随之更新）
+      } catch (e) {
         closeModal();
-        // 10 / 8 / 2 三数入 toast（R-0203）：含税申请额、实际申请额（净额）、抵扣额
-        const dedPart = deduct > 0
-          ? `，抵扣无项目请款${fmtMoney(deduct)}，实际申请（含税）${fmtMoney(round2(s.sumTax - deduct))}`
-          : '';
-        toast(`计价申请已提交（${rec.count}项，不含税${fmtMoney(rec.amount_no_tax)}${dedPart}）。已申请数量已更新，可在「物资明细」查看；本次记录已存入「计价申请记录」。`, true);
-      } catch (e) { toast('提交失败：' + (e && e.message || e)); }
+        toast('计价申请已提交，但列表刷新失败：' + ((e && e.message) || e) + '；请手动刷新页面查看最新数据', false);
+        return;
+      }
+      closeModal();
+      // 10 / 8 / 2 三数入 toast（R-0203）：含税申请额、实际申请额（净额）、抵扣额
+      const dedPart = deduct > 0
+        ? `，抵扣无项目请款${fmtMoney(deduct)}，实际申请（含税）${fmtMoney(round2(s.sumTax - deduct))}`
+        : '';
+      toast(`计价申请已提交（${rec.count}项，不含税${fmtMoney(rec.amount_no_tax)}${dedPart}）。已申请数量已更新，可在「物资明细」查看；本次记录已存入「计价申请记录」。`, true);
     }
 
     /* ---- 无具体项目请款申请（整笔请款） ----
@@ -293,13 +304,21 @@
       const requested = +c.applied_amount || 0;
       const unrequested = Math.max(0, contractTotal - requested);
       if (amt > unrequested + 1e-9) { if (errEl) errEl.textContent = '请款金额（含税）超过该合同未请款金额 ' + fmtMoney(unrequested) + '，无法提交'; return; }
+      let rec = null;
       try {
-        const rec = await api(`${apiBase}${c.id}/pricing-applies`, { method: "POST", body: JSON.stringify({ period, apply_date: date, rows: [], is_lump_sum: true, amount_with_tax: amt }) });
+        rec = await api(`${apiBase}${c.id}/pricing-applies`, { method: "POST", body: JSON.stringify({ period, apply_date: date, rows: [], is_lump_sum: true, amount_with_tax: amt }) });
+      } catch (e) { if (errEl) errEl.textContent = (e && e.message || e); return; }
+      // F2-10：POST 成功后刷新独立容错（同普通申请）
+      try {
         const nc = await api(`${apiBase}${c.id}`); cfg.data.set(nc);
         try { cfg.logs.set(await apiAll(`${apiBase}${c.id}/pricing-applies`)); } catch (e) { }
+      } catch (e) {
         closeModal();
-        toast(`无具体项目请款已提交（含税 ${fmtMoney(rec.amount_with_tax)}）。已存入「计价申请记录」。`, true);
-      } catch (e) { if (errEl) errEl.textContent = (e && e.message || e); }
+        toast('无具体项目请款已提交，但列表刷新失败：' + ((e && e.message) || e) + '；请手动刷新页面', false);
+        return;
+      }
+      closeModal();
+      toast(`无具体项目请款已提交（含税 ${fmtMoney(rec.amount_with_tax)}）。已存入「计价申请记录」。`, true);
     }
 
     /* ---- 计价申请明细弹窗 ---- */

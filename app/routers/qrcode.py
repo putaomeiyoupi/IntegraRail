@@ -103,6 +103,11 @@ async def signoff_qr(
     return Response(content=png, media_type="image/png")
 
 
+#: B5-43：/api/qr 文本上限（与 resolve_qr 的 code max_length=400 同量级；防 segno 纯 Python
+#: 生成超大二维码吃 CPU/内存）。
+_QR_TEXT_MAX = 500
+
+
 @router.get("/api/qr")
 async def text_qr(
     text: Optional[str] = Query(default=None, description="要编码的任意文本"),
@@ -117,6 +122,8 @@ async def text_qr(
     """
     if not text:
         raise HTTPException(status_code=400, detail="text 参数不能为空")
+    if len(text) > _QR_TEXT_MAX:
+        raise HTTPException(status_code=400, detail=f"text 过长：上限 {_QR_TEXT_MAX} 字符")
     await _check_qr_rate_limit(db, _user.id, "text")
     # scale 做安全夹紧，避免过大把内存撑爆或过小生成失败
     scale = max(1, min(int(size), 40))

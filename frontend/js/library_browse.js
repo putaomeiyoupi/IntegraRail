@@ -96,7 +96,7 @@
     // 标签管理页跳转预置的单选（tagSelect）
     if (global._libBrowseSel && global._libBrowseSel.size) {
       S.sel = global._libBrowseSel; global._libBrowseSel = null;
-      S.sel.forEach(_ensureVisible);
+      // F6-08：`_ensureVisible` 依赖 `S.byId`（由下面的 `_idx()` 建好）⇒ 展开动作移到 _idx() 之后
     }
     if (!global.hasPerm("library:read")) {
       // R-0138 ①：可见提示要把"缺什么 + 找谁"说清（旧文案只说「无权限」，不知下一步该做什么）
@@ -106,6 +106,7 @@
     try { S.tags = (await global.api("/library-tags")) || []; }
     catch (e) { S.tags = []; }
     _idx();
+    if (S.sel && S.sel.size) S.sel.forEach(_ensureVisible);
     container.innerHTML = shellHtml();
     await _reload();
     _redrawAll();
@@ -181,53 +182,49 @@
   //      `submit()` 会先置 `S.busy=true` 再调 reload，拿它当守卫会让提交后的那次刷新
   //      **被自己挡掉** ⇒ 列表不重渲染、勾选残留而 `S.sel` 已清空）。
   let _reloading = false;
+  let _reloadPending = false;   // F6-01：在飞期间又来了新筛选/搜索 ⇒ 本次返回后立即补跑
 
   async function _reload() {
-    if (_reloading) return;                      // 并发去重：后一次直接跳过
+    if (_reloading) { _reloadPending = true; return; }
     _reloading = true;
     try {
-      let selArr = [];
-      // ⚠️ `S.sel` 是 **Set**：`toSorted()` 在 Set 上不存在，`[...]` 是必需的数组转换
-      //    （2026-11-21 复查已核，静态扫描会把它误报成「复制后再排序」）。
-      if (S.sel.size) selArr = [...S.sel].sort(function (a, b) { return a - b; });
-    let tags = selArr.length ? "&tags=" + selArr.join(",") : "";      // /attachments?… 已有 query → &
-    let arcTags = selArr.length ? "?tags=" + selArr.join(",") : "";   // /attachments/archive 无 query → ?
-    // D-18 服务端全文搜索：关键字匹配 title / original_name（q 为空不过滤）
-    let kw = (S.kw || "").trim();
-    let qLib = kw ? "&q=" + encodeURIComponent(kw) : "";
-    let qArc = kw ? (arcTags ? "&" : "?") + "q=" + encodeURIComponent(kw) : "";
-    let lib = [], arc = [];
-    try {
-      // ⚠️ apiAll：/attachments 默认 limit=200（且上限 500），单页拉取会让第 201 个文件**静默消失**
-      //    （2026-10-27 审计）。拉全后由 Pager 做客户端分页。
-      lib = await global.apiAll(`/attachments?owner_type=library&owner_id=1${tags}${qLib}`) || [];
-    } catch (e) {
-      lib = [];
-      global.toast("加载文件失败：" + ((e && e.message) || e));
-    }
-    // D-17 并入：资料库同时列出「已归档业务附件」（上传即自动挂来源标签进资料库；
-    // 无标签业务附件后端已排除；双重校验=业务侧可读 + 标签级 ACL，越权行后端已剔除）
-    S.arcErr = "";
-    try {
-      // 同上：归档端点同为默认 200，必须拉全后才能给出「共 N 条 / 第 x/y 页」。
-      arc = await global.apiAll(`/attachments/archive${arcTags}${qArc}`) || [];
-    } catch (e) {
-      arc = [];
-      // D9：归档端点不可达/被拒不得静默成空集（须显示原因，避免误以为资料库坏了）
-      S.arcErr = "归档业务附件加载失败：" + ((e && e.message) || e);
-    }
-    let seen = {}, merged = [];
-    (Array.isArray(lib) ? lib : []).concat(Array.isArray(arc) ? arc : []).forEach(function (a) {
-      if (!seen[a.id]) { seen[a.id] = 1; merged.push(a); }
-    });
-    merged.sort(function (a, b) { return a.id - b.id; });
-    S.list = merged;
-    S.listBy = {};
-    S.list.forEach(function (a) { S.listBy[a.id] = a; });
-    // 预览中的文件可能已被筛选移除/删除 → 关抽屉防悬空
-    if (S.cur && !S.listBy[S.cur.id]) { closePrev(); }
+      do {
+        _reloadPending = false;
+        let selArr = [];
+        if (S.sel.size) selArr = [...S.sel].sort(function (a, b) { return a - b; });
+        let tags = selArr.length ? "&tags=" + selArr.join(",") : "";
+        let arcTags = selArr.length ? "?tags=" + selArr.join(",") : "";
+        let kw = (S.kw || "").trim();
+        let qLib = kw ? "&q=" + encodeURIComponent(kw) : "";
+        let qArc = kw ? (arcTags ? "&" : "?") + "q=" + encodeURIComponent(kw) : "";
+        let lib = [], arc = [];
+        try {
+          lib = await global.apiAll(`/attachments?owner_type=library&owner_id=1${tags}${qLib}`) || [];
+        } catch (e) {
+          lib = [];
+          global.toast("加载文件失败：" + ((e && e.message) || e));
+        }
+        S.arcErr = "";
+        try {
+          arc = await global.apiAll(`/attachments/archive${arcTags}${qArc}`) || [];
+        } catch (e) {
+          arc = [];
+          S.arcErr = "归档业务附件加载失败：" + ((e && e.message) || e);
+        }
+        // F6-01：请求期间条件又变了 ⇒ 丢弃本次结果（不写 S.list），立即按最新 S.sel/S.kw 补跑
+        if (_reloadPending) continue;
+        let seen = {}, merged = [];
+        (Array.isArray(lib) ? lib : []).concat(Array.isArray(arc) ? arc : []).forEach(function (a) {
+          if (!seen[a.id]) { seen[a.id] = 1; merged.push(a); }
+        });
+        merged.sort(function (a, b) { return a.id - b.id; });
+        S.list = merged;
+        S.listBy = {};
+        S.list.forEach(function (a) { S.listBy[a.id] = a; });
+        if (S.cur && !S.listBy[S.cur.id]) { closePrev(); }
+      } while (_reloadPending);
     } finally {
-      _reloading = false;                         // 🔴 P4-4：无论成败都要解锁，否则一次异常后永久卡死
+      _reloading = false;
     }
   }
 
@@ -466,7 +463,8 @@
     if (!body) return;
     let ext = _extOf(att.original_name || att.storage_key).slice(1);
     let u = global.up(att.url || "");
-    let editCard = global.hasPerm("library:write") ? _metaEditHtml(att) : "";
+    // F6-07：资料信息编辑额外要求该行可编辑（归档业务行还可能受业务写权/标签写权限制；后端回 can_edit）
+    let editCard = (global.hasPerm("library:write") && att.can_edit !== false) ? _metaEditHtml(att) : "";
     if (IMG_EXT.has(ext)) {
       body.innerHTML = editCard + `<div class="u-tac u-p6">
         <div class="lb-bbox-wrap" data-bbox="1" id="lb_bbox_wrap">
@@ -513,11 +511,17 @@
   async function loadChunks(att) {
     let host = $("#lb_bbox_list");
     if (!host || !att) return;
+    const curId = att.id;
+    // F6-10：响应回来时校验「当前预览仍是该附件且列表容器未被重建」，否则丢弃 ——
+    //   此前 A 图迟到响应会覆盖 S.chunks，点 B 图内容块按 A 的坐标框 B 图。
+    const stillCurrent = () => S.cur && S.cur.id === curId && $("#lb_bbox_list") === host;
     try {
       let rows = await global.api("/attachments/" + att.id + "/chunks");
+      if (!stillCurrent()) return;
       S.chunks = rows || [];
       host.innerHTML = _chunkListHtml(S.chunks);
     } catch (e) {
+      if (!stillCurrent()) return;
       S.chunks = [];
       host.innerHTML = `<span class="muted">内容块读取失败（不影响预览）：`
         + `${esc((e && e.message) || e)}</span>`;
@@ -656,7 +660,7 @@
     if (prev) prev.style.display = "none";
     let ok = false;
     try {
-      ok = await global.confirmDialog(`确认从资料库删除「${esc(att.original_name || att.storage_key)}」？删除后不可恢复。`);
+      ok = await global.confirmDialog(`确认从资料库删除「${att.original_name || att.storage_key}」？删除后不可恢复。`);   // F6-12
     } catch (e) { ok = false; }
     if (!ok) {
       if (prev && hadDrawer) { prev.style.display = "flex"; renderDrawer(att); }

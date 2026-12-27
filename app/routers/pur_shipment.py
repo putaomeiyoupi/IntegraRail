@@ -194,6 +194,8 @@ async def update_order(
     )
     if not order:
         raise HTTPException(status_code=404, detail="记录不存在")
+    if order.voided_at is not None:  # B4-13：作废是终态，不可再编辑
+        raise HTTPException(status_code=400, detail="该下单记录已作废，不可编辑")
     data = payload.model_dump(exclude_unset=True)
     if not data:
         raise HTTPException(status_code=400, detail="未提供任何要修改的字段")

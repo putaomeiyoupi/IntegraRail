@@ -7,7 +7,7 @@ from decimal import Decimal
 
 # R-0320：Decimal 与 float 直接比较会让 mypy 推断退化，也违反金额精度纪律（§⑱）
 _EPS = Decimal("1e-9")
-from typing import Any, List, Optional
+from typing import List, Optional
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError
@@ -74,7 +74,8 @@ async def _applied_pending_supply(db: AsyncSession, cid: int) -> tuple[float, fl
         )
         .select_from(models.PricingApply)
         .outerjoin(ded_sub, ded_sub.c.pid == models.PricingApply.id)
-        .where(models.PricingApply.contract_id == cid)
+        .where(models.PricingApply.contract_id == cid,
+               models.PricingApply.voided_at.is_(None))  # B4-02：作废申请不计入已请款
     )
     lump_total = await db.scalar(
         select(func.coalesce(func.sum(models.PricingApply.amount_with_tax), 0))
@@ -115,7 +116,8 @@ async def _applied_pending_supply_batch(db: AsyncSession, cids: list) -> dict:
         )
         .select_from(models.PricingApply)
         .outerjoin(ded_sub, ded_sub.c.pid == models.PricingApply.id)
-        .where(models.PricingApply.contract_id.in_(cids))
+        .where(models.PricingApply.contract_id.in_(cids),
+               models.PricingApply.voided_at.is_(None))  # B4-02：作废申请不计入已请款
         .group_by(models.PricingApply.contract_id)
     )).all())
     lump_rows: dict[int, Decimal] = dict((await db.execute(
@@ -123,7 +125,8 @@ async def _applied_pending_supply_batch(db: AsyncSession, cids: list) -> dict:
             models.PricingApply.contract_id,
             func.coalesce(func.sum(models.PricingApply.amount_with_tax), 0),
         )
-        .where(models.PricingApply.contract_id.in_(cids), models.PricingApply.is_lump_sum.is_(True))
+        .where(models.PricingApply.contract_id.in_(cids), models.PricingApply.is_lump_sum.is_(True),
+               models.PricingApply.voided_at.is_(None))  # B4-02：与单查版同口径
         .group_by(models.PricingApply.contract_id)
     )).all())
     ded_rows: dict[int, Decimal] = dict((await db.execute(
@@ -133,7 +136,8 @@ async def _applied_pending_supply_batch(db: AsyncSession, cids: list) -> dict:
         )
         .select_from(models.SupplyPricingDeduction)
         .join(models.PricingApply, models.PricingApply.id == models.SupplyPricingDeduction.pricing_apply_id)
-        .where(models.PricingApply.contract_id.in_(cids))
+        .where(models.PricingApply.contract_id.in_(cids),
+               models.PricingApply.voided_at.is_(None))  # B4-02：与单查版同口径
         .group_by(models.PricingApply.contract_id)
     )).all())
     return {
@@ -360,12 +364,14 @@ def _pricing_match_maps(items, mats) -> tuple:
     """
     # R-0320 修正：原来标成 dict[int, str]（第一批猜的），实际 key 是规范化后的字符串、
     #   value 是明细对象 / 列表 —— 标注写错比不写更糟，它会让 mypy 放过真错误。
-    code_map: dict[str, Any] = {}
+    # B4-11：值改为**列表**（同合同允许同物资多分类明细 ⇒ 编码可对应多条；命中 >1 报「匹配不唯一」，
+    #   与 ns_map 同口径；旧实现后写覆盖前写导致一行 Excel 静默改错/不改）。
+    code_map: dict[str, list] = {}
     ns_map: dict[str, list] = {}
     for it in items:
         m = mats.get(it.material_id)
         if m and m.code:
-            code_map[m.code.strip().lower()] = it
+            code_map.setdefault(m.code.strip().lower(), []).append(it)
         key = _norm_match(it.name) + "|" + _norm_match(it.spec)
         ns_map.setdefault(key, []).append(it)
     return code_map, ns_map
@@ -427,12 +433,16 @@ def build_pricing_import_result(content: bytes, items, mats) -> "schemas.Pricing
                "qty": None, "item": None, "kind": None, "reason": None}
         if code:
             # R-0320：`it` 在上面的循环里是 SupplyItem，这里复用它接 Optional 会冲突
-            _hit = code_map.get(code.strip().lower())
-            if _hit is None:
+            _hits = code_map.get(code.strip().lower()) or []
+            if not _hits:
                 rec["kind"] = "not_found"
                 rec["reason"] = "该物资编码不在本合同明细中"
+            elif len(_hits) > 1:
+                rec["kind"] = "ambiguous"
+                rec["reason"] = (f"物资编码「{code}」在本合同匹配到 {len(_hits)} 条明细"
+                                 f"（同物资多分类），无法确定是哪一条")
             else:
-                it = _hit
+                it = _hits[0]
         else:
             cands = ns_map.get(_norm_match(name or "") + "|" + _norm_match(spec or "")) or []
             if not cands:

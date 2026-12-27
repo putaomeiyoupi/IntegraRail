@@ -112,7 +112,7 @@ app = FastAPI(
     title="项目助手",
     description="项目助手 —— 面向系统集成商的合同与物资管理平台（C/S 架构，RESTful API，预留微信小程序对接）。"
     "管理供货合同与采购合同，并提供供需匹配与资金流向追溯。",
-    version="1.23.1",
+    version="1.23.2",
     lifespan=lifespan,
     docs_url="/docs" if DOCS_ENABLED else None,
     redoc_url="/redoc" if DOCS_ENABLED else None,
@@ -296,7 +296,7 @@ async def healthz():
             "worker_in_process": health["in_process"],
         },
         "system": "项目助手",
-        "version": "1.23.1",
+        "version": "1.23.2",
     }
 
 
@@ -372,17 +372,18 @@ async def serve_upload(
     if path.startswith("attachments/"):
         rows = (
             await db.execute(
-                select(models.Attachment.owner_type, models.Attachment.owner_id)
+                select(models.Attachment)
                 .where(models.Attachment.storage_key == path)
                 .order_by(models.Attachment.id)
             )
-        ).all()
+        ).scalars().all()
         if not rows:
             raise HTTPException(status_code=404, detail="文件不存在")
         if len(rows) == 1:
             # 快路径：单行（绝对多数）与历史行为**逐字一致**，含异常语义。
             await _ensure_attachment_access(
-                request, user, db, rows[0].owner_type, rows[0].owner_id, need_write=False
+                request, user, db, rows[0].owner_type, rows[0].owner_id, need_write=False,
+                attachment=rows[0],
             )
         else:
             granted = False
@@ -390,7 +391,8 @@ async def serve_upload(
             for r in rows:
                 try:
                     await _ensure_attachment_access(
-                        request, user, db, r.owner_type, r.owner_id, need_write=False
+                        request, user, db, r.owner_type, r.owner_id, need_write=False,
+                        attachment=r,
                     )
                 except HTTPException as exc:
                     if exc.status_code == 403:

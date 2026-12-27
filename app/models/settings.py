@@ -18,7 +18,7 @@
 ⚠️ **为让这个承诺真正成立**，``updated_by`` 刻意**不建 FK**（2026-09-22，``R-0088``）——
 否则 ``TRUNCATE ... users ... CASCADE`` 会把本表整表连带清空，理由见下方字段注释。
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import DateTime, String, Text, func
@@ -36,8 +36,12 @@ class AppSetting(Base):
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     # 配置值（字符串；结构化值由读取方自行解析）。NULL = 未覆盖 ⇒ 回落环境变量。
     value: Mapped[Optional[str]] = mapped_column(Text, default=None)
+    # B5-01：onupdate 必须 Python 端可调用（SQL 表达式 func.now() 会让 ORM 在 UPDATE 后
+    #   把该列标为过期，expire_on_commit=False + asyncpg 回读触发 MissingGreenlet → 500；
+    #   与同批其它模型统一口径）。server_default 仍为 DDL 默认，不涉及迁移。
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+        DateTime(timezone=True), server_default=func.now(),
+        onupdate=lambda: datetime.now(timezone.utc),
     )
     # ⚠️ **本条列为「纯整数溯源」，刻意不建 FK**（2026-09-22 拍板，`R-0088`）。
     #    原实现建了 `FK → users(id) ON DELETE SET NULL` 并注释「删掉某个用户不该连带丢掉

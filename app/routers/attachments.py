@@ -232,7 +232,8 @@ async def _can_read_attachment(
     """
     try:
         await _ensure_attachment_access(
-            request, user, db, att.owner_type, att.owner_id, need_write=False, memo=memo
+            request, user, db, att.owner_type, att.owner_id, need_write=False, memo=memo,
+            attachment=att,
         )
         return True
     except HTTPException:
@@ -264,7 +265,7 @@ async def _archive_visible_rows(
 async def _require_file_tag_access(
     db: AsyncSession, user: models.User, *,
     owner_type: str, read_tags: Optional[list] = None, write_tags: Optional[list] = None,
-    action: str = "操作",
+    action: str = "操作", memo: Optional[dict] = None,
 ) -> None:
     """资料库文件的标签级 ACL 守卫（读/写分开；所有标签须通过；未配置树开放）。
 
@@ -280,7 +281,11 @@ async def _require_file_tag_access(
         return
     if not read_tags and not write_tags:
         return
-    ctx = await build_acl_from_db(db)
+    ctx = (memo or {}).get("__lib_acl_ctx__")
+    if ctx is None:
+        ctx = await build_acl_from_db(db)
+        if memo is not None:
+            memo["__lib_acl_ctx__"] = ctx
     if read_tags is not None and not ctx.file_allowed(user.id, read_tags, ACCESS_READ):
         raise HTTPException(
             status_code=403,
@@ -302,6 +307,7 @@ async def _ensure_attachment_access(
     *,
     need_write: bool,
     memo: Optional[dict] = None,
+    attachment: Optional[models.Attachment] = None,
 ) -> None:
     """按附件归属做合同级/域级鉴权（与各业务路由同源，合并算法单一真源）。
 
@@ -321,7 +327,26 @@ async def _ensure_attachment_access(
 
     ``memo``（可选）= 单次请求内的 ACL 上下文复用容器，仅作用于 commissioning_record
     分支的项目树判定（逐行循环时 N 次全量装载 → 1 次）；传 None 则每次重建。
+
+    ``attachment``（可选，B5-36 单一附件闸）：传入附件行时，对 library / 归档桶追加**标签级 ACL**
+    （读要全部标签 READ、写要全部标签 WRITE）—— 所有按附件鉴权的端点（chunks / reclean /
+    ingest-files / uploads / 归档列表…）自动获得标签闸；按 owner 的上传校验不传（无附件行）。
     """
+    if attachment is not None and (
+        attachment.owner_type in LIB_OWNER_TYPES
+        or attachment.owner_type in ARCHIVE_OWNER_TYPES
+    ):
+        tag_ids = [t.id for t in (attachment.tags or [])]
+        if need_write:
+            await _require_file_tag_access(
+                db, user, owner_type=attachment.owner_type, write_tags=tag_ids,
+                action="修改该文件", memo=memo,
+            )
+        else:
+            await _require_file_tag_access(
+                db, user, owner_type=attachment.owner_type, read_tags=tag_ids,
+                action="查看该文件", memo=memo,
+            )
     code: Optional[str] = None
     ctype: Optional[ContractType] = None
     contract_id: Optional[int] = None
@@ -563,10 +588,15 @@ async def _apply_tag_filters(
             )
     elif tag_id is not None:
         desc = await _tag_descendant_ids(db, tag_id)
-        stmt = stmt.join(
-            models.AttachmentTag,
-            models.AttachmentTag.attachment_id == models.Attachment.id,
-        ).where(models.AttachmentTag.tag_id.in_(desc))
+        # B5-37：与 tags 分支同构的 EXISTS —— 同附件挂同子树多个兄弟标签时不得重复出行
+        stmt = stmt.where(
+            select(1)
+            .where(
+                models.AttachmentTag.attachment_id == models.Attachment.id,
+                models.AttachmentTag.tag_id.in_(desc),
+            )
+            .exists()
+        )
     return stmt
 def _apply_q_filter(stmt, q: Optional[str]):
     """关键字全文搜索（D-18）：匹配 title / original_name / content_text **及清洗块内容**。

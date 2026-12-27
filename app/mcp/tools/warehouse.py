@@ -31,7 +31,7 @@ from mcp.server.mcpserver.context import Context
 from sqlalchemy import func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ... import models
+from ... import inventory_ledger as ledger, models
 from ...constants import (
     ASSEMBLY_STATUSES,
     DOC_STATUSES,
@@ -257,30 +257,34 @@ async def _warehouse_stock_impl(
     conds = _stock_conds(
         warehouse_id=wid, material_id=mid, q=q, include_non_self=bool(include_non_self),
     )
+    # B5-24 方案 C′：一物一码真源是 inventory_assets（不进数量余额）⇒ 余额查询排除 serial，
+    # 由 `inventory_ledger.serial_stock_rows` 派生后合并（与 Web `/warehouse/stock` 同口径）。
+    conds.append(or_(models.Material.tracking_mode.is_(None),
+                     models.Material.tracking_mode != "serial"))
 
     base = (
         select(models.StockBalance)
         .join(models.Warehouse, models.Warehouse.id == models.StockBalance.warehouse_id)
         .join(models.Material, models.Material.id == models.StockBalance.material_id)
     )
-    total = int(
-        (
-            await c.db.execute(
-                select(func.count()).select_from(models.StockBalance)
-                .join(models.Warehouse, models.Warehouse.id == models.StockBalance.warehouse_id)
-                .join(models.Material, models.Material.id == models.StockBalance.material_id)
-                .where(*conds)
-            )
-        ).scalar_one()
+    bal_rows = list(
+        (await c.db.execute(base.where(*conds).order_by(models.StockBalance.id.asc())))
+        .scalars().all()
     )
-    rows = (
-        await c.db.execute(
-            base.where(*conds)
-            .order_by(models.StockBalance.id.asc())
-            .limit(limit)
-            .offset(offset)
+    serial_rows = await ledger.serial_stock_rows(
+        c.db, warehouse_id=wid, material_id=mid, q=q,
+        include_external=bool(include_non_self),
+    )
+    merged: list[Any] = list(bal_rows) + [
+        ledger.DerivedBalance(
+            id=0, warehouse_id=r["warehouse_id"], location_id=r["location_id"],
+            material_id=r["material_id"], qty=r["qty"], amount=r["amount"],
+            updated_at=r["updated_at"],
         )
-    ).scalars().all()
+        for r in serial_rows
+    ]
+    total = len(merged)
+    rows = merged[offset: offset + limit]
     lookups = {
         "warehouses": await fld.load_warehouses(c.db, [r.warehouse_id for r in rows]),
         "locations": await fld.load_locations(c.db, [r.location_id for r in rows]),

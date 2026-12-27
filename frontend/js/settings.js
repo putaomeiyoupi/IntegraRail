@@ -315,15 +315,17 @@
    *  静默少一张卡会让人以为"该功能没了"，而不是"元数据没拉回来"。 */
   async function _syncGroupsFromSchema() {
     if (_schemaLoaded) return;
-    _schemaLoaded = true;
     let list = [];
     try {
       const r = await api("/settings/schema");
       list = (r || {}).groups || [];
     } catch (e) {
+      // F5-09：失败不置 _schemaLoaded（此前先置 true ⇒ 整会话永久不重试，注册表组一直缺失）
       _schemaErr = e;
       return;
     }
+    _schemaErr = null;
+    _schemaLoaded = true;
     for (const sg of list) {
       const g = {
         id: sg.id, prefix: sg.prefix, path: sg.path, hasTest: !!sg.has_test,

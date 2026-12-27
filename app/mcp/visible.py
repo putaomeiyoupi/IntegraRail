@@ -99,6 +99,38 @@ async def _tag_descendants(db: AsyncSession, tag_id: int) -> set[int]:
     return out
 
 
+#: `search_kb` 单桶最多扫描行数（B5-05）：极端 ACL 收窄下避免无界扫描整表。
+_SEARCH_KB_SCAN_CAP = 400
+
+
+async def _visible_bucket(
+    db: AsyncSession, user: models.User, base_stmt, *,
+    limit: int, memo: dict, admin: bool,
+) -> list[models.Attachment]:
+    """按 id 升序边扫边过滤，凑满 `limit` 条可见即停（B5-05：不再先 `LIMIT limit` 后过滤）。"""
+    if admin:
+        return list((await db.execute(base_stmt.limit(limit))).scalars().all())
+    out: list[models.Attachment] = []
+    last_id = 0
+    scanned = 0
+    page = max(limit, 20)
+    while len(out) < limit and scanned < _SEARCH_KB_SCAN_CAP:
+        batch = (await db.execute(
+            base_stmt.where(models.Attachment.id > last_id)
+            .order_by(models.Attachment.id).limit(page)
+        )).scalars().all()
+        if not batch:
+            break
+        scanned += len(batch)
+        last_id = int(batch[-1].id)
+        for r in batch:
+            if await _biz_readable(db, user, r, memo=memo):
+                out.append(r)
+                if len(out) >= limit:
+                    break
+    return out
+
+
 async def search_kb(
     db: AsyncSession,
     user: models.User,
@@ -144,18 +176,10 @@ async def search_kb(
             stmt, q, include_plaintext=include_plaintext, exclude_isolated=exclude_isolated
         )
         stmt = await _tag_filter(stmt, db, tag_ids)
-        lib_rows = (await db.execute(stmt.limit(limit))).scalars().all()
-        # ⚠️ **library 行同样要过标签 ACL**（2026-09-18 修，见当日日志四十三节）：
-        #    本模块 docstring 一直声明「library 行：非 super-admin 时打标行须过标签 ACL」，
-        #    但实现此前**只对 archive 行判定** ⇒ **声明与实现不符**。后果：在**配过标签授权**
-        #    的库里，MCP 的 `kb_search` 会把该标签下的 library 文件（标题 / 文件名 + 脱敏片段）
-        #    返回给无权账号，而 `kb_get_file` 又取不到 ⇒ 既是「搜得到、取不到」的断裂，
-        #    也是**越权读到片段**（用户 2026-09-18 拍板「选 B」= 按声明修）。
-        #    判定与 archive 分支同源（`_biz_readable`，super-admin 直通 + memo 复用）。
-        if has_permission(user, ADMIN_CODE):
-            rows.extend(lib_rows)
-        else:
-            rows.extend([r for r in lib_rows if await _biz_readable(db, user, r, memo=memo)])
+        # B5-05：边扫边过滤（凑满 limit 条可见才停），不再 `LIMIT limit` 后过滤。
+        rows.extend(await _visible_bucket(
+            db, user, stmt, limit=limit, memo=memo,
+            admin=has_permission(user, ADMIN_CODE)))
 
     if include_archive and (not owner_types or any(o in ARCHIVE_OWNER_TYPES for o in owner_types)):
         want = [o for o in (owner_types or list(ARCHIVE_OWNER_TYPES))
@@ -174,22 +198,10 @@ async def search_kb(
                     models.AttachmentTag.attachment_id == models.Attachment.id
                 ).exists()
             )
-        arc_rows = (await db.execute(stmt.limit(limit))).scalars().all()
-        # 可见性双重校验（admin 直通）
-        if has_permission(user, ADMIN_CODE):
-            rows.extend(arc_rows)
-        else:
-            # P0-2(c)（评审 §3.2 B2 / 优化清单 P0-2(c)）：项目树 ACL 上下文在**循环外**
-            # 惰性构建一次后复用。原因：build_project_acl_from_db 走 TtlContextCache(None)
-            # 即「不缓存、每次重建」（有意保留——commissioning 写端点无失效调用点，加 TTL
-            # 缓存会脏读，spec_s8 §R7），而 commissioning_record 归档行逐行调用它，limit≤20
-            # 时最坏 20 次全量装载 project_nodes + 授权行。此处把多次降为一次，判定语义零改动。
-            memo: dict = {}  # type: ignore[no-redef]  # if/else 两分支各定义一次，非 bug
-            visible = []
-            for r in arc_rows:
-                if await _biz_readable(db, user, r, memo=memo):
-                    visible.append(r)
-            rows.extend(visible)
+        # B5-05：同 library 桶 —— 边扫边过滤（memo 复用项目树/合同权限上下文）
+        rows.extend(await _visible_bucket(
+            db, user, stmt, limit=limit, memo=memo,
+            admin=has_permission(user, ADMIN_CODE)))
 
     # 统一按 id 去重排序后截断（library+archive 可能重叠或超限）
     seen: dict[int, models.Attachment] = {}
@@ -532,8 +544,39 @@ async def _biz_readable(
             return await _contract_visible(db, user, att, memo=memo)
         if att.owner_type == "commissioning_record":
             return await _commissioning_visible(db, user, att, memo=memo)
+        if att.owner_type == "asset":
+            # B5-04：与 Web `_ensure_attachment_access` 的 asset 分支同口径
+            return (has_permission(user, "warehouse:read")
+                    and await db.get(models.InventoryAsset, att.owner_id) is not None)
+        if att.owner_type == "commissioning_guide":
+            # B5-04：owner_id = 设备 id；模块码 + 设备所在项目节点读 ACL
+            return await _commissioning_guide_visible(db, user, att, memo=memo)
         return True
     return await _tag_acl_allowed(db, user, att)
+
+
+async def _commissioning_guide_visible(
+    db: AsyncSession,
+    user: models.User,
+    att: models.Attachment,
+    *,
+    memo: Optional[dict] = None,
+) -> bool:
+    """调试指南附件（owner_id = 设备 id）业务读闸：commissioning:read + 设备节点读 ACL。"""
+    if has_permission(user, ADMIN_CODE):
+        return True
+    if not has_permission(user, "commissioning:read"):
+        return False
+    dev = await db.get(models.Device, att.owner_id)
+    if dev is None:
+        return False
+    from ..commissioning_perm import ACCESS_READ, build_project_acl_from_db
+    ctx = (memo or {}).get("project")
+    if ctx is None:
+        ctx = await build_project_acl_from_db(db)
+        if memo is not None:
+            memo["project"] = ctx
+    return ctx.node_allowed(user.id, dev.project_node_id, ACCESS_READ)
 
 
 async def _commissioning_visible(

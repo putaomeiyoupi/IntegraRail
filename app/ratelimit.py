@@ -103,6 +103,11 @@ async def check_rate_limit(
         await db.commit()
     except Exception:  # noqa: BLE001 —— 见模块头「fail-open」
         logger.warning("限流计数失败，本次放行（fail-open）: key=%s", key, exc_info=True)
+        # B6-04：失败后会话可能 aborted，不回滚会让后续业务查询 PendingRollbackError → 500
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
         return
 
     if row is None:  # 理论上 RETURNING 必有行；防御性放行
@@ -132,3 +137,7 @@ async def _maybe_cleanup(db: AsyncSession) -> None:
         await db.commit()
     except Exception:  # noqa: BLE001
         logger.warning("限流窗口清理失败（不影响本次请求）", exc_info=True)
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001
+            pass

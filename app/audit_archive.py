@@ -522,6 +522,7 @@ async def run_batches(
         db.add(run_row)
         await db.commit()
         await db.refresh(run_row)
+        run_id = int(run_row.id)
         try:
             stat = await archive_once(
                 db,
@@ -531,10 +532,20 @@ async def run_batches(
                 operator_id=operator_id,
             )
         except Exception as exc:
-            run_row.status = AUDIT_FAILED
-            run_row.finished_at = datetime.now(timezone.utc)
-            run_row.error = f"{type(exc).__name__}: {exc}"
-            await db.commit()
+            # B3-03：archive_once 可能已在主库 DELETE 阶段把会话拖进 aborted ⇒ 先回滚再写失败台账
+            try:
+                await db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            fresh = await db.get(models.AuditArchiveRun, run_id)
+            if fresh is not None:
+                fresh.status = AUDIT_FAILED
+                fresh.finished_at = datetime.now(timezone.utc)
+                fresh.error = f"{type(exc).__name__}: {exc}"
+                try:
+                    await db.commit()
+                except Exception:  # noqa: BLE001
+                    await db.rollback()
             raise
 
         run_row.status = AUDIT_SUCCESS

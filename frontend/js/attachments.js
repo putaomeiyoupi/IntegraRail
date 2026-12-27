@@ -103,14 +103,17 @@ const _ATT_OWNER_META = {
   supply_transfer:  { title: "供货移交", writePerm: "supply:write" },
   purchase_signoff: { title: "采购签收", writePerm: "purchase:write" },
 };
-async function viewArrivalAttachments(ownerType, ownerId, cid){
+async function viewArrivalAttachments(ownerType, ownerId, cid, canWrite){
   const meta = _ATT_OWNER_META[ownerType] || { title: "记录", writePerm: "supply:write" };
-  const canEdit = hasPerm(meta.writePerm);
+  // F6-06：写入口 = 全局码 ∧ 合同级 can_write（后端另按合同 ACL 拦；调用方传合同 can_write）
+  const canEdit = hasPerm(meta.writePerm) && canWrite !== false;
   window._arrivalAttOwner = {ownerType, ownerId, cid, canEdit};
   const render = async ()=>{
     const atts = window._arrivalAtts || [];
     let h=`<div class="sec-title">${meta.title}附件</div>`;
-    if(!atts.length){ h+=`<div class="muted u-my8">暂无附件</div>`; }
+    if(window._arrivalAttsErr){
+      h+=`<div class="err u-mt8">附件列表加载失败：${esc(window._arrivalAttsErr)}</div>`;
+    } else if(!atts.length){ h+=`<div class="muted u-my8">暂无附件</div>`; }
     else{
       h+=atts.map(a=>{
         const isImg=(a.mime_type&&a.mime_type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(a.storage_key);
@@ -131,8 +134,10 @@ async function viewArrivalAttachments(ownerType, ownerId, cid){
     openModal(h);
   };
   window.__renderArrivalAtts = render;
-  try{ window._arrivalAtts = await api(`/attachments?owner_type=${ownerType}&owner_id=${ownerId}`); }
-  catch(e){ window._arrivalAtts=[]; }
+  // F6-06：列表 apiAll 拉全 + 失败显式记录（此前 catch 吞错显示「暂无附件」）
+  window._arrivalAtts = []; window._arrivalAttsErr = "";
+  try{ window._arrivalAtts = await apiAll(`/attachments?owner_type=${ownerType}&owner_id=${ownerId}`); }
+  catch(e){ window._arrivalAttsErr = (e && e.message) || "加载失败"; }
   await render();
 }
 async function delArrivalAtt(attId){
@@ -142,7 +147,8 @@ async function delArrivalAtt(attId){
   try{
     await api(`/attachments/${attId}`,{method:"DELETE"});
     const o=window._arrivalAttOwner;
-    window._arrivalAtts = await api(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}`);
+    window._arrivalAtts = await apiAll(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}`);
+    window._arrivalAttsErr = "";
     if(window.__renderArrivalAtts) await window.__renderArrivalAtts();
   }catch(e){ const el=$("#att_view_err"); if(el) el.textContent=e.message; }
 }
@@ -151,22 +157,34 @@ async function onArrivalAttAdd(input){
   const files=Array.from(input.files||[]);
   if(!files.length) return;
   const zone=$("#att_add_zone"); if(zone) zone.textContent=`正在上传 ${files.length} 个文件…`;
-  try{
-    // 一次选多个文件 = 一个批次（2026-12-17）：逐文件请求共用批号，标题栏才能按批显示 a/b
-    const batchId = global.newBatchId();
-    for(const f of files){
-      const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
+  // F6-06：逐文件容错 —— 成功的立即落库并刷新列表，失败的保留列出；用户重选仅失败项续传（不重复传已成功的）。
+  const batchId = global.newBatchId();   // 一次选多个文件 = 一个批次（2026-12-17）
+  const failed = [];
+  let okCount = 0;
+  for(const f of files){
+    const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
+    try{
       await apiFile(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}&category=${cat}&batch_id=${encodeURIComponent(batchId)}`, f, "files");
-    }
-    window._arrivalAtts = await api(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}`);
-    input.value="";
+      okCount++;
+    }catch(e){ failed.push((f.name || "文件") + "：" + ((e && e.message) || e)); }
+  }
+  input.value="";   // 清空选择框：重试时只选失败文件即可
+  if(okCount){
+    try{
+      window._arrivalAtts = await apiAll(`/attachments?owner_type=${o.ownerType}&owner_id=${o.ownerId}`);
+      window._arrivalAttsErr = "";
+    }catch(_){ /* 列表刷新失败不掩盖上传结果 */ }
     if(window.__renderArrivalAtts) await window.__renderArrivalAtts();
     // 供货到货新增附件时，同步到联动生成的采购到货
     if(o.ownerType==="supply_shipment" && o.cid){
       try{ await api(`/supply-contracts/${o.cid}/shipments/${o.ownerId}/sync-purchase-attachments`,{method:"POST"}); }
       catch(_){ /* 同步失败不影响本次上传 */ }
     }
-  }catch(e){ const el=$("#att_view_err"); if(el) el.textContent=e.message; }
+  }
+  if(failed.length){
+    const el=$("#att_view_err");
+    if(el) el.textContent=`已成功 ${okCount} 个；${failed.length} 个失败（请重新选择失败文件续传）：${failed.join("；")}`;
+  } else if(zone){ zone.textContent=""; }
 }
 
   global.Attach = {

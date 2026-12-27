@@ -20,6 +20,7 @@ from ..storage import exists as storage_exists, save_bytes, url_of
 from ..system_trees import stage_material_category_leaf
 
 from .materials import _norm_key
+from .warehouse import MAX_IMPORT_ROWS
 
 router = APIRouter(tags=["物资主数据"])
 
@@ -135,6 +136,13 @@ async def import_materials(file_obj: UploadFile = File(..., alias="file"), db: A
     rows = await run_in_threadpool(list, ws.iter_rows(values_only=True))
     if not rows:
         raise HTTPException(status_code=400, detail="Excel 文件为空")
+    # B5-44：行数上限（与期初/库存导入同一常量）—— 每行 allocate_no 持 MATERIAL 编号行锁
+    # 到唯一 commit，不限行数会让单请求长时间占锁阻塞其它物资新建/导入。
+    if len(rows) - 1 > MAX_IMPORT_ROWS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"导入数据行 {len(rows) - 1} 行超过上限 {MAX_IMPORT_ROWS} 行，请拆分文件后分批导入",
+        )
     header = [str(c).strip() if c is not None else "" for c in rows[0]]
     i_name = _col_index(header, _COL_ALIASES["name"])
     i_spec = _col_index(header, _COL_ALIASES["spec"])

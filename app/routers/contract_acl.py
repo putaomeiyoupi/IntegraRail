@@ -220,6 +220,8 @@ async def permission_matrix(
         schemas.ContractPermissionMatrixRow(
             user_id=u.id,
             username=u.username,
+            full_name=u.full_name,
+            is_active=bool(u.is_active),
             is_super_admin=has_permission(u, ADMIN_CODE),
             global_codes=list(u.permissions or []),
             contract_effects=effects_by_user.get(u.id, {}),

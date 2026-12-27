@@ -885,6 +885,30 @@ async def create_shipment_with_files(
     return {"shipment": ret, "attachments": att_out}
 
 
+
+async def _make_arrival_copy_attachment(
+    db: AsyncSession, *, pa, att, data: bytes, key: str, size: int,
+    tags: Optional[list], user_id: int,
+):
+    """构造同步到采购到货的附件行（B4-09：复用已清洗来源或入清洗队列）。返回 (cp, 来源id|None)。"""
+    cp = models.Attachment(
+        owner_type="purchase_arrival", owner_id=pa.id, category=att.category,
+        storage_key=key, original_name=att.original_name, mime_type=att.mime_type,
+        size=size, created_by=user_id,
+    )
+    src_clean = await attachment_store.find_clean_source(db, key)
+    if src_clean is not None:
+        cp.content_text = src_clean.content_text
+        cp.clean_status = CLEAN_DONE
+        cp.clean_error = None
+        cp.clean_note = attachment_store.REUSE_CLEAN_NOTE
+        cp.clean_detail = src_clean.clean_detail
+    if tags is not None:
+        cp.tags = tags
+    db.add(cp)
+    return cp, (int(src_clean.id) if src_clean is not None else None)
+
+
 @router.post(
     "/{cid}/shipments/{sid}/sync-purchase-attachments",
     summary="将供货到货附件同步到联动生成的采购到货",
@@ -893,7 +917,8 @@ async def sync_shipment_attachments_to_purchase(
     cid: int,
     sid: int,
     db: AsyncSession = Depends(get_db),
-    _: models.User = Depends(make_contract_dep("supply:write")),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+    perms_map: dict = Depends(get_user_contract_perms),
 ):
     """把某条供货到货(supply_shipment)的附件，复制到其联动生成的采购到货(purchase_arrival)上。
 
@@ -909,7 +934,8 @@ async def sync_shipment_attachments_to_purchase(
     pas = (
         await db.execute(
             select(models.PurchaseArrival).where(
-                models.PurchaseArrival.supply_shipment_id == sid
+                models.PurchaseArrival.supply_shipment_id == sid,
+                models.PurchaseArrival.voided_at.is_(None),  # B4-09：作废采购到货不复制附件
             )
         )
     ).scalars().all()
@@ -932,7 +958,11 @@ async def sync_shipment_attachments_to_purchase(
     # D-17：复制出的 purchase_arrival 附件按统一规则自动挂「采购到货」来源标签
     # （幂等；若来源树缺失会自动补齐）。整批预取一次，避免逐条重复查/建。
     pa_source_tag = await source_tag_for(db, "purchase_arrival")
+    copy_pairs: list[tuple[models.Attachment, int]] = []
+    enqueue_rows: list[models.Attachment] = []
     for pa in pas:
+        # B4-09：跨合同写目标采购合同数据须有 effective purchase:write
+        _ensure_purchase_write(current_user, perms_map, int(pa.contract_id))
         # D-19：复制出的采购到货附件 → 合同树「采购合同/{contract_no}」叶 + 物资树类别叶（能推则挂）
         pa_biz_tags = await resolve_attachment_biz_tags(db, "purchase_arrival", pa.id)
         # 已存在该采购到货的附件（按 original_name + size 去重，避免重复同步）
@@ -957,19 +987,26 @@ async def sync_shipment_attachments_to_purchase(
             size = len(data)
             if not storage_exists(key):
                 size = save_bytes(key, data)
-            cp = models.Attachment(
-                owner_type="purchase_arrival",
-                owner_id=pa.id,
-                category=att.category,
-                storage_key=key,
-                original_name=att.original_name,
-                mime_type=att.mime_type,
-                size=size,
+            # B4-09：同内容已清洗行复用，否则入清洗队列（原实现不写清洗字段也不入队）
+            tags = ([pa_source_tag] + pa_biz_tags) if pa_source_tag is not None else None
+            cp, src_id = await _make_arrival_copy_attachment(
+                db, pa=pa, att=att, data=data, key=key, size=size,
+                tags=tags, user_id=int(current_user.id),
             )
-            if pa_source_tag is not None:
-                cp.tags = [pa_source_tag] + pa_biz_tags
-            db.add(cp)
+            if src_id is not None:
+                copy_pairs.append((cp, src_id))
+            else:
+                enqueue_rows.append(cp)
             copied += 1
+    await db.flush()
+    for cp, src_id in copy_pairs:
+        await attachment_store.copy_clean_chunks(db, int(cp.id), src_id)
+    if enqueue_rows and ingest_worker.ingest_enqueue_enabled():
+        batch_id = ingest_worker.new_batch_id()
+        db.add_all([
+            models.IngestJob(attachment_id=a.id, created_by=current_user.id, batch_id=batch_id)
+            for a in enqueue_rows
+        ])
     await db.commit()
     return {"synced": copied}
 
@@ -1216,13 +1253,16 @@ async def list_shipments(cid: int,
     if _sids:
         # P2d-1a：优先按新外键取联动采购单；再并入历史匹配行（P2d-2 删）
         _rows = (await db.execute(
-            select(models.PurchaseOrder.supply_shipment_id, models.PurchaseOrder.expected_date)
+            select(models.PurchaseOrder.id, models.PurchaseOrder.supply_shipment_id,
+                   models.PurchaseOrder.expected_date)
             .where(
                 models.PurchaseOrder.supply_shipment_id.in_(_sids),
                 models.PurchaseOrder.expected_date_edited_at.isnot(None),
-            )
+                models.PurchaseOrder.voided_at.is_(None),  # B4-10：作废联动采购单不参与回填
+            ).order_by(models.PurchaseOrder.id)
         )).all()
-        _edited = {sid: ed for sid, ed in _rows if ed is not None}
+        # 1:N（多张联动采购单）时按 id 升序「后者覆盖」= 取最新 id 的未作废单（B4-10 明确取值规则）
+        _edited = {sid: ed for _oid, sid, ed in _rows if ed is not None}
         _by_ship = {s.id: s for s in ships}
         for sr in out:
             ed = _edited.get(sr.id)
@@ -1280,6 +1320,8 @@ async def update_shipment(
     )
     if not ship:
         raise HTTPException(status_code=404, detail="记录不存在")
+    if ship.voided_at is not None:  # B4-13：作废是终态，不可再编辑
+        raise HTTPException(status_code=400, detail="该下单/到货记录已作废，不可编辑")
     data = payload.model_dump(exclude_unset=True)
     if not data:
         raise HTTPException(status_code=400, detail="未提供任何要修改的字段")

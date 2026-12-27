@@ -350,7 +350,7 @@ async def list_ingest_files(
         try:
             await _ensure_attachment_access(
                 request, current_user, db, att.owner_type, att.owner_id,
-                need_write=True, memo=memo,
+                need_write=True, memo=memo, attachment=att,
             )
             can_write = True
         except HTTPException:

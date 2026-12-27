@@ -151,7 +151,7 @@ async function renderAuditPrintLog(){
 async function _auditContracts(){
   const p=_audit;
   const form=p.cform==="purchase"?"purchase":"supply";
-  const list=await api(`/${form}-contracts`);
+  const list=await apiAll(`/${form}-contracts`);   // F5-08：合同下拉拉全（不再只到前 200 份）
   if(p.cid && !list.some(c=>c.id===p.cid)) p.cid=0;
   return list;
 }
@@ -806,15 +806,28 @@ async function arcRun(dry){
 async function arcVerify(){
   const msg=$("#arc_op_msg");
   if(msg) msg.textContent="校验中…";
+  // F5-07：先算好结果文案，再整块重渲（渲染会重建 #arc_op_msg 空槽 —— 此前先写后被冲掉），
+  //   重渲后把结果写回新槽；失败同时 toast 摘要。
+  let html = "", plain = "", isErr = false;
   try{
     const r = await api("/audits/archive/verify", { method:"POST", body: JSON.stringify({ limit:50 }) });
-    if(msg){
-      msg.innerHTML = r.ok
-        ? `<span class="muted">校验通过：${r.checked} 个批次与台账一致${r.checked?"":"（当前无可校验批次，连接已探活）"}</span>`
-        : `<span class="err">校验失败：${r.mismatches.length} 个批次不一致${r.probe_error?"；连接错误："+esc(r.probe_error):""}（先暂停归档再补数据）</span>`;
+    if (r.ok) {
+      plain = `校验通过：${r.checked} 个批次与台账一致${r.checked?"":"（当前无可校验批次，连接已探活）"}`;
+      html = `<span class="muted">${esc(plain)}</span>`;
+    } else {
+      plain = `校验失败：${r.mismatches.length} 个批次不一致${r.probe_error?"；连接错误："+r.probe_error:""}（先暂停归档再补数据）`;
+      html = `<span class="err">${esc(plain)}</span>`;
+      isErr = true;
     }
-    renderAuditArchive();
-  }catch(e){ if(msg) msg.innerHTML=`<span class="err">${esc((e&&e.message)||e)}</span>`; }
+  }catch(e){
+    plain = (e && e.message) || String(e);
+    html = `<span class="err">${esc(plain)}</span>`;
+    isErr = true;
+  }
+  await renderAuditArchive();
+  const box2=$("#arc_op_msg");
+  if(box2) box2.innerHTML = html;
+  if(isErr && global.toast) global.toast("冷库校验失败：" + plain, false);
 }
 
 async function arcLoadRuns(){
@@ -834,6 +847,12 @@ async function arcLoadRuns(){
       <td class="wsnp muted u-fs12">${esc((r.checksum||"—").slice(0,12))}</td>
     </tr>`).join("")}</tbody></table></div>`;
 }
+
+  // F5-10：登出复位（auth.logout 调用）—— 审计页签/筛选回默认，归档配置缓存清空。
+  global.AuditReset = function () {
+    _audit = { tab:"perm", page:1, ct:"", act:"", ownerType:"", cform:"supply", cid:0, ntKey:"", uaAct:"", uaQ:"", uaGrant:false, maTool:"", maActor:"", maPlain:"", mrTool:"", mrOutcome:"", mrActor:"", sgAct:"", sgActor:"", sgStage:"", box:"#um_audit" };
+    _arcCfg = null;
+  };
 
   global.Audit = {
     _ctName,

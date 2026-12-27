@@ -40,6 +40,7 @@ from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import credential_guard, models
+from .helpers import like_contains
 
 logger = logging.getLogger("app.attachment_query")
 
@@ -90,13 +91,14 @@ def apply_q_filter(
     kw = (q or "").strip()
     if not kw:
         return stmt
-    pat = f"%{kw}%"
+    # B6-02：转义 LIKE 元字符（% / _ / \），与 helpers.like_contains 口径一致
+    pat = like_contains(kw)
     clauses = [
-        models.Attachment.title.ilike(pat),
-        models.Attachment.original_name.ilike(pat),
+        models.Attachment.title.ilike(pat, escape="\\"),
+        models.Attachment.original_name.ilike(pat, escape="\\"),
     ]
     if include_plaintext:
-        clauses.append(_content_clause(models.Attachment.content_text.ilike(pat), exclude_isolated))
+        clauses.append(_content_clause(models.Attachment.content_text.ilike(pat, escape="\\"), exclude_isolated))
     clauses.append(_content_clause(_chunk_matches(pat), exclude_isolated))
     return stmt.where(or_(*clauses))
 
@@ -150,7 +152,7 @@ def _chunk_matches(pat: str):
         select(1)
         .where(
             models.AttachmentCleanChunk.attachment_id == models.Attachment.id,
-            models.AttachmentCleanChunk.content.ilike(pat),
+            models.AttachmentCleanChunk.content.ilike(pat, escape="\\"),
         )
         .exists()
     )
@@ -170,10 +172,10 @@ async def count_isolated_hits(
     clean = (kw or "").strip()
     if not clean:
         return 0
-    pat = f"%{clean}%"
+    pat = like_contains(clean)
     hit_conds = [_chunk_matches(pat)]
     if include_plaintext:
-        hit_conds.append(models.Attachment.content_text.ilike(pat))
+        hit_conds.append(models.Attachment.content_text.ilike(pat, escape="\\"))
     stmt = (
         select(func.count())
         .select_from(models.Attachment)
@@ -260,6 +262,8 @@ async def fetch_chunk_snippet_hits(
     clean_kw = (kw or "").strip()
     if not ids or not clean_kw:
         return {}
+    # B6-07：改为「每附件首个命中块」DISTINCT ON —— 不再用全局 LIMIT 200（命中集中在低 id 附件时
+    #   高 id 附件会一行都分不到）；每个附件最多一行，行数上限 == 附件数。
     rows = await db.execute(
         select(
             models.AttachmentCleanChunk.attachment_id,
@@ -269,13 +273,14 @@ async def fetch_chunk_snippet_hits(
         )
         .where(
             models.AttachmentCleanChunk.attachment_id.in_(ids),
-            models.AttachmentCleanChunk.content.ilike(f"%{clean_kw}%"),
+            models.AttachmentCleanChunk.content.ilike(like_contains(clean_kw), escape="\\"),
         )
+        .distinct(models.AttachmentCleanChunk.attachment_id)
         .order_by(
             models.AttachmentCleanChunk.attachment_id,
             models.AttachmentCleanChunk.seq,
         )
-        .limit(MAX_CHUNK_HIT_ROWS)
+        .limit(len(set(ids)))
     )
     out: dict[int, ChunkSnippetHit] = {}
     for att_id, seq, content, meta_json in rows.all():

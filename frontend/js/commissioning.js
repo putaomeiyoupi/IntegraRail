@@ -255,7 +255,10 @@
       ' data-tab="' + t[0] + '"' +
       ' id="cs_tab_' + t[0] + '" data-act="Commissioning.setTab" data-args="[&quot;' + t[0] + '&quot;]">' + t[1] + '</button>'
     ).join('');
-    switchTab(S.tab);
+    // F3-03 根因：把首次渲染 promise 返回出去，让 showCommissioning 能 await ——
+    //   否则 `app.js::showCommissioning()` 返回时 renderDevices 仍在飞，紧随其后的
+    //   `setTab('print')`（如资产页「打印此件调试记录」）会被晚到的台账渲染覆盖 → 打印页永不出现。
+    return switchTab(S.tab);
   }
   async function switchTab(tab) {
     S.tab = tab;
@@ -828,8 +831,11 @@
       '<button class="sm" data-act="Commissioning.submitNodeEdit" data-args="' + escA(JSON.stringify([nid])) + '">保存</button></div>');
   }
   async function submitNodeEdit(nid) {
+    // F3-06：名称必填且不得把空值转 null 提交（后端 PATCH 的 null 语义是「不改」，空串会被 422）
+    const _nm = $('#cs_e_name').value.trim();
+    if (!_nm) { toast('名称不能为空'); return; }
     const body = {
-      name: $('#cs_e_name').value.trim() || null,
+      name: _nm,
       node_type: $('#cs_e_type').value.trim() || null,
       code: $('#cs_e_code').value.trim() || null,
       sort_order: +$('#cs_e_sort').value || 0,
@@ -1449,7 +1455,16 @@
     const d = (S.devs || []).find(x => x.id === did) || {};
     const ok = await confirmOverlay('重新打开调试：设备「' + (d.code || ('#' + did)) + '」的**全部已通过阶段**将回到「待调试」，历史记录保留。');
     if (!ok) return;
-    try { await api('/commissioning/devices/' + did + '/reopen', { method: 'POST' }); toast('已重开', true); await refreshDevices(); }
+    try {
+      await api('/commissioning/devices/' + did + '/reopen', { method: 'POST' });
+      toast('已重开', true);
+      await refreshDevices();
+      // F3-10：若「全量重开」是从记录弹窗里点的，必须就地重开弹窗刷新阶段进度条与记录
+      const dlg = document.getElementById('modal');
+      const inModal = dlg && (dlg.open || dlg.classList.contains('show'))
+        && document.querySelector('#modalBody [data-act="Commissioning.reopen"]');
+      if (inModal) await openRecords(did);
+    }
     catch (e) { toast(e.message); }
   }
 
@@ -1473,18 +1488,28 @@
     // 🔴 2026-10-09b 修复：缓存未命中时**回源单设备**，而不是返回空壳 `{code, id}`。
     //    ⚠️ 空壳会让 `dev.items` 为 undefined ⇒ 提交弹窗渲染成「该阶段无调试项快照」，
     //    而后端按 `devices.items` 校验会要求逐项填写 ⇒ **UI 与后端口径不一致**。
-    //    触发场景：设备不在当前台账筛选结果里（新建/改筛选后从别处进入调试）。
-    //    后端**没有**单设备 GET 端点 ⇒ 复用设备列表接口按 id 过滤（列表按项目/分类可带筛选）。
+    //    F3-07：每个根节点下设备按 apiPage 翻全（此前不传 limit / 不翻页，>200 台就查不到）；
+    //    回源失败/找不到**不再静默退回空壳**（空壳会被当成「手工建档」继续走业务分支）⇒ 返回 null，
+    //    由调用方提示「设备不存在或无权访问」。
+    let errMsg = '';
     try {
       const nodes = await api('/commissioning/nodes');
       const roots = (nodes || []).filter(n => n.parent_id === null);
       for (const rt of roots) {
-        const list = await api('/commissioning/devices?node_id=' + rt.id + '&include_subtree=true');
-        const hit = (list || []).find(x => x.id === did);
-        if (hit) return hit;
+        let offset = 0;
+        const limit = 200;
+        for (;;) {
+          const page = await apiPage('/commissioning/devices?node_id=' + rt.id + '&include_subtree=true',
+            { limit, offset });
+          const hit = (page.rows || []).find(x => x.id === did);
+          if (hit) return hit;
+          offset += limit;
+          if (!(page.rows || []).length || offset >= (page.total || 0)) break;
+        }
       }
-    } catch (e) { /* 回源失败 ⇒ 退回空壳（下方） */ }
-    return { code: '#' + did, id: did };
+    } catch (e) { errMsg = (e && e.message) || '回源失败'; }
+    toast(errMsg ? ('设备信息加载失败：' + errMsg) : '设备不存在或无权访问（可刷新设备台账后重试）');
+    return null;
   }
   /** 无「阶段项」可依的两种退化形态（判据与后端 `_items_of_stage` / `_stages_touched_by_items` 对齐）：
    *   · **freeForm** = 连 items 快照都没有（**手工建档**）⇒ 提交弹窗逐行**自由录入**项名；
@@ -1729,6 +1754,7 @@
   async function openRecord(did) {
     if (!canWrite()) return;
     const dev = await deviceMeta(did);
+    if (!dev) return;   // F3-07：设备信息取不到（不存在/无权/回源失败）已在 deviceMeta 内提示
     // v3.0：先取该设备的**阶段进度**（六态派生 + can_write 由服务端判，A9）。
     let prog = null;
     try { prog = await api('/commissioning/devices/' + did + '/stages'); } catch (e) { prog = null; }
@@ -1755,7 +1781,7 @@
     S._recDev = dev;
     // 🔴 2026-10-09b 增量复调：取该设备全部记录，供弹窗判定「上次通过 / 未过」。
     //    ⚠️ 失败**不阻断**开窗（默认值退化为「全勾」= 本轮全提交）。
-    try { S._recRecords = await api('/commissioning/devices/' + did + '/records'); }
+    try { S._recRecords = await apiAll('/commissioning/devices/' + did + '/records'); }   // F3-08：翻页拉全
     catch (e) { S._recRecords = []; }
     _recRenderModal(defStage.stage_id);
   }
@@ -2344,9 +2370,11 @@
     //   ⚠️ 本函数是**弹窗入口**，失败时必须自己给可见提示（`prog` 那行是「可选增强」，
     //   拿不到就降级为空进度条，所以它可以静默 —— 两者性质不同，不能照抄）。
     let recs;
-    try { recs = await api('/commissioning/devices/' + did + '/records'); }
+    // F3-08：记录翻页拉全（此前默认 200 条/页，更早轮次静默截断）
+    try { recs = await apiAll('/commissioning/devices/' + did + '/records'); }
     catch (e) { toast('调试记录加载失败：' + ((e && e.message) || e)); return; }
     const dev = await deviceMeta(did);
+    if (!dev) return;   // F3-07
     // v3.0：阶段进度条（A4 —— reopen 按阶段）。
     let prog = null;
     try { prog = await api('/commissioning/devices/' + did + '/stages'); } catch (e) { prog = null; }
@@ -2382,7 +2410,9 @@
           esc(r.summary) + '</div>' : '') +
         '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>#</th><th>调试项</th><th>实测数据</th><th>结果</th><th>备注</th></tr></thead><tbody>' +
         (it || '<tr><td colspan="5" class="muted">无明细</td></tr>') + '</tbody></table></div>' +
-        '<div id="cs_att_' + r.id + '"></div></div>';
+        '<div id="cs_att_' + r.id + '"></div>' +
+        '<div id="cs_att_btn_' + r.id + '" class="u-mt6"><button class="ghost sm" data-act="Commissioning.loadRecordAtts" data-args="' +
+          escA(JSON.stringify([r.id, did])) + '">查看附件</button></div></div>';
     }).join('');
     // 设备级「重开全部已通过阶段」保留（A4：不带 stage_id ⇒ 全重开）；
     // 阶段级重开在进度条每个 passed 阶段旁。
@@ -2394,7 +2424,7 @@
       (canWrite() && anyPassed && !dev.is_frozen ?
         '<div class="u-mt8"><button class="sm" data-act="Commissioning.reopen" data-args="' + escA(JSON.stringify([did])) + '">重新打开全部已通过阶段（复测）</button></div>' : '') +
       '<div class="d-flex u-row-end u-gap10"><button class="ghost sm" data-act="closeModal">关闭</button></div>', '900px');
-    (recs || []).forEach(r => loadAttSection(r.id, did));
+    // F3-08：附件区改为按需加载（点「查看附件」才请求）—— 不再打开弹窗就对每条记录各发一次请求（N+1）。
   }
 
   /** 阶段进度条（A4/A8/B8）：固定槽位、每阶段一小块（点 + 名 + 状态），
@@ -2438,7 +2468,7 @@
 
   async function openRecordEdit(rid, did) {
     // 简化更正：整体替换 items（保留名称快照服务端处理）
-    const rec = (await api('/commissioning/devices/' + did + '/records')).find(x => x.id === rid);
+    const rec = (await apiAll('/commissioning/devices/' + did + '/records')).find(x => x.id === rid);   // F3-08
     if (!rec) return;
     const it = (rec.items || []).map(x => '<div class="d-flex u-g8 u-aic mv6h">' +
       '<span class="u-flex1">' + esc(x.item_name) + '</span>' +
@@ -2500,10 +2530,15 @@
   }
 
   // ---- 附件（owner_type=commissioning_record，Q2；读闸=记录→设备→节点 ACL 由后端把关）----
+  /** F3-08：按需加载某条记录的附件区（并移除「查看附件」按钮）。 */
+  async function loadRecordAtts(rid, did) {
+    await loadAttSection(rid, did);
+    const btn = $('#cs_att_btn_' + rid); if (btn) btn.remove();
+  }
   async function loadAttSection(rid, did) {
     const box = $('#cs_att_' + rid); if (!box) return;
     try {
-      const rows = await api('/attachments?owner_type=commissioning_record&owner_id=' + rid);
+      const rows = await apiAll('/attachments?owner_type=commissioning_record&owner_id=' + rid);
       const list = (rows || []).map(a => {
         const del = canWrite()
           ? '<button class="sm ghost u-mla" data-act="Commissioning.delAttachment" data-args="' + escA(JSON.stringify([a.id, rid, did])) + '">删除</button>'
@@ -3229,8 +3264,11 @@
       '<button class="sm" data-act="Commissioning.submitCatEdit" data-args="' + escA(JSON.stringify([cid])) + '">保存</button></div>');
   }
   async function submitCatEdit(cid) {
+    // F3-06：分类名称必填（清空名称不再静默按 null=不改 提交造成「假成功」）
+    const _cm = $('#cs_ce_name').value.trim();
+    if (!_cm) { toast('分类名称不能为空'); return; }
     const body = {
-      name: $('#cs_ce_name').value.trim() || null,
+      name: _cm,
       sort_order: +$('#cs_ce_sort').value || 0,
       is_active: $('#cs_ce_active').value === 'true',
       remark: $('#cs_ce_remark').value.trim() || null,
@@ -3628,8 +3666,11 @@
     bindLocTypeCombo("cs_le_type", "cs_le_type_box");
   }
   async function submitLocEdit(lid) {
+    // F3-06：位置名称必填（同 submitNodeEdit / submitCatEdit）
+    const _lm = $('#cs_le_name').value.trim();
+    if (!_lm) { toast('位置名称不能为空'); return; }
     const body = {
-      name: $('#cs_le_name').value.trim() || null,
+      name: _lm,
       code: $('#cs_le_code').value.trim() || null,
       node_type: $('#cs_le_type').value.trim() || null,
       sort_order: +$('#cs_le_sort').value || 0,
@@ -5585,7 +5626,7 @@
     openRelocate, openRelocateOne, openRelocateModal, submitRelocate,
     openDeviceEdit, submitDeviceEdit, deleteDevice, reopen,
     openVoidDialog, submitVoid, openUnvoidDialog, submitUnvoid,
-    openRecord, submitRecord, openRecords, openRecordEdit, submitRecordEdit, deleteRecord,
+    openRecord, submitRecord, openRecords, openRecordEdit, submitRecordEdit, deleteRecord, loadRecordAtts,
     // 实物码（v1.6.1 §7.3）：弹窗内选码 / 候选 / 装配 / 拆下 —— 两个原子动作，无「换装」
     recAssetSearch, recAssetPick, recAssetAssemble, recAssetDetach, recAssetExtToggle,
     showContractHover, hideContractHover, recContractSearch,

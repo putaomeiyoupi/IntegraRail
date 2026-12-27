@@ -36,6 +36,8 @@
 
   function escAttr(s) { return escA(s == null ? '' : s); }
   function canRead() { return hasPerm(R) || isAdminUser(); }
+  /** F4-10：打印/补打标签是写操作（后端 reprint 依赖 warehouse:write）—— 只读账号不渲染写入口。 */
+  function canWriteAsset() { return hasPerm('warehouse:write') || isAdminUser(); }
 
   /** 状态枚举的**唯一来源** = `common.js` 镜像的 `STATUS.ASSET`（真源 = 后端 `constants.ASSET_STATUSES`，
    *  由 `test_constants_parity` 守漂移）。
@@ -86,7 +88,7 @@
             ' data-ev="keydown" data-act="Asset.onQueryKey" data-args="[&quot;$event&quot;]">' +
           '<button class="sm primary" data-act="Asset.loadAssets">查询</button>' +
           '<span class="fx1"></span>' +
-          '<button class="sm primary" data-act="Asset.printAssetLabels">打印选中标签</button>' +
+          (canWriteAsset() ? '<button class="sm primary" data-act="Asset.printAssetLabels">打印选中标签</button>' : '') +
         '</div>' +
         '<div class="d-flex u-g10 u-aic u-fww u-mb10">' +
           '<label class="u-fs12">物料</label><select id="as_mat" class="u-w220"' +
@@ -110,10 +112,16 @@
         '<div class="muted u-fs12 u-mb8">实物码与<b>厂商序列号</b>都参与匹配（不区分大小写）；' +
           '输入完整码回车直接打开详情。补打只补打<b>同一个码</b> —— 换码会让已贴出的标签指向不存在的码。</div>' +
         '<div id="as_list"><div class="muted">加载中…</div></div>' +
+        '<div id="as_pager"></div>' +
       '</div>';
   }
 
   // ------------------------------ 列表 ------------------------------
+  // F4-07：服务端分页（后端已回 X-Total-Count）；此前 limit=500 且把 rows.length 当「共 N 件」。
+  let _asPage = 1;
+  let _asPs = (global.Pager ? global.Pager.size("asset_assets", 50) : 50);
+  let _asFltKey = "";
+
   function _filterParams() {
     const q = new URLSearchParams();
     const mid = ($('#as_mat') || {}).value, wid = ($('#as_wh') || {}).value, st = ($('#as_status') || {}).value;
@@ -122,22 +130,34 @@
     if (wid) q.set('warehouse_id', wid);
     if (st) q.set('status', st);
     if (kw) q.set('q', kw);
-    q.set('limit', '500');
     return { qs: q.toString(), mid: mid, kw: kw };
   }
 
+  let _asSeq = 0;   // F4-10：请求序号（旧响应晚到不得覆盖新查询）；不再用 S.busy 丢请求
   async function loadAssets() {
-    if (S.busy) return;
+    const seq = ++_asSeq;
     const f = _filterParams();
-    S.busy = true;
-    let rows = [];
-    try { rows = await api('/warehouse/assets?' + f.qs); }
-    catch (e) { rows = []; }
-    finally { S.busy = false; }
-    S.rows = rows;
+    if (f.qs !== _asFltKey) { _asFltKey = f.qs; _asPage = 1; }   // 筛选变化回第 1 页
+    let rows = [], total = 0, loadErr = null;
+    try {
+      const pg = await apiPage('/warehouse/assets?' + f.qs, { limit: _asPs, offset: (_asPage - 1) * _asPs });
+      rows = pg.rows || []; total = pg.total || rows.length;
+    }
+    catch (e) { loadErr = (e && e.message) || '加载失败'; }
+    if (seq !== _asSeq) return;   // 已被更新的查询取代
     const box = $('#as_list');
     if (!box) return;
+    if (loadErr) {
+      // F4-10：加载失败必须显式报错 + 可重试（此前吞错显示成「没有符合条件的实物」）
+      const pg = $('#as_pager'); if (pg) pg.innerHTML = '';
+      box.innerHTML = '<div class="err u-p8">实物码加载失败：' + esc(loadErr) +
+        ' <button class="ghost sm" data-act="Asset.loadAssets">重试</button></div>';
+      return;
+    }
+    S.rows = rows;
     if (!rows.length) {
+      const pg = $('#as_pager'); if (pg) pg.innerHTML = '';
+      if (_asPage > 1 && total > 0) { _asPage = 1; return loadAssets(); }   // 末页被删空 ⇒ 回第 1 页
       // 2026-12-10：数量记账的物料在台账里永远是空的（它不是没入库，而是「没有逐台码」）
       box.innerHTML = '<div class="muted u-p8">没有符合条件的实物' +
         (f.mid ? '；若该物料是「数量记账」，本来就没有实物码（只有「一物一码」才有）' : '') + '</div>';
@@ -162,17 +182,25 @@
           '<td>' + statusPill(a.status, 'asset') + '</td>' +
           '<td>' + fmt(a.unit_cost) + '</td>' +
           '<td>' + esc(statusLabel(a.label_status, 'label')) + '</td>' +
-          '<td class="u-nowrap"><button class="sm ghost" data-act="Asset.printAssetLabels" data-args="' +
-            escAttr(JSON.stringify([a.id])) + '">打标签</button> ' +
-          '<button class="sm ghost" data-act="Asset.reprintAsset" data-args="' +
-            escAttr(JSON.stringify([a.id])) + '">补打</button></td>' +
+          '<td class="u-nowrap">' + (canWriteAsset()
+            ? '<button class="sm ghost" data-act="Asset.printAssetLabels" data-args="' +
+                escAttr(JSON.stringify([a.id])) + '">打标签</button> ' +
+              '<button class="sm ghost" data-act="Asset.reprintAsset" data-args="' +
+                escAttr(JSON.stringify([a.id])) + '">补打</button>'
+            : '<span class="muted u-fs12" title="需要仓库写权限（warehouse:write）">只读</span>') + '</td>' +
         '</tr>').join('') +
       '</tbody></table></div>' +
-      '<div class="muted u-fs12 u-mt6">共 ' + rows.length + ' 件</div>';
+      '<div class="muted u-fs12 u-mt6">共 ' + total + ' 件' + (total > rows.length ? '（当前第 ' + _asPage + ' 页，每页 ' + _asPs + ' 件）' : '') + '</div>';
+    if (global.Pager) Pager.render($('#as_pager'), {
+      page: _asPage, pageSize: _asPs, total: total, storageKey: "asset_assets",
+      onChange: function (v) { _asPage = v.page; _asPs = v.pageSize; loadAssets(); },
+    });
     // 输入的就是**完整码**且唯一命中 ⇒ 直接打开详情。
     // 这就是「以码为线索」的主路径：扫码枪输完即回车，不该让人再点一次。
     // 片段则留在列表里让用户挑（片段可能命中多件，自动开详情会挑错）。
-    if (f.kw && rows.length === 1 && String(rows[0].asset_code).toUpperCase() === f.kw.toUpperCase()) {
+    if (f.kw && rows.length === 1 && total === 1
+        && String(rows[0].asset_code).toUpperCase() === f.kw.toUpperCase()) {
+      // 只有**唯一命中**（total===1）才自动开详情 —— 分页下一行 ≠ 全局唯一
       openAsset(rows[0].id);
     }
   }
@@ -413,10 +441,12 @@
     // 靠右用 `.fx1` 占位，而不是 `.u-row-end` —— 后者在多声明组件类里带 `gap`，
     // 会静默盖掉 `.u-g10`（cascade 守卫实测报过）。
     html += '<div class="d-flex u-g10 u-mt10"><span class="fx1"></span>' +
-      '<button class="sm ghost" data-act="Asset.printAssetLabels" data-args="' +
-        escAttr(JSON.stringify([a.id])) + '">打标签</button>' +
-      '<button class="sm ghost" data-act="Asset.reprintAsset" data-args="' +
-        escAttr(JSON.stringify([a.id])) + '">补打</button>' +
+      (canWriteAsset()
+        ? '<button class="sm ghost" data-act="Asset.printAssetLabels" data-args="' +
+            escAttr(JSON.stringify([a.id])) + '">打标签</button>' +
+          '<button class="sm ghost" data-act="Asset.reprintAsset" data-args="' +
+            escAttr(JSON.stringify([a.id])) + '">补打</button>'
+        : '') +
       ((hasPerm('warehouse:post') || isAdminUser()) && a.status === STATUS.ASSET.IN_STOCK
         ? '<button class="sm ghost" data-act="Asset.openOwnership" data-args="' +
           escAttr(JSON.stringify([a.id])) + '">调整归属</button>' : '') +
@@ -547,19 +577,32 @@
       ? [Number(one)]
       : Array.from(document.querySelectorAll('.as-ck:checked')).map(x => Number(x.value));
     if (!ids.length) return toast('请先勾选要打印的实物');
-    // 详情弹窗里的「打标签」可能指向当前列表之外的一件 ⇒ 不依赖 S.rows，按 id 现取。
-    const all = await api('/warehouse/assets?limit=1000').catch(() => []);
-    const rows = all.filter(a => ids.includes(Number(a.id)));
+    // F4-07：按 id 逐条取（当前页已有直接用 S.rows；弹窗里的单件走详情端点）——
+    //   不再拉全仓 limit=1000（超 1000 件时勾选靠后的件会取不到）。
+    const byId = new Map((S.rows || []).map(a => [Number(a.id), a]));
+    const rows = [];
+    for (const id of ids) {
+      if (byId.has(Number(id))) { rows.push(byId.get(Number(id))); continue; }
+      try { rows.push(await api('/warehouse/assets/' + id)); } catch (e) { /* 单件取不到则跳过 */ }
+    }
     if (!rows.length) return toast('取不到实物数据');
     if (!skipAsk) {
+      const labelErrs = [];   // F4-10：首次打印的状态更新失败不得静默（此前 .catch(()=>null) 吞掉）
       for (const a of rows) {
         // 判据用镜像常量而不是 "pending" 字面量：标签状态族有 3 个值，散写必然漂
         if (a.label_status === global.STATUS.LABEL.PENDING) {
           // 首次打印：把状态推到 printed（后端在补打接口做，这里走同一接口保持一致）
-          await api('/warehouse/assets/' + a.id + '/reprint', {
-            method: 'POST', body: JSON.stringify({ note: '首次打印' }),
-          }).catch(() => null);
+          try {
+            await api('/warehouse/assets/' + a.id + '/reprint', {
+              method: 'POST', body: JSON.stringify({ note: '首次打印' }),
+            });
+          } catch (e) {
+            labelErrs.push(a.asset_code + '：' + ((e && e.message) || '状态更新失败'));
+          }
         }
+      }
+      if (labelErrs.length) {
+        toast('部分标签状态未更新（不影响预览/打印，可稍后补打）：' + labelErrs.join('；'), false);
       }
     }
     $('#printArea').innerHTML =
@@ -581,6 +624,12 @@
     // 补打链路（skipAsk=true）已经在 `reprintAsset` 里报过「码不变」，这里不再覆盖那条 toast
     if (!skipAsk && rows.length) toast('已生成 ' + rows.length + ' 张标签预览：核对无误后点「打印」', true);
   }
+
+  // F4-08：登出复位（auth.logout 调用）—— 清筛选/列表与候选缓存。
+  global.AssetReset = function () {
+    S.q = ''; S.mat = ''; S.wh = ''; S.st = '';
+    S.rows = []; S.mats = null; S.whs = null; S.busy = false;
+  };
 
   global.Asset = {
     render, loadAssets, toggleAll, onQueryKey, clearFilters,

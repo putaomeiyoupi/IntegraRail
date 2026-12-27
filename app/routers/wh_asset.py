@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +12,7 @@ from .. import warehouse_links as links
 from ..database import get_db
 from ..constants import ASSET_DELIVERED, CONTRACT_ACTIVE, CONTRACT_DRAFT, DOC_ASSET_ROLE_ZH, LABEL_PENDING
 from ..deps import get_current_user
+from ..inventory_actions import stock_in
 from .warehouse import (
     _customer_default_warehouse,
     _POST, _READ, _WRITE, _now,
@@ -31,10 +32,13 @@ _DOC_MODEL_BY_TYPE = {
     "stocktake": "WhStocktakeOrder",
     # 2026-12-13：移交现在会更新码台账，详情页要能点回那张移交单
     "transfer_record": "TransferRecord",
+    # B5-33：退回/一步调拨写 doc_type="transfer"（WhTransferOrder）；供货到货写 "supply_arrival"
+    "transfer": "WhTransferOrder",
+    "supply_arrival": "SupplyShipment",
 }
 
-# 单号列名不统一：仓库单据是 `order_no`，移交记录是 `transfer_no`。
-_DOC_NO_ATTR = {"transfer_record": "transfer_no"}
+# 单号列名不统一：仓库单据是 `order_no`，移交记录是 `transfer_no`，供货到货是 `shipment_no`。
+_DOC_NO_ATTR = {"transfer_record": "transfer_no", "supply_arrival": "shipment_no"}
 
 
 async def _doc_no_map(db: AsyncSession, keys) -> dict:
@@ -110,6 +114,7 @@ async def reprint_asset_label(
 
 @router.get("/assets", response_model=List[schemas.InventoryAssetRead], dependencies=[Depends(_READ)])
 async def list_assets(
+    response: Response,
     material_id: Optional[int] = Query(None),
     warehouse_id: Optional[int] = Query(None),
     customer_id: Optional[int] = Query(None, description="按客户过滤（退回场景：列该客户已交付的件）"),
@@ -126,32 +131,39 @@ async def list_assets(
     - `q`：手输片段（只记得后几位、或扫厂商序列号），实物码与厂商序列号都参与匹配；
     - 其余条件可组合；默认按 id 倒序（最新入库在前）。
     """
-    stmt = (
-        select(models.InventoryAsset, models.Material.name, models.Warehouse.name)
-        .join(models.Material, models.Material.id == models.InventoryAsset.material_id)
-        .outerjoin(models.Warehouse, models.Warehouse.id == models.InventoryAsset.warehouse_id)
-    )
+    conds = []
     if code:
-        stmt = stmt.where(models.InventoryAsset.asset_code == code.strip().upper())
+        conds.append(models.InventoryAsset.asset_code == code.strip().upper())
     if q:
         # ilike 用 `%...%`：手输时记不全很常见（标签磨损、只抄后 6 位）。
         # 序列号也参与匹配 —— 现场扫的往往就是设备上的厂商条码，不是我们的标签。
         kw = "%" + q.strip() + "%"
-        stmt = stmt.where(or_(
+        conds.append(or_(
             models.InventoryAsset.asset_code.ilike(kw),
             models.InventoryAsset.vendor_serial.ilike(kw),
         ))
     if material_id:
-        stmt = stmt.where(models.InventoryAsset.material_id == material_id)
+        conds.append(models.InventoryAsset.material_id == material_id)
     if warehouse_id:
-        stmt = stmt.where(models.InventoryAsset.warehouse_id == warehouse_id)
+        conds.append(models.InventoryAsset.warehouse_id == warehouse_id)
     if customer_id:
         # R-0309：客户退回时列「该客户已交付的件」。客户靠 asset.customer_id 记，
         #   不靠仓 —— 交付后资产仍在客户虚拟仓，两者口径可能不同步，以资产上的快照为准。
-        stmt = stmt.where(models.InventoryAsset.customer_id == customer_id)
+        conds.append(models.InventoryAsset.customer_id == customer_id)
     if status:
-        stmt = stmt.where(models.InventoryAsset.status == status)
-    stmt = stmt.order_by(models.InventoryAsset.id.desc()).limit(limit).offset(offset)
+        conds.append(models.InventoryAsset.status == status)
+    # F4-07：回 X-Total-Count 供实物码页分页（此前前端只能 limit=500 并把返回数当总数）
+    total = int((await db.scalar(
+        select(func.count()).select_from(models.InventoryAsset).where(*conds)
+    )) or 0)
+    response.headers["X-Total-Count"] = str(total)  # paginate-exempt：SQL 侧 limit/offset，helpers 只做内存切片
+    stmt = (
+        select(models.InventoryAsset, models.Material.name, models.Warehouse.name)
+        .join(models.Material, models.Material.id == models.InventoryAsset.material_id)
+        .outerjoin(models.Warehouse, models.Warehouse.id == models.InventoryAsset.warehouse_id)
+        .where(*conds)
+        .order_by(models.InventoryAsset.id.desc()).limit(limit).offset(offset)
+    )
     rows = (await db.execute(stmt)).all()
     out = []
     for a, mname, wname in rows:
@@ -192,10 +204,20 @@ async def confirm_asset_delivery(
         raise HTTPException(400, "该资产没有客户归属，无法确定要转入哪个客户仓")
 
     cwh = await _customer_default_warehouse(db, int(a.customer_id))
-    a.warehouse_id = int(cwh.id)
-    a.delivery_confirmed_at = _now()
-    a.delivery_confirmed_by = user.id
-    a.delivery_note = payload.note
+    # B5-24 方案 C′：确认交付 = 一次「入库到客户仓」的统一入库动作
+    # （资产归属 + 客户仓事件流水 + 确认信息，同一事务；不再只改资产字段的特例路径）。
+    await stock_in(
+        db, warehouse=cwh, location_id=None, material_id=int(a.material_id), qty=1,
+        amount=a.unit_cost, unit_cost=a.unit_cost, biz_type="in_sale",
+        doc_type="asset", doc_id=int(a.id), user_id=int(user.id), entry_origin="auto",
+        remark=f"现场装机交付确认（资产 {a.asset_code} → 客户仓「{cwh.name}」）",
+        assets=[a],
+        asset_attrs={
+            "status": ASSET_DELIVERED, "warehouse_id": int(cwh.id), "location_id": None,
+            "delivery_confirmed_at": _now(), "delivery_confirmed_by": int(user.id),
+            "delivery_note": payload.note,
+        },
+    )
     await db.commit()
     await db.refresh(a)
     return schemas.InventoryAssetRead.model_validate(a)

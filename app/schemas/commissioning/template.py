@@ -2,12 +2,26 @@
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..common import ORMModel
 
 
-class TemplateItemDef(BaseModel):
+class _NameStripped:
+    """名称字段统一 strip + 非空（B5-20）：`"   "` 不得落成空串。"""
+
+    @field_validator("name", check_fields=False)
+    @classmethod
+    def _strip_name(cls, v):
+        if v is None:
+            return v
+        s = v.strip()
+        if not s:
+            raise ValueError("名称不能为空或纯空白")
+        return s
+
+
+class TemplateItemDef(_NameStripped, BaseModel):
     """模板 check-list 行元素（items / preconditions JSONB 共用：name + 可选 remark）。
 
     ⚠️ v3.0 多调试阶段（`R-0161`）：`items` 的行**多一个 `stages`**（该调试项**属于哪些阶段**）。
@@ -54,7 +68,7 @@ class TemplateItemDef(BaseModel):
     stages: List[int] = Field(default_factory=list)
 
 
-class CommissioningTemplateCreate(BaseModel):
+class CommissioningTemplateCreate(_NameStripped, BaseModel):
     category_id: int
     name: str = Field(min_length=1, max_length=200)
     description: Optional[str] = Field(default=None, max_length=2000)
@@ -69,7 +83,7 @@ class CommissioningTemplateCreate(BaseModel):
     material_ids: List[int] = Field(default_factory=list)
 
 
-class SharedTemplateCreate(BaseModel):
+class SharedTemplateCreate(_NameStripped, BaseModel):
     """**共享模板库**（池内模板）的创建入参 —— 无 `category_id`（池内模板不挂任何分类）。
 
     ⚠️ 刻意**不复用** `CommissioningTemplateCreate`：那个的 `category_id` 是**必填**，
@@ -88,7 +102,7 @@ class SharedTemplateCreate(BaseModel):
     material_ids: List[int] = Field(default_factory=list)  # 适用物料（非必选；随复制一起带走）
 
 
-class TemplateCopyIn(BaseModel):
+class TemplateCopyIn(_NameStripped, BaseModel):
     """把模板（池内或项目内）**复制**到某个项目分类叶子的入参。
 
     ⚠️ 复制是**值拷贝**：复制完与源模板再无关系（源后续改动不会同步过来），
@@ -138,7 +152,7 @@ class TemplateBatchCopyResult(BaseModel):
     items: List[TemplateBatchCopyItem] = Field(default_factory=list)
 
 
-class CommissioningTemplateUpdate(BaseModel):
+class CommissioningTemplateUpdate(_NameStripped, BaseModel):
     category_id: Optional[int] = None  # 迁移到同项目另一叶子分类
     name: Optional[str] = Field(default=None, min_length=1, max_length=200)
     description: Optional[str] = Field(default=None, max_length=2000)

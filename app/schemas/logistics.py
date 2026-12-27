@@ -116,6 +116,7 @@ class SkuConversionRead(ORMModel):
     from_qty: float
     to_qty: float
     from_arrival_ids: Optional[list] = None
+    from_arrival_split: Optional[list] = None  # B3-04：逐张来源到货扣减明细 [[arrival_id, qty_str], ...]
     to_arrival_id: Optional[int] = None
     status: str
     created_by: Optional[int] = None

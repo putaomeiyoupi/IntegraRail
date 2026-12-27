@@ -204,15 +204,11 @@ async def create_payment_match(
     )
     if not coll or not pay:
         raise HTTPException(status_code=400, detail="收款/付款记录不存在")
+    if coll.voided_at is not None or pay.voided_at is not None:  # B4-03 配套：作废终态
+        raise HTTPException(status_code=400, detail="所选收款/付款记录已作废，不可建立资金匹配")
     if payload.matched_amount <= 0:
         raise HTTPException(status_code=400, detail="匹配金额必须大于 0")
-    # 合同级写校验
-    if coll is None or pay is None:
-        # R-0320：收款/付款记录被删后这里会 AttributeError（真隐患）
-        raise HTTPException(404, "收款或付款记录不存在")
-    if coll is None or pay is None:
-        # R-0320：收款/付款记录被删后这里会 AttributeError（PATCH 这条与 POST 同一隐患）
-        raise HTTPException(404, "收款或付款记录不存在")
+    # 合同级写校验（B4-08：上方 400 判空已覆盖，原两段 404 判空为重复死代码，已删）
     perms_map = await get_user_contract_perms(request, current, db)
     await _require_match_write_acl(current, perms_map, coll.contract_id, pay.contract_id)
     # 数字逻辑关系检查：匹配金额不得超过收款/付款各自的可匹配余量

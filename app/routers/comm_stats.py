@@ -236,6 +236,13 @@ async def stats_excluded(
     node_id: Optional[int] = None,
     category_id: Optional[int] = None,
     location_id: Optional[int] = None,
+    template_id: Optional[int] = None,
+    template_ids: Optional[str] = None,
+    status: Optional[str] = None,
+    stage_ids: Optional[str] = None,
+    void_kinds: Optional[str] = None,
+    include_inactive: bool = False,
+    include_void: bool = False,
     db: AsyncSession = Depends(get_db),
     user: models.User = Depends(require_any("commissioning:read", "commissioning:report")),
 ):
@@ -247,26 +254,27 @@ async def stats_excluded(
     ⚠️ 只统计**当前权限可见**的设备（与 `/stats` 同一套 `_visible_node_ids` 口径），
        否则 ACL 受限用户会看到「排除 N 台」而那 N 台他根本无权查看 ⇒ 数字对不上。
     """
-    devs = (await db.execute(select(models.Device))).scalars().all()
-    vis = await _visible_node_ids(db, user)
-    if vis is not None:
-        devs = [d for d in devs if d.project_node_id in vis]
-    # ⚠️ 作用域筛选**必须与 `/stats` 同序**：先按 node/category 子树裁，再数排除量，
-    #    否则节点选点后仍报全项目的排除数，与页面上的统计口径不一致。
-    #    （子树算法复用 `_cat_subtree_ids` / `_node_subtree_ids` 两个共用函数。）
-    if category_id is not None:
-        cat_sub = await _cat_subtree_ids(db, category_id)
-        devs = [d for d in devs if d.category_id in cat_sub]
-    if location_id is not None:
-        loc_sub = await location_subtree_ids(db, location_id)
-        devs = [d for d in devs if d.location_id in loc_sub]
-    if node_id is not None:
-        node_sub = await _node_subtree_ids(db, node_id)
-        devs = [d for d in devs if d.project_node_id in node_sub]
-    _kept, excl = _exclude_non_active(devs)
+    # B5-21：与 /stats **同一组筛选参数**（复用 _stats_scope；apply_void=False 先拿未按
+    # void_kinds 裁的候选集，再按本次 void_kinds 计算「被排除」量）
+    devs, _dims, _vis = await _stats_scope(
+        db, user, group_by="status", node_id=node_id, category_id=category_id,
+        location_id=location_id, template_id=template_id, template_ids=template_ids,
+        status=status, void_kinds=None, include_inactive=False, include_void=False,
+        apply_void=False,
+    )
+    if stage_ids and stage_ids.strip():
+        try:
+            _wanted = {int(x) for x in stage_ids.split(",") if x.strip()}
+        except ValueError:
+            raise HTTPException(422, "stage_ids 须为逗号分隔的阶段ID")
+        if _wanted:
+            devs = [d for d in devs if any(_items_of_stage(d.items, sid) for sid in _wanted)]
+    kept = _apply_void_kinds(devs, void_kinds, include_inactive, include_void)
+    kept_ids = {id(d) for d in kept}
+    excluded = [d for d in devs if id(d) not in kept_ids]
     return {
-        "excluded_void": excl["void"],
-        "excluded_inactive": excl["inactive"],
+        "excluded_void": sum(1 for d in excluded if d.is_void),
+        "excluded_inactive": sum(1 for d in excluded if not d.is_void and not d.is_active),
         "total_scope": len(devs),
     }
 
@@ -390,8 +398,10 @@ async def _stats_by_node(
     # gb == node：给定 node_id（或全部根）的子树递归聚合
     # 🔴 2026-10-21（`R-0219`）：`rollup` = 只出选中节点一行的汇总（父节点口径）。
     if node_id is None:
-        roots = (await db.execute(select(models.ProjectNode).where(
-            models.ProjectNode.parent_id.is_(None)))).scalars().all()
+        roots_q = select(models.ProjectNode).where(models.ProjectNode.parent_id.is_(None))
+        if vis is not None:   # B5-22：未选节点时只返回可见项目根
+            roots_q = roots_q.where(models.ProjectNode.id.in_(vis))
+        roots = (await db.execute(roots_q)).scalars().all()
         scope_nodes = list(roots)
     else:
         root = await _get_node(db, node_id)
@@ -589,6 +599,7 @@ async def _stats_scope(
     void_kinds: Optional[str],
     include_inactive: bool,
     include_void: bool,
+    apply_void: bool = True,
 ) -> tuple[list, list[str], Optional[set]]:
     """统计作用域：维度解析 + 可见性 + void_kinds + 状态/模板/子树筛选（从 :func:`stats` 抽出）。
 
@@ -597,7 +608,6 @@ async def _stats_scope(
     dims = _dedupe_dims(group_by)
     with_node = "node" in dims
     with_stage = "stage" in dims
-
     vis = await _visible_node_ids(db, user)
     dev_stmt = select(models.Device)
     if template_id is not None:
@@ -611,7 +621,8 @@ async def _stats_scope(
     #    这里默认排除（统计要干净口径）。这个区别是有意的，勿"对齐"。
     # ⚠️ `void_kinds` **可任意组合**（使用者二次订正：曾做成「启用不可取消」被否）。
     #    缺省 = 仅启用；要「只统计停用」就传 `void_kinds=inactive`。
-    devs = _apply_void_kinds(devs, void_kinds, include_inactive, include_void)
+    if apply_void:
+        devs = _apply_void_kinds(devs, void_kinds, include_inactive, include_void)
     # ⚠️ 过滤在**全表装载之后、其它筛选之前** ⇒ 作用域（node/category 子树 + ACL）、
     #    status / template_ids / stage_ids 等**后续筛选全部照常作用于已筛过的集合**，
     #    不需要像早先那版那样"再从全表把排除的取回来并重跑一遍作用域"（那版分支复杂且
@@ -673,7 +684,7 @@ async def _stats_scope(
                     node_stack.append(nid)
         devs = [d for d in devs if d.project_node_id in node_sub]
 
-    return devs, dims, vis
+    return list(devs), dims, vis
 
 
 async def _stats_expand_stages(
@@ -786,7 +797,8 @@ async def _stats_multi_scope(
     child_map: Dict[int, list] = {}
     if with_node:
         alln = (await db.execute(select(models.ProjectNode))).scalars().all()
-        name_by = {n.id: n.name for n in alln}
+        # B5-22：名称表只收可见节点（不得借 name_by 暴露不可见项目根名）
+        name_by = {n.id: n.name for n in alln if vis is None or n.id in vis}
         if node_id is not None:
             root = await _get_node(db, node_id)
             if vis is not None and node_id not in vis:
@@ -810,7 +822,8 @@ async def _stats_multi_scope(
                             changed = True
                 scope_nodes = [n for n in alln if n.id in ids]
         else:
-            scope_nodes = [n for n in alln if n.parent_id is None]
+            scope_nodes = [n for n in alln
+                           if n.parent_id is None and (vis is None or n.id in vis)]
         child_map: Dict[int, list] = {}  # type: ignore[no-redef]  # 与上处同因：分支各定义一次
         for n in alln:
             if n.parent_id is not None:

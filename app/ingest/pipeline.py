@@ -554,9 +554,19 @@ async def _mark_skipped(db: AsyncSession, att: Attachment, reason: str) -> int:
 
 
 async def _mark_failed(db: AsyncSession, att: Attachment, reason: str) -> int:
+    # B2-01：写库异常后会话可能已 aborted（PG 事务不可继续）——先 flush 试写，
+    #   失败则 rollback 并重取 att 再写（否则 PendingRollbackError 穿透，失败态永不落库）。
     att.clean_status = CLEAN_FAILED
     att.clean_error = reason[:1000]
-    await db.flush()
+    try:
+        await db.flush()
+    except Exception:  # noqa: BLE001
+        await db.rollback()
+        fresh = await db.get(Attachment, att.id) if att.id is not None else None
+        if fresh is not None:
+            fresh.clean_status = CLEAN_FAILED
+            fresh.clean_error = reason[:1000]
+            await db.flush()
     # ⚠️ 不 re-raise：worker 依 ``IngestJob.attempts`` 决定是否重试，
     #    编排层把「失败」表达为状态而非异常，避免异常穿透打断整批任务。
     logger.warning("[ingest] 附件 #%s 失败：%s", att.id, reason)

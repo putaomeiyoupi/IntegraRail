@@ -31,6 +31,10 @@
     supply_transfer: "供货移交",
     purchase_signoff: "采购签收",
     material: "物资库",
+    // F5-05：对齐后端 archive_tags.SOURCE_LABEL_BY_OWNER（8 类）—— 此前缺这三类显示英文枚举
+    asset: "资产交付佐证",
+    commissioning_record: "调试记录",
+    commissioning_guide: "调试指南",
   };
   // 「需要人工处理」的判据 —— ⚠️ 状态那一半与后端同口径，**降级那一半由后端算好**
   // （`items[].degraded`，真源 `app/ingest/notes.py::is_degraded` ——
@@ -398,19 +402,26 @@
 
   // 并发去重：同一时刻只允许一个刷新在飞（setFilter 连点 / 轮询撞车）
   let _refreshing = false;
+  let _refreshPending = false;   // 在飞期间被挡下的刷新（F5-06：结束后补跑，不再丢调用）
+  let _refreshSeq = 0;           // 单调序号：旧响应晚到不得覆盖新筛选结果
 
   async function refresh() {
     // ⚠️ **不要在这里判 `S.busy`**（2026-09-18 实机 bug 的根因）：`submit()` 会先置
     //    `S.busy = true` 再调 `refresh()`，而 `S.busy` 的语义是「提交中，防重复点击」——
     //    拿它当刷新守卫会让**提交后的那次刷新被自己挡掉**，于是列表不重渲染、
     //    勾选残留在 DOM 上，而 `S.sel` 已清空 ⇒ 按钮显示（0）且禁用（用户报障形态）。
-    if (_refreshing) return;
+    if (_refreshing) { _refreshPending = true; return; }
     const body = _body;
     // 已离页（节点被 library.js 换掉 ⇒ 脱离文档）则停手，避免往废弃节点写内容
     if (!body || !body.isConnected) return;
     _refreshing = true;
+    const my = ++_refreshSeq;
+    const filter = S.filter;
     try {
-      const d = await global.api(`/ingest/files?status=${S.filter}`);
+      const d = await global.api(`/ingest/files?status=${filter}`);
+      // F5-06：已被更新请求/新筛选/新挂载取代 ⇒ 丢弃旧响应
+      if (my !== _refreshSeq || filter !== S.filter) return;
+      if (_body !== body || !body.isConnected) return;
       S.items = d.items || [];
       S.summary = d.summary || {};
       S.total = d.total_visible || 0;
@@ -440,9 +451,12 @@
       _renderShell(body, keepTop);
       _schedule();
     } catch (e) {
-      body.innerHTML = `<div class="muted u-p20">清洗状态加载失败：${global.esc(e && e.message || e)}</div>`;
+      if (my === _refreshSeq && body.isConnected) {
+        body.innerHTML = `<div class="muted u-p20">清洗状态加载失败：${global.esc(e && e.message || e)}</div>`;
+      }
     } finally {
       _refreshing = false;
+      if (_refreshPending) { _refreshPending = false; refresh(); }   // F5-06：补跑被合并的刷新
     }
   }
 

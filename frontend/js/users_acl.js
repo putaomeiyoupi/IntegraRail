@@ -57,7 +57,11 @@
     cst: { stages: [], grants: {}, pid: null, tq: '', fold: {}, pend: {} },
     // ---- ③ 合同级 ----
     ct: { type: 'supply', contracts: [], loadedType: '', cid: null, rows: [], grants: {}, tq: '' },
-    users: [],               // 当前段的可授权用户（归一化后）
+    // 三段的「可授权用户」**各持一份**（F5-02）：原先共用 S.users 被 ②/②b 覆写
+    //   ⇒ ① 的停用账号消失、③ 行随访问顺序变化。③ 的行直接取 S.ct.rows（后端全量含停用）。
+    libUsers: [],            // ① 资料库：/users（非 admin、含停用）
+    csUsers: [],             // ② 调试管理节点：/commissioning/perm/matrix.users（活跃非 admin）
+    cstUsers: [],            // ②b 调试管理阶段：/commissioning/perm/stage-matrix.users
   };
 
   const ekey = (uid, rid, acc) => `${uid}:${rid}:${acc}`;
@@ -177,17 +181,25 @@
     }).join('');
   }
 
+  /** 当前段的用户集（F5-02：三段各持一份，互不覆写）。 */
+  function _segUsers() {
+    if (S.seg === 'lib') return S.libUsers;
+    if (S.seg === 'cs') return S.csUsers;
+    if (S.seg === 'cst') return S.cstUsers;
+    return [];
+  }
   /** 用户过滤（搜索 + 状态；树形两段共用）。 */
   function _filteredUsers() {
     const q = (S.uq || '').trim().toLowerCase();
-    return S.users.filter(u => {
+    const all = _segUsers();
+    return all.filter(u => {
       if (S.ust === 'active' && !u.is_active) return false;
       if (S.ust === 'inactive' && u.is_active) return false;
       if (!q) return true;
-      return u.username.toLowerCase().indexOf(q) >= 0 || u.full_name.toLowerCase().indexOf(q) >= 0;
+      return u.username.toLowerCase().indexOf(q) >= 0 || (u.full_name || '').toLowerCase().indexOf(q) >= 0;
     });
   }
-  function _userCount() { return `${_filteredUsers().length} / ${S.users.length}`; }
+  function _userCount() { return `${_filteredUsers().length} / ${_segUsers().length}`; }
 
   /* ------------------------------------------------ ①② 树形两段 */
 
@@ -249,7 +261,6 @@
           ${cfg.actions}
           <span class="inline-msg" id="ua_msg">${esc(S.msg)}</span>
           <span class="fx1"></span>
-          <button class="ghost sm u-cbad" data-act="UsersAcl.clearUser">清空该用户的授权</button>
         </div>
       </div></div></div>`;
   }
@@ -412,8 +423,8 @@
       ? props.map(p => `<option value="${p.id}"${p.id === C.pid ? ' selected' : ''}>${esc(p.name)}（${p.n} 个阶段）</option>`).join('')
       : '<option value="" disabled selected>（暂无含阶段的项目）</option>';
     const stages = C.stages.filter(s => s.project_id === C.pid);
-    const rows = S.users.length
-      ? S.users.map(u => `<tr>
+    const rows = S.cstUsers.length
+      ? S.cstUsers.map(u => `<tr>
           <td>${labelOf(u)}</td>
           <td class="muted u-fs12">${u.global_write ? '写 ✓' : '写 —'}</td>
           ${stages.map(s => `<td class="tac">${_cstCell(u.id, s.id)}</td>`).join('')}</tr>`).join('')
@@ -463,7 +474,7 @@
     return `<label class="lib-acl-ck u-cp" title="${on ? '点一下收回该阶段授权' : '点一下授予该阶段写权限（需该用户已有项目写权限才生效）'}">
       <input type="checkbox" class="u-wauto" name="acl_stage" ${on ? 'checked' : ''}
         data-act="UsersAcl.cstToggle" data-ev="change"
-        data-args="${escA(JSON.stringify([uid, sid, '$checked']))}">授</label>`;
+        data-args="${escA(JSON.stringify([uid, sid, '$checked', '$el']))}">授</label>`;
   }
   /** 加载阶段授权矩阵（`GET /commissioning/perm/stage-matrix`）。
    *  ⚠️ 用户来自 matrix.users（后端只下发活跃非 admin，同 ② 段口径）⇒ **不调 `_loadUsers`**
@@ -474,13 +485,13 @@
     C.stages = m.stages || [];
     C.grants = {};
     (m.grants || []).forEach(g => { C.grants[ekey(g.user_id, g.stage_id, g.access || 'write')] = true; });
-    S.users = (m.users || []).map(normUser);
+    S.cstUsers = (m.users || []).map(normUser);
     const props = _cstProjects();
     C.pid = C.pid != null && props.some(p => p.id === C.pid)
       ? C.pid : (props.length ? props[0].id : null);
   }
   /** 单格即时保存（沿用 ② 段语义：一次一格，无保存按钮）。 */
-  async function _cstSaveOne(uid, sid, grant) {
+  async function _cstSaveOne(uid, sid, grant, el) {
     try {
       await api('/commissioning/perm/stage-save', {
         method: 'POST',
@@ -488,9 +499,10 @@
       });
       (grant ? global.toast('已授权', true) : global.toast('已收回', true));
       await _loadCst();
-      _renderSeg();          // 重绘（右栏格子态与 ② 段一致地回到服务端真值）
+      if (S.seg === 'cst') _renderSeg();   // 重绘（右栏格子态回到服务端真值）
     } catch (e) {
       S.msg = (e && e.message) || String(e);
+      if (el) el.checked = !grant;         // F5-03：失败回退被点的复选框
       _paintMsg();
     }
   }
@@ -605,11 +617,17 @@
         placeholder="${C.contracts.length ? '输入合同号或客户/供应商搜索…' : '（无可用合同）'}"
         ${C.contracts.length ? '' : 'disabled'}><div id="ua_ct_cid_box" class="combo-list"></div></div>`;
     const codes = _ctCodes();
-    const rows = S.users.length
-      ? S.users.map(u => `<tr data-uid="${u.id}">
-          <td>${labelOf(u)}</td>
+    // F5-02：合同级行取后端矩阵 rows（全量含停用），不再依赖被其它段覆写的共用用户集。
+    const ctUsers = S.ct.rows.map(r => ({
+      id: r.user_id, username: r.username || '', full_name: r.full_name || '',
+      is_active: r.is_active !== false, is_super_admin: !!r.is_super_admin,
+    }));
+    const rows = ctUsers.length
+      ? ctUsers.map(u => `<tr data-uid="${u.id}">
+          <td>${labelOf(u)}${u.is_active ? '' : ' <span class="pill bad u-fs11">停用</span>'}
+            ${u.is_super_admin ? ' <span class="pill ok u-fs11">管理员直通</span>' : ''}</td>
           <td class="muted u-fs12">${_ctGlobalText(u.id)}</td>
-          ${codes.map(c => `<td data-code="${esc(c)}">${_ctCell(u.id, c, false)}</td>`).join('')}</tr>`).join('')
+          ${codes.map(c => `<td data-code="${esc(c)}">${_ctCell(u.id, c, u.is_super_admin)}</td>`).join('')}</tr>`).join('')
       : '<tr><td class="muted u-p12" colspan="4">没有可授权用户</td></tr>';
     return `<div class="card u-mb0">
       <div class="d-flex u-g8 u-aic u-fww u-mb8">
@@ -740,18 +758,23 @@
       });
       global.toast(grant ? '已授权' : '已收回', true);
       await _loadCs(rid);
+      // F5-03：保存成功必须重绘用户表 —— 祖先授权/收回后子孙行的「已勾+禁用(涵盖)」态要跟着变
+      if (S.seg === 'cs') _paintUsers((u2, a2) => _csStateOf(u2, S.cs.rid, a2));
     } catch (e) {
       S.msg = (e && e.message) || String(e);
       _paintMsg();
+      // 失败回退被点的复选框（按服务端真值重绘）
+      if (S.seg === 'cs') _paintUsers((u2, a2) => _csStateOf(u2, S.cs.rid, a2));
     }
   }
 
   /* ---------------------------------------------------------- 装载 */
 
-  async function _loadUsers() {
-    if (S.users.length) return;
+  /** ① 资料库段专用用户集：每次进入**重新取** `/users`（非 admin、含停用）。
+   *  F5-02：不再 `if (length) return` 缓存（新建/停用账号不重登也能看到）；也不再与 ②/②b 共用。 */
+  async function _loadLibUsers() {
     const all = await api('/users');
-    S.users = (Array.isArray(all) ? all : [])
+    S.libUsers = (Array.isArray(all) ? all : [])
       .filter(u => u && !(u.permissions || []).includes('user:manage'))
       .map(u => normUser({
         user_id: u.id, username: u.username, full_name: u.full_name, is_active: u.is_active,
@@ -761,7 +784,7 @@
   }
   /** ① 装载：权限矩阵 + 标签树（+ 用户表）。 */
   async function _loadLib(rid) {
-    await _loadUsers();
+    await _loadLibUsers();
     const [m, tags] = await Promise.all([
       api('/library-tag-permissions/matrix'),
       api('/library-tags'),
@@ -773,7 +796,7 @@
     (m.grants || []).forEach(g => { L.grants[ekey(g.user_id, g.tag_id, g.access)] = true; });
     L.pend = {};
     L.rid = rid != null ? rid : (L.rid != null && L.ix.byId[L.rid] ? L.rid : (L.ix.roots[0] ? L.ix.roots[0].id : null));
-    L.uid = L.uid != null && S.users.some(u => u.id === L.uid) ? L.uid : (S.users[0] ? S.users[0].id : null);
+    L.uid = L.uid != null && S.libUsers.some(u => u.id === L.uid) ? L.uid : (S.libUsers[0] ? S.libUsers[0].id : null);
   }
   /** ② 装载：权限矩阵（后端已给出 users / nodes / grants）。 */
   async function _loadCs(rid) {
@@ -799,7 +822,7 @@
         cur = parentOf[cur];
       }
     });
-    S.users = (m.users || []).map(normUser);
+    S.csUsers = (m.users || []).map(normUser);
     C.rid = rid != null ? rid : (C.rid != null && C.nodes.some(n => n.id === C.rid)
       ? C.rid : (C.nodes.length ? C.nodes[0].id : null));
   }
@@ -849,7 +872,6 @@
     });
   }
   async function _loadCt(cid) {
-    await _loadUsers();
     if (cid == null || !S.ct.contracts.length) { S.ct.rows = []; S.ct.orig = {}; return; }
     const m = await api(`/contract-permissions/matrix?contract_type=${S.ct.type}&contract_id=${cid}`);
     S.ct.rows = m.rows || [];
@@ -1028,7 +1050,7 @@
    *  ⚠️ 这是跨资源的批量收回 ⇒ 必须二次确认（白名单树里收回会立刻失效）。 */
   async function clearUser(uid) {
     if (S.seg !== 'lib' || uid == null) return;
-    const u = S.users.find(x => x.id === uid);
+    const u = S.libUsers.find(x => x.id === uid);
     if (!u) return;
     const changes = Object.keys(S.lib.grants)
       .filter(k => k.indexOf(uid + ':') === 0)
@@ -1068,8 +1090,8 @@
     await _renderSeg();
   }
   /** ②b 阶段授权：单格即时保存（勾 = 授予，取消 = 收回）。 */
-  async function cstToggle(uid, sid, checked) {
-    await _cstSaveOne(uid, sid, !!checked);
+  async function cstToggle(uid, sid, checked, el) {
+    await _cstSaveOne(uid, sid, !!checked, el);
   }
   /** 跨模块引导入口（R3）：从「调试管理 → 模板 → 阶段」建完阶段后跳到本段并选中其项目。
    *  ⚠️ 本函数**自己**负责把段切到 `cst`（调用方不必先 setSeg）；`stageId` 只用于
@@ -1119,7 +1141,7 @@
     S.cs = { nodes: [], grants: {}, rid: null, tq: '', fold: {} };
     S.cst = { stages: [], grants: {}, pid: null, tq: '', fold: {}, pend: {} };
     S.ct = { type: 'supply', contracts: [], loadedType: '', cid: null, rows: [], grants: {}, tq: '' };
-    S.users = [];
+    S.libUsers = []; S.csUsers = []; S.cstUsers = [];
   }
 
   global.UsersAcl = {

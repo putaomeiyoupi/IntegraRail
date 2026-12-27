@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Mapping, NoReturn, Optional
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -155,6 +156,9 @@ async def run_business_tool(
             db=db,
             params=dict(params or {}),
         )
+        # B5-06：rollback 会把 ORM 对象的属性全部过期（再读触发同步 IO ⇒ MissingGreenlet），
+        # 所以审计要用的纯值在这里先快照下来（actor 只需 id）。
+        actor = SimpleNamespace(id=int(principal.user.id))
         outcome = "ok"
         try:
             require_scope(principal, BUSINESS_SCOPE)
@@ -168,10 +172,17 @@ async def run_business_tool(
         else:
             return result
         finally:
+            # B5-06：fn 抛 DB 错误后会话可能已 aborted ⇒ 先回滚再写审计（否则 PendingRollbackError
+            #   掩盖原异常、且 outcome=error 行永远写不进去）
+            if outcome == "error":
+                try:
+                    await db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
             duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
             await record_read_audit(
                 db,
-                actor=principal.user,
+                actor=actor,  # type: ignore[arg-type]  # 只需要 actor.id（见上：rollback 后不能读 ORM 属性）
                 tool=tool_name,
                 params=audit_filters(**ctx.params),
                 target_id=ctx.target_id,

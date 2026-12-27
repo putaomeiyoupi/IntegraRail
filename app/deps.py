@@ -38,12 +38,6 @@ async def get_current_user(
     )
     try:
         payload = decode_access_token(token)
-        # R-0320：payload 缺 sub 时 int(None) 抛 TypeError ⇒ 500（本应是 401）。
-        #   令牌被篡改成合法签名但缺字段时，就是这个路径。
-        _sub = payload.get("sub")
-        if _sub is None:
-            raise credentials_exc
-        user_id = int(_sub)
     except jwt.ExpiredSignatureError:
         logger.info("鉴权失败：令牌已过期")
         raise credentials_exc
@@ -51,14 +45,24 @@ async def get_current_user(
         # 签名不匹配 / 结构损坏 / 算法不符：既可能是伪造，也可能是 JWT_SECRET 被改过。
         logger.info("鉴权失败：令牌无效（签名或结构不合法）")
         raise credentials_exc
-    except (TypeError, ValueError):
-        # payload 里没有 sub、或 sub 不是整数——令牌结构不符合本服务约定。
-        logger.info("鉴权失败：令牌载荷缺少合法的 sub")
-        raise credentials_exc
     except Exception:
         # 走到这里基本只剩服务端配置问题（如 jwt_algorithm 填了不支持的值、
         # jwt_secret 为空）。对外仍是 401，但服务端日志必须留下完整栈以便定位。
         logger.exception("鉴权异常：解析令牌时发生非预期错误，请检查 JWT 相关配置")
+        raise credentials_exc
+
+    # B1-03：载荷结构校验放在 try **之外** —— 以前 `raise credentials_exc` 被上面的
+    #   `except Exception` 接住，坏令牌（缺 sub / sub 非整数）被记成 ERROR 栈（像服务端故障），
+    #   实际只是 401 凭证问题，应记 INFO 且不打栈。
+    # R-0320：payload 缺 sub 时 int(None) 抛 TypeError ⇒ 500（本应是 401）。
+    _sub = payload.get("sub")
+    if _sub is None:
+        logger.info("鉴权失败：令牌载荷缺少 sub")
+        raise credentials_exc
+    try:
+        user_id = int(_sub)
+    except (TypeError, ValueError):
+        logger.info("鉴权失败：令牌载荷的 sub 不是整数")
         raise credentials_exc
 
     # 方案 B（媒体令牌 scope 断言）：媒体专用令牌只能走媒体通道

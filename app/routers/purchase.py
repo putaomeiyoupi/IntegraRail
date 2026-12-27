@@ -77,7 +77,8 @@ async def _applied_pending_purchase(db: AsyncSession, cid: int) -> tuple[float, 
         )
         .select_from(models.PurchasePricingApply)
         .outerjoin(ded_sub, ded_sub.c.pid == models.PurchasePricingApply.id)
-        .where(models.PurchasePricingApply.contract_id == cid)
+        .where(models.PurchasePricingApply.contract_id == cid,
+               models.PurchasePricingApply.voided_at.is_(None))  # B4-02：作废申请不计入已请款
     )
     lump_total = await db.scalar(
         select(func.coalesce(func.sum(models.PurchasePricingApply.amount_with_tax), 0))

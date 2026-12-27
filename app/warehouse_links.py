@@ -47,6 +47,7 @@ _DOC_LABELS = {
     "assembly": "组装单",
     "stocktake": "盘点单",
     "transfer_record": "供货移交单",
+    "supply_arrival": "供货到货单",  # B5-33
 }
 # 真源 = app/constants.py（R-0333）；单据与调拨共用一套中文。
 _STATUS_LABELS = WAREHOUSE_STATUS_ZH

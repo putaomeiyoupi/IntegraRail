@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .asset_code import format_asset_code
 from .models import AssetCodeSeq, InventoryAsset, Material, WhDocAsset
-from .constants import ASSET_DELIVERED, ASSET_IN_STOCK, DOC_ASSET_DELIVER
+from .constants import ASSET_IN_STOCK, DOC_ASSET_DELIVER
 
 
 async def _reserve_seq(db: AsyncSession, n: int) -> int:
@@ -80,6 +80,7 @@ async def allocate_assets_for_inbound(
     supply_contract_id: Optional[int] = None,
     customer_id: Optional[int] = None,
     vendor_serials: Optional[Sequence[str]] = None,
+    status: str = ASSET_IN_STOCK,
 ) -> list[InventoryAsset]:
     """为一行入库生成 N 个资产；非 serial 物料返回 []。
 
@@ -134,7 +135,7 @@ async def allocate_assets_for_inbound(
             material_code_snapshot=snapshot,
             warehouse_id=int(warehouse_id),
             location_id=int(location_id) if location_id else None,
-            status=ASSET_IN_STOCK,
+            status=status,
             unit_cost=cost,
             vendor_serial=(serials[i] if serials else None),
             label_status="pending",
@@ -245,40 +246,42 @@ async def sync_vendor_serials_for_doc(
     return len(assets)
 
 
-async def asset_vs_balance_issues(db: AsyncSession) -> list[dict]:
-    """对账：自有仓 serial 物料的在库资产成本合计 == 余额金额。
+async def asset_ledger_issues(db: AsyncSession) -> list[dict]:
+    """对账 ⑦（B5-24 单真源后）：一物一码资产台账自洽性检查。
 
-    只对 `in_stock` 求和——`delivered`/`consumed` 的货已不在仓里。
-    返回差异明细（空列表 = 平）。
+    一物一码的库存事实只认 `inventory_assets`（不再维护数量余额）⇒ 原「资产成本 == 余额金额」
+    这条两套账对账已无对象；改查台账自身必须成立的约束：
+    - 在库/待检件必须有所在仓；
+    - 客户仓里的资产必须处于「已交付」且 `customer_id` == 仓的客户（否则客户统计串账）；
+    - 供应商仓 / 外部仓是台账、不是我方实物 ⇒ 不得有资产挂在其下。
+    只发现不修复。
     """
     rows = (await db.execute(text("""
-        SELECT a.material_id,
-               SUM(a.unit_cost) AS asset_amount,
-               (SELECT SUM(b.amount) FROM stock_balances b
-                 WHERE b.material_id = a.material_id) AS balance_amount
+        SELECT a.id, a.asset_code, a.status, a.warehouse_id
           FROM inventory_assets a
-          JOIN materials m ON m.id = a.material_id AND m.tracking_mode = 'serial'
-         WHERE a.status = 'in_stock'
-         GROUP BY a.material_id
+          LEFT JOIN warehouses w ON w.id = a.warehouse_id
+         WHERE (a.status IN ('in_stock', 'pending_inspection') AND a.warehouse_id IS NULL)
+            OR (a.warehouse_id IS NOT NULL AND w.owner_type = 'customer'
+                AND (a.status <> 'delivered'
+                     OR COALESCE(a.customer_id, 0) <> COALESCE(w.owner_customer_id, 0)))
+            OR (a.warehouse_id IS NOT NULL AND w.owner_type = 'supplier')
+         ORDER BY a.id
+         LIMIT 200
     """))).all()
     out = []
     for r in rows:
-        asset_amount = Decimal(str(r.asset_amount or 0))
-        balance_amount = Decimal(str(r.balance_amount or 0))
-        if abs(asset_amount - balance_amount) > Decimal("0.01"):
-            out.append({
-                "material_id": int(r.material_id),
-                "asset_amount": float(asset_amount),
-                "balance_amount": float(balance_amount),
-                "diff": float(asset_amount - balance_amount),
-            })
+        out.append({
+            "asset_id": int(r.id), "asset_code": r.asset_code, "status": r.status,
+            "warehouse_id": int(r.warehouse_id) if r.warehouse_id else None,
+        })
     return out
 
 
 __all__ = [
     "allocate_assets_for_inbound",
     "assets_for_doc",
-    "asset_vs_balance_issues",
+    "asset_ledger_issues",
+    "select_transfer_assets",
 ]
 
 async def serial_material_ids(db: AsyncSession, material_ids: set[int]) -> set[int]:
@@ -382,32 +385,27 @@ async def assets_of_doc_item(
     return list((await db.execute(stmt)).scalars().all())
 
 
-async def advance_assets_on_transfer(
+async def select_transfer_assets(
     db: AsyncSession,
     transfer,
     *,
     material_id: int,
     from_warehouse_id: int,
-    to_warehouse_id: int,
     contract_id: int,
-    customer_id: Optional[int],
-) -> int:
-    """移交（供货 → 客户仓）时同步实物码台账（2026-12-13）。
+) -> list[InventoryAsset]:
+    """移交（供货 → 客户仓）**选取**要交付的实物码（2026-12-13；B5-24 改为不改台账）。
 
-    此前移交只写移交记录表（`transfer_records`）与库存移动单，实物码仍显示
-    「在库（`in_stock`）」、所在仓还是发货仓 —— 数量账对了、码台账没跟上。
-
-    选件规则：
+    选件规则（与一步式调拨同口径）：
     - 移交单带序列号（`serial_numbers`）⇒ 按厂商序列号精确匹配（必须全部命中）；
-    - 未带序列号 ⇒ 按入库先后 FIFO 代选（内部/整批移交没有「为什么是这台」的语义，
-      与一步式调拨同口径，见 `pick_assets_fifo`）。
+    - 未带序列号 ⇒ 按入库先后 FIFO 代选。
 
-    合同货与备库存货都适用：`contract_id` 写成移交所属供货合同；
-    作废时按 `allocated_supply_contract_id`（入库绑定快照）还原，不会把备库存货永久绑死。
+    本函数只做校验与选取，**不改资产字段** —— 资产的交付态由统一出库动作
+    (`inventory_actions.stock_out`) 在同一事务里落账（B5-24 方案 C′：入库/出库只此两条路）。
+    非一物一码物料返回 `[]`。
     """
     material = await db.get(Material, int(material_id))
     if material is None or (material.tracking_mode or "quantity") != "serial":
-        return 0
+        return []
 
     n = int(transfer.qty)
     serials = [s.strip() for s in (transfer.serial_numbers or "").splitlines() if s.strip()]
@@ -430,6 +428,7 @@ async def advance_assets_on_transfer(
                 f"源仓命中 {len(rows)} 件（请核对是否已入库、是否填错序列号，"
                 "或该码归属了另一份供货合同）"
             )
+        rows.sort(key=lambda a: a.id)
     else:
         rows = await pick_assets_fifo(
             db, material_id=int(material_id), warehouse_id=int(from_warehouse_id), qty=n,
@@ -439,23 +438,7 @@ async def advance_assets_on_transfer(
     # v7 不变量：合同货必须有供货到货记录；历史“绑而无到货”的码在这里被拦住
     for a in rows:
         await assert_asset_has_supply_arrival(db, a)
-
-    now = datetime.now(timezone.utc)
-    for a in rows:
-        a.status = ASSET_DELIVERED
-        a.warehouse_id = int(to_warehouse_id)
-        a.location_id = None
-        a.customer_id = customer_id
-        a.contract_id = int(contract_id)
-        a.outbound_doc_type = "transfer_record"
-        a.outbound_doc_id = int(transfer.id)
-        a.outbound_at = now
-        db.add(WhDocAsset(
-            doc_type="transfer_record", doc_id=int(transfer.id), doc_item_id=None,
-            asset_id=int(a.id), role=DOC_ASSET_DELIVER,
-        ))
-    await db.flush()
-    return len(rows)
+    return list(rows)
 
 
 async def revert_assets_on_transfer_void(db: AsyncSession, transfer) -> int:

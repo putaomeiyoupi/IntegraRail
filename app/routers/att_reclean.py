@@ -141,7 +141,8 @@ async def reclean_attachment(
     if not att:
         raise HTTPException(status_code=404, detail="附件不存在")
     await _ensure_attachment_access(
-        request, current_user, db, att.owner_type, att.owner_id, need_write=True
+        request, current_user, db, att.owner_type, att.owner_id, need_write=True,
+        attachment=att,
     )
     _ensure_enqueue_enabled()
 
@@ -203,7 +204,8 @@ async def reclean_batch(
             continue
         try:
             await _ensure_attachment_access(
-                request, current_user, db, att.owner_type, att.owner_id, need_write=True
+                request, current_user, db, att.owner_type, att.owner_id, need_write=True,
+                attachment=att,
             )
         except HTTPException:
             forbidden.append(aid)

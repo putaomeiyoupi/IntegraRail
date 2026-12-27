@@ -191,7 +191,16 @@ def _pick_snippet(
 
 def _media_access(user, att: models.Attachment) -> dict:
     """下载访问信息：相对路径 + 短时媒体令牌（Agent 拼 `<base>/uploads/{key}?token={t}` 可下载）。
-    令牌 scope=media、默认 5 分钟，与主应用 /uploads 媒体通道一致。"""
+    令牌 scope=media、默认 5 分钟，与主应用 /uploads 媒体通道一致。
+
+    B5-03：凭据类整篇隔离的文档**不下发**下载路径/媒体令牌（隔离 = 不提供正文，
+    也不提供原文件下载入口）；`**_media_access(...)` 空字典即不出现这些键。"""
+    if credential_guard.isolation_reason(
+        original_name=att.original_name,
+        title=att.title,
+        tag_names=[t.name for t in (att.tags or [])],
+    ):
+        return {}
     key = att.storage_key
     mt = create_media_token(user.id, user.token_version or 0)
     return {
@@ -291,15 +300,21 @@ async def _kb_get_file(
         principal = await _auth_user(db, headers)
         user = principal.user
         await ensure_readonly_user(db, user)
+        # 明/脱敏判定（默认脱敏）—— 见 mcp/auth.py::plaintext_allowed。
+        allow_pt = plaintext_allowed(user)
         att = await db.get(models.Attachment, file_id)
         if att is None:
+            await record_search_audit(
+                db, actor=user, tool="kb_get_file", target_file_id=file_id,
+                hit_count=0, include_plaintext=allow_pt)
             return {"found": False, "note": f"文件 #{file_id} 不存在"}
         # 可见性（含归档业务桶行）
         from .visible import _biz_readable
         if not await _biz_readable(db, user, att):
+            await record_search_audit(
+                db, actor=user, tool="kb_get_file", target_file_id=file_id,
+                hit_count=0, include_plaintext=allow_pt)
             return {"found": False, "note": "文件不存在或无权访问"}
-        # 明/脱敏判定（默认脱敏）—— 见 mcp/auth.py::plaintext_allowed。
-        allow_pt = plaintext_allowed(user)
         # 凭据类**整篇隔离**（对外）：命中即**不提供任何正文**（快照与清洗块都不给）。
         # ⚠️ 必须在取内容**之前**判定 —— 否则会先读到内容、再「忘记」屏蔽。
         iso_reason = credential_guard.isolation_reason(
@@ -325,6 +340,9 @@ async def _kb_get_file(
             # ⚠️ 「凭据隔离」「脱敏模式」「确实无正文」三种情形必须**分别说清** ——
             #    否则使用方会去排查错误的方向（本项目反复强调的「静默无效」陷阱）。
             note = f"{credential_guard.ISOLATION_NOTE}（本文件判定依据：{iso_reason}）"
+        elif not want_content:
+            # B5-08：调用方**主动不要正文** ≠ 文件无可读正文（别再误报"暂无清洗块"）
+            note = "本次未请求正文（want_content=false）"
         elif content is None:
             if not allow_pt and att.content_text:
                 # 明明有明文快照却没返回 ⇒ 是本令牌处于**脱敏模式**，不是「这个文件没内容」。
@@ -351,7 +369,8 @@ async def _kb_get_file(
             "mime_type": att.mime_type,
             "size": att.size,
             "tag_ids": [t.id for t in (att.tags or [])],
-            "content_available": bool(content),
+            # B5-08：want_content=False 时区分「未取值」(null) 与「无正文」(false)
+            "content_available": (None if (not want_content and not iso_reason) else bool(content)),
             # plaintext（本令牌已开启明文）| redacted（**默认**，只供脱敏内容）
             "content_mode": "plaintext" if allow_pt else "redacted",
             # 凭据类整篇隔离（对外）：true 时 content 恒为 null，note 会给出判定依据
@@ -592,10 +611,16 @@ async def _kb_get_chunk(
         await ensure_readonly_user(db, user)
         att = await db.get(models.Attachment, file_id)
         if att is None:
+            await record_search_audit(
+                db, actor=user, tool="kb_get_chunk", target_file_id=file_id,
+                target_seq=seq, hit_count=0, include_plaintext=False)
             return {"found": False, "note": f"文件 #{file_id} 不存在"}
         from .visible import _biz_readable
 
         if not await _biz_readable(db, user, att):
+            await record_search_audit(
+                db, actor=user, tool="kb_get_chunk", target_file_id=file_id,
+                target_seq=seq, hit_count=0, include_plaintext=False)
             return {"found": False, "note": "文件不存在或无权访问"}
         # 凭据隔离：**取正文之前**先判（与 _kb_get_file 同口径），否则会先读到内容
         iso = credential_guard.isolation_reason(
@@ -604,6 +629,10 @@ async def _kb_get_chunk(
             tag_names=[t.name for t in (att.tags or [])],
         )
         if iso:
+            # B5-07：隔离/早返回同样落审计（与 kb_get_file 口径一致，可审计「谁试图取过」）
+            await record_search_audit(
+                db, actor=user, tool="kb_get_chunk", target_file_id=file_id,
+                target_seq=seq, hit_count=0, include_plaintext=False)
             return {
                 "found": True, "file_id": file_id, "isolated": True, "chunks": [],
                 "note": f"{credential_guard.ISOLATION_NOTE}（本文件判定依据：{iso}）",

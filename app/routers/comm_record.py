@@ -441,6 +441,11 @@ async def _replace_record_items(
     stage_items = (_items_of_stage(dev.items, rec.stage_id)
                    if rec.stage_id is not None else {})
     if stage_items:
+        # B5-14：更正路径与 create 同口径 —— 项号必须属于本阶段（未知项号 422，而非静默写成「项N」）
+        unknown = {it.item_no for it in body.items} - set(stage_items)
+        if unknown:
+            raise HTTPException(
+                422, f"以下调试项不属于本阶段（项已改归属？）：{sorted(unknown)}")
         name_of = {no: str((it or {}).get("name") or f"项{no}")
                    for no, it in stage_items.items()}
     elif dev.items:
@@ -510,7 +515,14 @@ async def update_record(
             .where(models.CommissioningRecord.device_id == dev.id,
                    models.CommissioningRecord.stage_id == rec.stage_id)
             .order_by(models.CommissioningRecord.id.desc()))
-        if latest_of_stage == rec.id:
+        # B5-15：只有属于**当前聚合范围**的记录才可重推结论（换件后更正旧件记录不得给新件建 failed）
+        open_seg_id = await _open_segment_id(db, dev.id)
+        seg_cnt = await db.scalar(select(func.count(models.CommissioningDeviceAsset.id))
+                                  .where(models.CommissioningDeviceAsset.device_id == dev.id)) or 0
+        in_scope = (True if not seg_cnt else
+                    (rec.device_asset_id == open_seg_id if open_seg_id is not None
+                     else rec.device_asset_id is None))
+        if latest_of_stage == rec.id and in_scope:
             dss = await _get_stage_state(db, dev.id, rec.stage_id)
             # 🔴 2026-12-15（方案 v1.6.1 阻断 B-8-2）：**设备没有在装件时不得重建结论行**。
             #   拆下会删掉该设备全部 `dss` 行（§5.3）；若这里照旧 `if dss is None: db.add(...)`，
@@ -578,15 +590,15 @@ async def delete_record(
     await db.delete(rec)  # items CASCADE
     await db.flush()
     if stage_id is not None:
-        # 该阶段删后的最新一轮结果（无 ⇒ None）
-        prev = await db.scalar(
-            select(models.CommissioningRecord.result)
+        # B5-13：删后按累计口径重推（含 reopen_from 基线 + 段过滤）；已无任何记录 ⇒ pending
+        remaining = await db.scalar(
+            select(func.count(models.CommissioningRecord.id))
             .where(models.CommissioningRecord.device_id == dev.id,
-                   models.CommissioningRecord.stage_id == stage_id)
-            .order_by(models.CommissioningRecord.id.desc()))
+                   models.CommissioningRecord.stage_id == stage_id)) or 0
         dss = await _get_stage_state(db, dev.id, stage_id)
         if dss is not None:
-            dss.status = prev if prev else COMMISSIONING_PENDING
+            dss.status = (await _compute_stage_status_cumulative(db, dev, stage_id, dss=dss)
+                          if remaining else COMMISSIONING_PENDING)
         await db.flush()
     dev.status = await _recompute_device_status(db, dev)
     await db.commit()

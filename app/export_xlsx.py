@@ -155,7 +155,7 @@ def build_supply_items_adjust_xlsx(contract, items, mats):
         it.delivered_qty, (it.planned_qty or 0) - (it.delivered_qty or 0),
         _supply_arrived_qty(it), (it.delivered_qty or 0) - _supply_arrived_qty(it),
         it.transferred_qty, _supply_arrived_qty(it) - (it.transferred_qty or 0),
-        0, (it.planned_qty or 0),
+        (it.priced_qty or 0), (it.planned_qty or 0) - (it.priced_qty or 0),   # B3-02
         it.line_amount,
         it.planned_qty,  # 预填当前计划量，便于修改
     ] for it in items]

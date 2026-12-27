@@ -314,14 +314,30 @@ async function submitSupplier(id){
 
   function openAddressBookBack(){ renderAddressBook(); }
 
+  // F6-11：登出复位（auth.logout 调用）—— 清查询词/分页/名称索引/地址簿缓存（跨账号残留）。
+  function reset() {
+    _ptCusAll = []; _ptSupAll = [];
+    _ptCusPage = 1; _ptSupPage = 1;
+    _paParty = null; _paRows = [];
+    window.__ptQuery = "";
+    window.__cusMap = {}; window.__supMap = {};
+    const q = document.getElementById("pt_q");
+    if (q) q.value = "";
+  }
+
   global.Parties = {
+    reset,
     listParties,
     onPartySearch,
     applyPartyFilter,
     delCustomer,
     doDelCustomer,
+    // F6-03（2026-12-27）：停用行「启用」按钮 data-act="Parties.activateCustomer / activateSupplier" ——
+    //   这两个函数必须在导出表里，否则 inline_events 解析不到目标、点击无任何反应（停用后无法恢复）。
+    activateCustomer,
     delSupplier,
     doDelSupplier,
+    activateSupplier,
     openCustomerForm,
     submitCustomer,
     openSupplierForm,

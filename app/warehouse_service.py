@@ -549,25 +549,9 @@ async def _material_of_transfer(db: AsyncSession, tr: models.TransferRecord) -> 
     return int(s_item.material_id) if s_item is not None else None
 
 
-async def _assert_product_stock_for_transfer(
-    db: AsyncSession, *, warehouse_id: int, material_id: int, qty,
-) -> None:
-    """套装成品移交前：源仓必须已有足够的**成品**（组装产出，有码或有数量）。
-
-    2026-12-03（R-0291 P4）：移交不再现场组装，所以成品必须在库里。
-    这里按余额判断（数量记账成品）——一物一码成品的余额同样由组装加进来，
-    件数校验在后续发码环节完成。
-    """
-    bal = await db.scalar(
-        select(models.StockBalance.qty).where(
-            models.StockBalance.warehouse_id == int(warehouse_id),
-            models.StockBalance.material_id == int(material_id),
-        )
-    )
-    have = Decimal(str(bal or 0))
-    need = Decimal(str(qty))
-    if have + Decimal("0.0001") < need:
-        raise InvalidError(f"该物资（id={material_id}）是套装成品，但源仓（id={warehouse_id}）库存不足" f"（现有 {have:g}，本次移交 {need:g}）。" "请先到「仓库 → 组装」按 BOM 组装出成品，再到合同里移交。" "2026-12-03 起不再在移交时现场组装 —— 成品必须先在库中有码，才能盘点与追溯零件来源。")
+# B1-04：原 `_assert_product_stock_for_transfer` 已删（全仓零调用；且 B5-24 方案 C′ 后
+#   一物一码不写数量余额，该函数按 StockBalance 判「成品在库」的口径已失效）。
+#   移交前「源仓有货/有码」由 `select_transfer_assets`（取件/报错）+ `stock_out`（统一余额校验）兜底。
 
 
 async def create_movement_from_transfer(
@@ -624,6 +608,12 @@ async def create_movement_from_transfer(
     await assert_supply_customer_warehouse(db, contract, tw)
 
     qty = _q4(tr.qty)
+    # 2026-12-13：码台账必须与库存同事务跟进 —— 先选取本次交付的件，再让统一出/入库动作
+    # 在过账的同一事务里把资产置交付态（B5-24 方案 C′：不再事后单独改资产字段）。
+    picked = await asset_service.select_transfer_assets(
+        db, tr, material_id=int(material_id), from_warehouse_id=int(tr.from_warehouse_id),
+        contract_id=int(tr.contract_id),
+    )
     # 统一走普通 delivery：从库存发（有成品就发成品，没有成品已在上面拒绝）
     mv = await movement.create_movement(
         db, movement_type="delivery", mode="one_step",
@@ -632,16 +622,10 @@ async def create_movement_from_transfer(
         source_type=links.SOURCE_TRANSFER_RECORD,
         source_id=tr.id, source_no=tr.transfer_no,
         remark=remark or f"移交记录 {tr.transfer_no} 自动过账",
+        item_assets={1: picked} if picked else None,
     )
     await movement.link_source(
         db, mv, links.SOURCE_TRANSFER_RECORD, tr.id, tr.transfer_no
-    )
-    # 2026-12-13：码台账必须与库存同事务跟进 —— 只减库存不改码，码会一直显示在库/在发货仓。
-    await asset_service.advance_assets_on_transfer(
-        db, tr,
-        material_id=int(material_id), from_warehouse_id=int(tr.from_warehouse_id),
-        to_warehouse_id=int(tr.to_warehouse_id), contract_id=int(tr.contract_id),
-        customer_id=(contract.customer_id if contract is not None else None),
     )
     # P2d-2：匹配表已删，移交后不再回填匹配计数
     await db.flush()

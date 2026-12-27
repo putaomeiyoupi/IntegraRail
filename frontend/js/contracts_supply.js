@@ -1157,7 +1157,7 @@ async function supSub(kind,id){
           ? (canGotoWh ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', s.wh_doc_id]))}">${esc(s.wh_doc_no)} · ${s.wh_doc_status==='draft'?'待过账':'已过账'}</button> `
             : `<span class="muted u-fs12" title="无仓库查看权限（warehouse:read），不能跳转">${esc(s.wh_doc_no)} · ${s.wh_doc_status==='draft'?'待过账':'已过账'}</span> `)
           : '<span class="muted u-fs12">—</span> ')
-          + `<button class="ghost sm" data-act="ContractSupply.voidShipment" data-write data-args="${escA(JSON.stringify([(id), (s.id), 'arrive']))}">作废</button> `}<button class="ghost sm" data-act="ContractSupply.openArrivalSources" data-args="${escA(JSON.stringify([(id), (s.id)]))}">到货来源</button> <button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['supply_shipment', (s.id), (id)]))}">查看/编辑</button></td></tr>`;
+          + `<button class="ghost sm" data-act="ContractSupply.voidShipment" data-write data-args="${escA(JSON.stringify([(id), (s.id), 'arrive']))}">作废</button> `}<button class="ghost sm" data-act="ContractSupply.openArrivalSources" data-args="${escA(JSON.stringify([(id), (s.id)]))}">到货来源</button> <button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['supply_shipment', (s.id), (id), !!_supCanWrite]))}">查看/编辑</button></td></tr>`;
     });
     box.innerHTML=h+`</tbody></table></div><div id="sup_pg_arrivals"></div>`;
     _supPgRender("arrivals", id, arr.length);
@@ -1174,7 +1174,7 @@ async function supSub(kind,id){
           ? (canGotoWh ? `<button class="ghost sm" data-act="App.gotoWarehouseDoc" data-args="${escA(JSON.stringify(['transfer', t.wh_doc_id]))}">${esc(t.wh_doc_no)} · ${t.wh_doc_status==='posted'?'已过账':(t.wh_doc_status==='shipped'?'在途':(t.wh_doc_status==='received'?'已接收':'待发出'))}</button> `
             : `<span class="muted u-fs12" title="无仓库查看权限（warehouse:read），不能跳转">${esc(t.wh_doc_no)} · ${t.wh_doc_status==='posted'?'已过账':(t.wh_doc_status==='shipped'?'在途':(t.wh_doc_status==='received'?'已接收':'待发出'))}</span> `)
           : '<span class="muted u-fs12">—</span> ')
-          + `<button class="ghost sm" data-act="ContractSupply.voidTransfer" data-write data-args="${escA(JSON.stringify([(id), (t.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['supply_transfer', (t.id), (id)]))}">查看/编辑</button></td><td><button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['supply', 'transfer', (id), (t.id)]))}">打印</button></td></tr>`;});
+          + `<button class="ghost sm" data-act="ContractSupply.voidTransfer" data-write data-args="${escA(JSON.stringify([(id), (t.id)]))}">作废</button> `}<button class="ghost sm" data-act="Attach.viewArrivalAttachments" data-args="${escA(JSON.stringify(['supply_transfer', (t.id), (id), !!_supCanWrite]))}">查看/编辑</button></td><td><button class="sm" data-act="Print.gotoPrint" data-args="${escA(JSON.stringify(['supply', 'transfer', (id), (t.id)]))}">打印</button></td></tr>`;});
     box.innerHTML=h+`</tbody></table><div id="sup_pg_transfers"></div>`;
     _supPgRender("transfers", id, list.length);
   }else if(kind==="pricing"){
@@ -1209,7 +1209,7 @@ async function supSub(kind,id){
           // 表头刻意用方向中性的「核销」而非「抵扣」（与 FIFO 核销实现同词）。0 显示 —（无噪音）。
           const dedV = r.is_lump_sum ? (+r.lump_deducted_amount||0) : (+r.deducted_amount||0);
           const dedCell = dedV>1e-9 ? fmtMoney(dedV) : '<span class="muted">—</span>';
-          h+=`<tr><td>${esc(r.period)}${lumpTag}</td><td>${esc(r.apply_date)}</td><td>${r.count}</td>`
+          h+=`<tr><td>${esc(r.period)}${lumpTag}${voidTag(r)}</td><td>${esc(r.apply_date)}</td><td>${r.count}</td>`
             +`<td>${fmtMoney(r.amount_no_tax)}</td><td>${fmtMoney(r.amount_with_tax)}</td>`
             +`<td>${dedCell}</td>`
             +`<td>${fmtMoney(r.received_amount)}</td><td>${fmtMoney(r.pending_amount)}</td>`
@@ -1908,7 +1908,17 @@ async function _postShipmentWithFiles(cid, body, files){
   const fd = new FormData();
   fd.append("payload", JSON.stringify(body));
   for(const f of files) fd.append("files", f, f.name || "file");
-  const r = await fetch(A.base + `/supply-contracts/${cid}/shipments/with-files`, { method:"POST", headers, body: fd });
+  // F2-09：与 apiFile 同口径挂 360s 超时（半开网络不再让 Promise 永久挂起）；超时给可读中文
+  let r;
+  try {
+    r = await fetch(A.base + `/supply-contracts/${cid}/shipments/with-files`, {
+      method: "POST", headers, body: fd, signal: AbortSignal.timeout(360000) });
+  } catch (e) {
+    if (e && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      const te = new Error("上传超时（附件较大或网络较慢），请重试"); te.timeout = true; throw te;
+    }
+    throw e;
+  }
   if(r.status === 401){ if(global.toast) global.toast("登录已失效，请重新登录"); if(global.logout) global.logout(); throw new Error("401"); }
   let data = null;
   try{ data = await r.json(); }catch(e){}
@@ -2051,6 +2061,9 @@ async function submitShipment(id, kind){
       return;
     }
   }
+  // F2-09：在途去重（防双击发两单）+ 提交期间禁用按钮（finally 恢复；弹窗关掉则不再碰）
+  const _sBtn = document.getElementById("s_submit");
+  if (_sBtn) { if (_sBtn.disabled) return; _sBtn.disabled = true; }
   try{
     let r = null;
     let syncErr = "";
@@ -2092,7 +2105,8 @@ async function submitShipment(id, kind){
         '620px');
     }
     Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));  // 联动写入了下单，刷新顶部看板统计
-  }catch(e){$("#s_err").textContent=e.message;}}
+  }catch(e){$("#s_err").textContent=e.message;}
+  finally { if (_sBtn && _sBtn.isConnected) _sBtn.disabled = false; }}
 
 // 到货跟踪：保存前对序列号做重复性校验；发现重复时高亮显示重复项（红底）并阻止保存
 function validateArriveSerials(){
@@ -2455,13 +2469,17 @@ async function newCollection(id){
   // ⚠️ 缓存到模块级 let 供 onCollectionPricingApplyChange 判定「无具体项目请款」（不再挂 window）
   _curPricingApplies = applies || [];
   let options = '<option value="" selected disabled>请选择对应请款</option>';
-  const open = (_curPricingApplies).filter(a => (a.pending_amount || 0) > 0);
+  // F2-07：作废的计价申请不可再被选为「对应请款」（与后端 B4-05 同步）
+  const liveApplies = (_curPricingApplies).filter(a => !a.voided_at);
+  const open = liveApplies.filter(a => (a.pending_amount || 0) > 0);
   if(applies && applies.length>0){
     if(open.length>0){
       // 申请金额显示**净额请款额**（R-0203）：普通申请 = 含税 − 本笔抵扣，无项目请款按全额
       //   —— 与下拉里的「待收款金额」同口径，避免出现「申请 10 万却只待收 8 万」的矛盾展示。
       const netAmt=(a)=> a.is_lump_sum ? (+a.amount_with_tax||0) : ((+a.amount_with_tax||0) - (+a.deducted_amount||0));
       options += open.map(a=>`<option value="${escA(a.id)}">期数 ${esc(a.period)} | 请款金额 ${fmtMoney(netAmt(a))} | 待收款金额 ${fmtMoney(a.pending_amount)}</option>`).join('');
+    }else if(liveApplies.length === 0){
+      options += '<option value="" disabled>该合同计价申请均已作废</option>';
     }else{
       options += '<option value="" disabled>该合同计价申请均已全额收款</option>';
     }
@@ -2875,7 +2893,17 @@ function _applyCatePath(cats, vals){
     const want=cateNorm(vals[i]);
     if(!want) break;
     const node=(cats||[]).find(c=>c.name===want && (c.parent_id||0)===parent);
-    if(!node) break;
+    if(!node){
+      // F2-01：存量分类文本已不在当前树（节点被删）⇒ 保留原值占位（选项文本=原文本，
+      //   保存时 `_optText` 取到原文本 ⇒ 与 it[f] 相同 ⇒ 不进入 PATCH，编辑其它字段不丢分类）。
+      if(want){
+        const o=document.createElement("option");
+        o.value="__keep__"; o.dataset.keep="1"; o.textContent=vals[i];
+        sel.insertBefore(o, sel.firstElementChild);
+        sel.value="__keep__";
+      }
+      break;
+    }
     sel.value=String(node.id);
     sel.dispatchEvent(new Event("change"));  // 触发下一级填充（bindCateCascade 已绑定）
     parent=node.id;
@@ -2900,7 +2928,7 @@ function editSupItem(itemId){
     catch (e) { return toast(e.message); }
     window._stkInfo = info;
     window._stkMode = (info.tracking_mode === "serial") ? "serial" : "quantity";
-    const today = new Date().toISOString().slice(0, 10);
+    const today = global.todayStr();   // F2-04：本地日期（旧 toISOString 为 UTC，凌晨为昨天）
     if (window._stkMode === "quantity") {
       const whs = (info.warehouses || []).filter(w => Number(w.available) > 0);
       if (!whs.length) return toast("没有可用库存：该物料在自有仓无余额或全部被供货预留", false);
@@ -2946,7 +2974,7 @@ function editSupItem(itemId){
     const wid = Number(sel.value);
     const rows = (window._stkCands || []).filter(a => Number(a.warehouse_id) === wid);
     box.innerHTML = `<div class="tbl-scroll"><table class="wide"><thead><tr>
-      <th><input type="checkbox" data-act="ContractSupply.toggleStockAll" data-ev="change"></th>
+      <th><input type="checkbox" data-act="ContractSupply.toggleStockAll" data-ev="change" data-args="[&quot;$checked&quot;]"></th>
       <th>实物码</th><th>厂商序列号</th><th>入库时间</th><th>成本</th></tr></thead><tbody>` +
       rows.map(a => `<tr><td><input type="checkbox"  value="${a.id}"></td>
         <td>${esc(a.asset_code)}</td><td>${esc(a.vendor_serial || "—")}</td>
@@ -2954,8 +2982,9 @@ function editSupItem(itemId){
       `</tbody></table></div><div class="muted u-fs12 u-mt4">当前仓可选 ${rows.length} 台。</div>`;
   }
 
-  function toggleStockAll(ev) {
-    document.querySelectorAll("#stk_assets input[type=checkbox]").forEach(x => { x.checked = ev.target.checked; });
+  // F2-03：inline 事件传 `$checked` 布尔（此前函数签名收 ev 且模板未传参 ⇒ ev undefined 恒抛错）
+  function toggleStockAll(checked) {
+    document.querySelectorAll("#stk_assets tbody input[type=checkbox]").forEach(x => { x.checked = !!checked; });
   }
 
   async function submitStockArrival(cid, orderId) {

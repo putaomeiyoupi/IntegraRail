@@ -48,6 +48,8 @@ async def create_transfer(
     )).scalar_one_or_none()
     if not ship:
         raise HTTPException(status_code=400, detail="关联到的货单不存在或不属于本合同")
+    if ship.voided_at is not None:  # B4-06：作废到货单不可再移交
+        raise HTTPException(status_code=400, detail="该到货单已作废，不可移交")
     # v4 §3.2B：采购供货必须挂到货行；库存销售无到货，挂下单行
     if ship.kind != "arrive" and (ship.fulfillment or "purchase") != "stock":
         raise HTTPException(
@@ -320,6 +322,7 @@ async def list_arrivals_for_transfer(cid: int,
         db,
         select(models.SupplyShipment).where(
             models.SupplyShipment.contract_id == cid,
+            models.SupplyShipment.voided_at.is_(None),  # B4-07：作废到货/下单不进候选
             or_(
                 models.SupplyShipment.kind == "arrive",
                 and_(models.SupplyShipment.kind == "order",
@@ -364,7 +367,7 @@ async def list_arrivals_for_transfer(cid: int,
         await db.execute(
             text(
                 "SELECT shipment_id, COALESCE(SUM(qty),0) FROM transfer_records "
-                "WHERE contract_id = :cid GROUP BY shipment_id"
+                "WHERE contract_id = :cid AND voided_at IS NULL GROUP BY shipment_id"  # B4-07
             ),
             {"cid": cid},
         )

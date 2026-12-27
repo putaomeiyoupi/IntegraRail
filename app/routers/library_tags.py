@@ -148,23 +148,30 @@ async def list_library_tags(request: Request,
     """
     if not has_permission(user, "library:read"):
         raise HTTPException(status_code=403, detail="无权限查看标签树（缺少 library:read）")
+    view = await _tree_view(db)
     if has_permission(user, ADMIN_CODE):
-        view = await _tree_view(db)  # admin/super-admin 直通
+        for t in view:   # F6-07：超级管理员全部可写（前端据此启用勾选）
+            t.can_write = True
         if len(view) > max_nodes:
             raise HTTPException(status_code=400,
                                 detail=f"标签树节点数（{len(view)}）超过上限 {max_nodes}，请先归档整理")
         return view
-    view = await _tree_view(db)
     ctx = await build_acl_from_db(db)
     visible = ctx.visible_nodes(user.id, ACCESS_READ)
     if visible is None:
+        # 尚无任何授权配置 → 全量可见且全可写（与 _require_tag_write 的开放语义一致）
+        for t in view:
+            t.can_write = True
         if len(view) > max_nodes:
             raise HTTPException(status_code=400,
                                 detail=f"标签树节点数（{len(view)}）超过上限 {max_nodes}，请先归档整理")
-        return view  # 尚无任何授权配置 → 全量可见（保持现状）
+        return view
     if not visible:
         return []
     out = [t for t in view if t.id in visible]
+    # F6-07：节点级写权（上传/改标签页据此把只读标签置灰，避免提交才 403）
+    for t in out:
+        t.can_write = bool(ctx.tag_allowed(user.id, t.id, ACCESS_WRITE))
     if len(out) > max_nodes:
         raise HTTPException(status_code=400,
                             detail=f"可见标签节点数（{len(out)}）超过上限 {max_nodes}，请先归档整理")

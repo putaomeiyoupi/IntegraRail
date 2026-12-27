@@ -3,24 +3,41 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
 from ..database import get_db
-from ..warehouse_movement import apply_in as _apply_in, set_balance as _set_balance
 from decimal import Decimal
-from ..constants import ASSET_IN_STOCK, ASSET_MISSING
-from .. import assembly_service, asset_service
+from ..constants import ASSET_IN_STOCK, ASSET_MISSING, STOCKTAKE_COUNTING, STOCKTAKE_DRAFT
+from .. import assembly_service
 from ..deps import get_current_user
+from ..inventory_actions import (
+    NewAssets, relocate_asset, stock_in, stock_out,
+)
 from .warehouse import (
-    _POST, _READ, _WRITE, _ZERO,
-    _ensure_balance_rows, _lock_balance, _now, _q4,
-    _write_move,
+    _POST, _READ, _WRITE, _now,
 )
 
 router = APIRouter()
+
+
+
+async def _resolve_issue_location(db: AsyncSession, order: models.WhStocktakeOrder,
+                                  location_id: int) -> int:
+    """盘点问题「挪库位」的目标库位校验（B5-28）：属本仓、启用、本仓启用库位管理。"""
+    loc = await db.get(models.WarehouseLocation, int(location_id))
+    if loc is None:
+        raise HTTPException(404, "库位不存在")
+    if int(loc.warehouse_id or 0) != int(order.warehouse_id):
+        raise HTTPException(400, f"库位「{loc.code}」不属于本仓，不能移入")
+    if not loc.is_active:
+        raise HTTPException(400, f"库位「{loc.code}」已停用")
+    wh = await db.get(models.Warehouse, int(order.warehouse_id))
+    if wh is None or not wh.location_enabled:
+        raise HTTPException(400, "该仓库未启用库位管理，不能指定库位")
+    return int(location_id)
 
 
 @router.post("/stocktakes/{oid}/issues/resolve", dependencies=[Depends(_WRITE)])
@@ -41,6 +58,9 @@ async def resolve_stocktake_issue(
     order = await db.get(models.WhStocktakeOrder, oid)
     if order is None:
         raise HTTPException(404, "盘点单不存在")
+    # B5-25：已调账/已作废（及非草稿/盘点中）不得再处理问题（否则会在已过账单上追加库存与流水）
+    if order.status not in (STOCKTAKE_DRAFT, STOCKTAKE_COUNTING):
+        raise HTTPException(400, f"盘点单状态为 {order.status}，只有草稿/盘点中可处理问题")
     code = (payload.code or "").strip().upper()
     scan = await db.scalar(
         select(models.WhStocktakeAsset).where(
@@ -56,45 +76,50 @@ async def resolve_stocktake_issue(
 
     if payload.action in ("missing", "move_location") and asset is None:
         raise HTTPException(404, "该编码对应的资产不存在")
+    wh = await db.get(models.Warehouse, int(order.warehouse_id))
+    if wh is None:
+        raise HTTPException(404, "盘点仓不存在")
     if payload.action == "move_location":
         assert asset is not None, "move_location 分支必须先确认资产存在（上面已 404）"
         if asset.warehouse_id is None or int(asset.warehouse_id) != int(order.warehouse_id):
             raise HTTPException(400, "跨库不能靠挪库位解决，请走调拨或客户退回")
         if payload.location_id is None:
             raise HTTPException(400, "请选择目标库位")
-        if await db.get(models.WarehouseLocation, int(payload.location_id)) is None:
-            raise HTTPException(404, "库位不存在")
-        asset.location_id = int(payload.location_id)
+        await relocate_asset(db, asset, location_id=await _resolve_issue_location(db, order, payload.location_id))
     elif payload.action == "missing":
         assert asset is not None, "missing 分支必须先确认资产存在（上面已 404）"
         if asset.status != ASSET_IN_STOCK:
             raise HTTPException(400, f"资产状态为 {asset.status}，只有「在库」的才能置盘亏")
-        asset.status = ASSET_MISSING
-        asset.remark = f"{asset.remark}｜盘点 {order.order_no} 确认盘亏" if asset.remark else f"盘点 {order.order_no} 确认盘亏"
+        # B5-25：不得拿本单 id + 他仓在库码把别仓资产置盘亏
+        if asset.warehouse_id is None or int(asset.warehouse_id) != int(order.warehouse_id):
+            raise HTTPException(400, "该资产不在本盘点仓，不能按本单置盘亏")
+        # B5-24 方案 C′：盘亏 = 统一出库动作（资产置 missing + 写事件流水），不再手改状态
+        await stock_out(
+            db, warehouse=wh, location_id=asset.location_id, material_id=int(asset.material_id),
+            qty=1, biz_type="stocktake_adjust", doc_type="stocktake", doc_id=int(order.id),
+            doc_no=order.order_no, user_id=user.id,
+            remark=f"盘点 {order.order_no} 确认盘亏（资产 {asset.asset_code}）",
+            assets=[asset], asset_attrs={"status": ASSET_MISSING},
+            remark_append=f"盘点 {order.order_no} 确认盘亏",
+        )
     elif payload.action == "adopt":
         if payload.material_id is None:
             raise HTTPException(400, "补录需要指定物料")
-        # 重新生成新码（不沿用现场写的码）：现场码可能不符合编码规则与校验位
-        created = await asset_service.allocate_assets_for_inbound(
-            db, material_id=int(payload.material_id), warehouse_id=int(order.warehouse_id),
-            location_id=None, qty=1, unit_cost=0,
-            doc_type="stocktake", doc_id=int(order.id), doc_item_id=None,
+        # 重新生成新码（不沿用现场写的码）：现场码可能不符合编码规则与校验位；
+        # 走统一入库动作（建码 + 盘盈流水，同一事务）。
+        res = await stock_in(
+            db, warehouse=wh, location_id=None, material_id=int(payload.material_id),
+            qty=Decimal("1"), amount=Decimal("0"), unit_cost=Decimal("0"),
+            biz_type="stocktake_adjust", doc_type="stocktake", doc_id=int(order.id),
+            doc_no=order.order_no, user_id=user.id,
+            remark="",
+            new_assets=NewAssets(),
         )
-        if not created:
+        if not res.assets:
             raise HTTPException(400, "该物料不是「一物一码」，请改用数量盘点录入")
-        new_asset = created[0]
-        await _ensure_balance_rows(db, int(order.warehouse_id), [(int(payload.material_id), None)])
-        bal = await _lock_balance(db, int(order.warehouse_id), int(payload.material_id), None)
-        tq, ta = _apply_in(bal, _q4(Decimal("1")), _ZERO)
-        _set_balance(bal, tq, ta)
-        await _write_move(
-            db, warehouse_id=int(order.warehouse_id), location_id=None,
-            material_id=int(payload.material_id), biz_type="stocktake_adjust",
-            qty_delta=_q4(Decimal("1")), amount_delta=_ZERO, unit_cost=_ZERO,
-            balance_qty=tq, balance_amount=ta, user_id=user.id,
-            doc_type="stocktake", doc_id=int(order.id), doc_no=order.order_no,
-            remark=f"盘点 {order.order_no} 盘盈补录（原现场码 {code} → 新码 {new_asset.asset_code}）",
-        )
+        new_asset = res.assets[0]
+        if res.move is not None:
+            res.move.remark = f"盘点 {order.order_no} 盘盈补录（原现场码 {code} → 新码 {new_asset.asset_code}）"
         if scan is not None:
             scan.asset_id = int(new_asset.id)
         asset = new_asset
@@ -139,12 +164,21 @@ async def _assembly_read(db: AsyncSession, o: models.AssemblyOrder) -> schemas.A
 
 
 @router.get("/assemblies", response_model=List[schemas.AssemblyRead], dependencies=[Depends(_READ)])
-async def list_assemblies(limit: int = Query(50, ge=1, le=200),
+async def list_assemblies(response: Response,
+                          limit: int = Query(50, ge=1, le=200),
+                          offset: int = Query(0, ge=0),
                           warehouse_id: Optional[int] = Query(None, description="按仓筛选（组装/拆解是单仓单据）"),
                           db: AsyncSession = Depends(get_db)):
-    stmt = select(models.AssemblyOrder).order_by(models.AssemblyOrder.id.desc()).limit(limit)
+    # F4-07：offset + X-Total-Count（前端接 Pager，不再固定 limit=100 静默截断）
+    conds = []
     if warehouse_id is not None:
-        stmt = stmt.where(models.AssemblyOrder.warehouse_id == int(warehouse_id))
+        conds.append(models.AssemblyOrder.warehouse_id == int(warehouse_id))
+    total = int((await db.scalar(
+        select(func.count()).select_from(models.AssemblyOrder).where(*conds)
+    )) or 0)
+    response.headers["X-Total-Count"] = str(total)  # paginate-exempt：SQL 侧 limit/offset，helpers 只做内存切片
+    stmt = (select(models.AssemblyOrder).where(*conds)
+            .order_by(models.AssemblyOrder.id.desc()).limit(limit).offset(offset))
     rows = (await db.execute(stmt)).scalars().all()
     return [await _assembly_read(db, o) for o in rows]
 

@@ -22,7 +22,7 @@ from ..numbering_alloc import mark_printed, register_number  # 登记表（R-022
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..config import resolved_print_qr_secret
+from ..config import MAX_UPLOAD_BYTES, resolved_print_qr_secret
 from ..contract_acl import ContractType, contract_is_visible, get_user_contract_perms
 from ..database import get_db
 from ..deps import get_current_user
@@ -51,6 +51,13 @@ def _decode_bg(data_url: Optional[str]) -> Optional[str]:
     mime, b64 = m.group(1), m.group(2)
     if mime not in _BG_EXT:
         raise HTTPException(status_code=400, detail=f"不支持的底图类型：{mime}")
+    # B5-40：base64 解码前先按长度估算解码后字节（每 4 字符 → 3 字节），超限直接 413，
+    # 避免把数百 MB 的底图整块解码进内存（其它上传路径统一受 MAX_UPLOAD_BYTES 约束）。
+    if len(b64) // 4 * 3 > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"底图过大：解码后不得超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB",
+        )
     try:
         content = base64.b64decode(b64)
     except Exception:

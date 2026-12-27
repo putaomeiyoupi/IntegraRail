@@ -46,6 +46,7 @@ MOVE_BIZ_TYPES: tuple = (
     "init", "in_purchase", "in_return", "in_other", "in_sale",
     "out_purchase", "out_project", "out_sale", "out_scrap", "out_other",
     "out_return",   # R-0291 P3：客户退回（客户仓扣减）
+    "out_purchase_return", "in_purchase_return",  # B5-35：采购退货（自有仓扣 / 供应商仓加）
     "transfer_out", "transfer_in", "transfer_void",
     "inbound_void", "outbound_void", "stocktake_adjust",
     # 套装（BOM）组装：移交时递归耗用组件 / 产出成品（仅出现在移交事务内）。

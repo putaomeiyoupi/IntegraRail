@@ -52,6 +52,8 @@ _DOC_MODEL_BY_TYPE: dict[str, tuple[Any, str]] = {
     "assembly": (models.AssemblyOrder, "order_no"),
     "stocktake": (models.WhStocktakeOrder, "order_no"),
     "transfer_record": (models.TransferRecord, "transfer_no"),
+    # B5-09：供货到货建码写 doc_type="supply_arrival"（doc_id=SupplyShipment.id）⇒ 现查到货单号
+    "supply_arrival": (models.SupplyShipment, "shipment_no"),
 }
 
 #: 调试段无权限时的说明（写入响应 `notes`，见设计 §5.2/§5.4）

@@ -531,9 +531,14 @@ async def share_template_to_library(
     ))
     if dup is not None:
         raise HTTPException(400, "共享模板库中已存在同名模板")
+    # B5-18：池内模板无项目上下文 ⇒ items[].stages 必须清空（与 create_shared_template 同款）
+    shared_items = copy.deepcopy(list(tpl.items or []))
+    for _it in shared_items:
+        if isinstance(_it, dict):
+            _it["stages"] = []
     shared = models.CommissioningTemplate(
         category_id=None, is_shared=True, name=tpl.name,
-        description=tpl.description,         items=copy.deepcopy(list(tpl.items or [])),
+        description=tpl.description,         items=shared_items,
         preconditions=copy.deepcopy(list(tpl.preconditions or [])),
         remark=tpl.remark, created_by=user.id,
     )

@@ -20,12 +20,16 @@
   let apiAll = global.apiAll;
   let Pager = global.Pager;
 
+  // F6-05：对齐后端 archive_tags.SOURCE_LABEL_BY_OWNER（8 类）—— 此前缺 3 类显示英文枚举
   let OWNER_LABEL = {
     material: "物资附件",
+    asset: "资产交付佐证",
     supply_shipment: "供货到货",
     purchase_arrival: "采购到货",
     supply_transfer: "供货移交",
     purchase_signoff: "采购签收",
+    commissioning_record: "调试记录",
+    commissioning_guide: "调试指南",
   };
   // 树渲染用（每 render 拉一次全量标签树，供名称/path 展示与编辑勾选）
   let S = {
@@ -70,10 +74,6 @@
     let ext = _extOf(att.original_name || att.storage_key).slice(1) || "file";
     return `<span class="pill u-bgii u-cb">${esc(ext.slice(0, 4).toUpperCase())}</span>`;
   }
-  /** 来源中文：owner_type 业务桶固定映射（业务附件来源树子标签名）。 */
-  function _ownerLabel(att) {
-    return OWNER_LABEL[att.owner_type] || att.owner_type;
-  }
   function _srcTags(att) {
     return (att.tags || []).map(function (tid) {
       return `<span class="libtag-flag u-bgii u-cb u-bci"
@@ -107,10 +107,13 @@
           <select id="arch_owner" class="libtag-q u-wauto" data-act="LibraryArch.setOwner" data-ev="change" data-args="[&quot;$value&quot;]">
             <option value="all">全部来源</option>
             <option value="material">物资附件</option>
+            <option value="asset">资产交付佐证</option>
             <option value="supply_shipment">供货到货</option>
             <option value="purchase_arrival">采购到货</option>
             <option value="supply_transfer">供货移交</option>
             <option value="purchase_signoff">采购签收</option>
+            <option value="commissioning_record">调试记录</option>
+            <option value="commissioning_guide">调试指南</option>
           </select>
           <input type="search" id="arch_kw" class="libtag-q u-w220" placeholder="标题 / 文件名 / 内容…"
             value="${esc(S.kw)}" data-act="LibraryArch.setKw" data-ev="input" data-args="[&quot;$value&quot;]">
@@ -140,18 +143,23 @@
       </div>`;
   }
 
+  let _archSeq = 0;   // F6-09：归档列表请求序号（旧关键字/旧刷新响应不得覆盖新结果）
+
   async function _reload() {
+    const my = ++_archSeq;
+    const kw = (S.kw || "").trim();
     try {
       // D-18：服务端 q 搜索（匹配 title / original_name；空关键字=全量）
-      let kw = (S.kw || "").trim();
       let qs = kw ? "?q=" + encodeURIComponent(kw) : "";
       // ⚠️ 必须 apiAll（按 offset 循环拉全）：/attachments/archive 默认 limit=200，
       //    单页拉取会让第 201 条之后的归档**静默消失**（2026-10-27 审计）。
       //    列表侧由 Pager 做内存分页，二者配合才能既看得到全部、又不用一次渲染几千行。
       let rows = (await apiAll("/attachments/archive" + qs)) || [];
+      if (my !== _archSeq || (S.kw || "").trim() !== kw) return;   // 已被更新请求取代
       S.list = Array.isArray(rows) ? rows : [];
       S.err = "";
     } catch (e) {
+      if (my !== _archSeq || (S.kw || "").trim() !== kw) return;
       S.list = [];
       S.err = "加载归档列表失败：" + ((e && e.message) || e);
       global.toast(S.err);
@@ -212,6 +220,7 @@
       let u = global.up(a.url || "");
       return `<div class="lib-b-row lx-file-row">
         <input type="checkbox" class="arch-ck u-wauto" name="arch_file" data-aid="${a.id}" ${S.pick.has(a.id) ? "checked" : ""}
+          ${a.can_edit === false ? 'disabled title="缺少该附件所属业务的写权限，只能查看"' : ''}
           data-act="LibraryArch.pickOne" data-ev="change" data-args="${escA(JSON.stringify([(a.id), '$checked']))}">
         ${_tile(a)}
         <span class="u-flex1 u-minw0">
@@ -222,7 +231,9 @@
         <span class="u-df u-g4 u-fww u-jcfe u-mw42">${tags}</span>
         <a class="ghost sm" href="${esc(u)}" target="_blank" rel="noopener" title="浏览器新标签打开">打开</a>
         <a class="ghost sm" href="${esc(u)}" download="${esc(a.original_name || "")}" title="下载">下载</a>
-        <button class="ghost sm" data-act="LibraryArch.editTags" data-args="${escA(JSON.stringify([(a.id)]))}">改标签</button>
+        ${a.can_edit === false
+          ? '<span class="muted u-fs11" title="缺少该附件所属业务的写权限，只能查看">只读</span>'
+          : '<button class="ghost sm" data-act="LibraryArch.editTags" data-args="' + escA(JSON.stringify([(a.id)])) + '">改标签</button>'}
       </div>`;
     }).join("");
     _renderPager(rows.length);
@@ -266,29 +277,42 @@
 
   // ---------------------------------------------------------- 批量
   function pickOne(id, checked) {
+    const row = S.list.find(function (x) { return x.id === id; });
+    if (checked && row && row.can_edit === false) { global.toast("该附件缺少所属业务的写权限，只能查看", false); _redraw(); return; }
     if (checked) S.pick.add(id); else S.pick.delete(id);
     _redraw();
   }
   function pickAll(checked) {
-    let rows = _visible();
+    let rows = _visible().filter(function (a) { return a.can_edit !== false; });   // F6-07：只选可编辑行
     S.pick = new Set();
     if (checked) rows.forEach(function (a) { S.pick.add(a.id); });
     _redraw();
   }
   async function bulkClear() {
     if (!S.pick.size) return;
-    let names = S.list.filter(function (a) { return S.pick.has(a.id); });
+    let names = S.list.filter(function (a) { return S.pick.has(a.id) && a.can_edit !== false; });   // F6-07：跳过只读行
+    if (!names.length) { global.toast("选中的附件都无编辑权限（缺少所属业务的写权限）", false); return; }
     let ok = await global.confirmDialog(
       `将 ${names.length} 个业务附件清空全部标签并移出资料库归档？业务侧文件不受影响（仍可在原业务模块附件中查看）。`);
     if (!ok) return;
     let done = 0, failed = 0;
+    const errs = [];   // F6-07：失败原因必须可见（此前 catch 只 failed++，文案指向不存在的日志）
     for (let a of names) {
       try {
         await api(`/attachments/${a.id}`, { method: "PATCH", body: JSON.stringify({ tags: [] }) });
         done++;
-      } catch (e) { failed++; }
+      } catch (e) {
+        failed++;
+        const reason = (e && e.message) || "失败";
+        console.warn("[LibraryArch] 移出归档失败", a.id, reason);
+        errs.push((a.original_name || ("#" + a.id)) + "：" + reason);
+      }
     }
-    global.toast(failed ? `完成：移出 ${done} 个 / 失败 ${failed} 个（见控制台）` : `已移出归档 ${done} 个`, done > 0);
+    if (failed) {
+      global.toast(`完成：移出 ${done} 个 / 失败 ${failed} 个。失败原因：${errs.slice(0, 3).join("；")}${errs.length > 3 ? " 等" : ""}`, false);
+    } else {
+      global.toast(`已移出归档 ${done} 个`, true);
+    }
     S.pick = new Set();
     await _reload();
     _redraw();
@@ -298,6 +322,10 @@
   async function editTags(id) {
     let att = S.list.find(function (x) { return x.id === id; });
     if (!att) return;
+    if (att.can_edit === false) {
+      global.toast("缺少该附件所属业务的写权限，不能改标签（后端会拒绝）", false);
+      return;
+    }
     S.mAtt = att;
     S.mIds = new Set(att.tags || []);
     S.mQ = "";
@@ -375,11 +403,13 @@
       let folded = !q && hasKids && !!cm[t.id];
       let isRoot = t.parent_id == null;
       let excl = isRoot && t.exclusive;
+      // F6-07：无该标签子树写授权的节点置灰禁选（否则勾了保存才 403）
+      let ro = (t.can_write === false);
       let flag = excl ? `<span class="libtag-flag excl">单选</span>` : "";
       // 三角已收敛到 Tree.tri（A 方案第二批 2026-09-10）；搜索态/叶子返回同宽占位 span。
       let triSlot = window.Tree.tri(folded, hasKids && !q, 'LibraryArch.mFold', [t.id], `${folded ? "展开" : "折叠"}子标签`);
-      return `<div class="libtag-row" data-lvl="${t.level}">
-        ${triSlot}<label class="libtag-pick" title="点击文字或复选框均可勾选/取消"><input type="checkbox" class="libtag-ck u-wauto" name="lib_tag" data-tid="${t.id}" ${S.mIds.has(t.id) ? "checked" : ""}
+      return `<div class="libtag-row${ro ? ' u-op55' : ''}" data-lvl="${t.level}">
+        ${triSlot}<label class="libtag-pick" title="${ro ? '无该标签子树的写授权（只读），不能选择' : '点击文字或复选框均可勾选/取消'}"><input type="checkbox" class="libtag-ck u-wauto" name="lib_tag" data-tid="${t.id}" ${S.mIds.has(t.id) ? "checked" : ""} ${ro ? 'disabled' : ''}
           data-act="LibraryArch.mToggle" data-ev="change" data-args="${escA(JSON.stringify([(t.id), '$checked']))}">
         ${window.Tree.dotBare(hasKids)}
         <span class="libtag-name-txt u-ellip"
@@ -411,9 +441,16 @@
   function mToggle(tid, checked) {
     // ⚠️ D24b：规则收敛到 `TagRules.apply`；就地更新 `S.mIds`（保持 Set 对象身份）。
     //    ⚠️ 错误提示的清理时机必须与旧实现一致：**取消勾选时不清错误行**（只有勾选成功才清）。
+    const tgMeta = (S.tags || []).find(function (x) { return x.id === tid; });
+    if (checked && tgMeta && tgMeta.can_write === false) {
+      _mErr("无该标签子树的写授权，不能选择只读标签；请让管理员在「资料库权限管理」中开通");
+      _drawModalTree();
+      return;
+    }
     let r = global.TagRules.apply(S, [...S.mIds], tid, checked);
     if (r.rejected != null) {
-      _mErr("「" + esc(_name(r.rejected)) + "」是其子孙标签且已勾选（下级隐含上级）。取消子标签后再勾本节点。");
+      // F6-12：_mErr 是 textContent 写入（不转义）—— 传原文，此前传 esc() 会让 & 显示成 &amp;
+      _mErr("「" + _name(r.rejected) + "」是其子孙标签且已勾选（下级隐含上级）。取消子标签后再勾本节点。");
       _drawModalTree();
       return;
     }
@@ -437,6 +474,7 @@
   }
   async function mSave() {
     if (!S.mAtt) return;
+    if (S.mAtt.can_edit === false) { _mErr("缺少该附件所属业务的写权限，不能保存标签（后端会拒绝）"); return; }   // F6-07
     // 同上方：`S.mIds` 是 Set，`[...]` 是必需的转换。
     let ids = [...S.mIds].sort(function (a, b) { return a - b; });
     try {

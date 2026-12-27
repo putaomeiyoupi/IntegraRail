@@ -269,7 +269,7 @@ async function renderPrintManage(){
     } else {
       const form = _pr.form;
       if(_pr.contractsForm !== form || !_pr.contracts.length){
-        _pr.contracts = await api(`/${form==="supply"?"supply":"purchase"}-contracts`);
+        _pr.contracts = await apiAll(`/${form==="supply"?"supply":"purchase"}-contracts`);   // F5-08：合同下拉拉全（不再只到前 200 份）
         _pr.contractsForm = form;
       }
     }
@@ -325,7 +325,7 @@ async function renderPrintSub(){
   if(_pn){ _pr.form = _pn.form; _pr.content = _pn.content; _pr.cid = _pn.cid; }
   const form = _pr.form;
   if(_pr.contractsForm !== form || !_pr.contracts.length){
-    _pr.contracts = await api(`/${form==="supply"?"supply":"purchase"}-contracts`);
+    _pr.contracts = await apiAll(`/${form==="supply"?"supply":"purchase"}-contracts`);   // F5-08：合同下拉拉全（不再只到前 200 份）
     _pr.contractsForm = form;
   }
   const defs = PRINT_DEFS[form];
@@ -958,7 +958,7 @@ async function ptSave(){
 async function ptDelete(){
   if(!_pt.id){ toast("请先选择或保存一个模板"); return; }
   // 审计 P6 D-1：原生 confirm() → confirmDialog（全项目标准，10+ 处调用点）。
-  if(!(await confirmDialog(`确认删除模板「${global.esc(_pt.name)}」？`))) return;
+  if(!(await confirmDialog(`确认删除模板「${_pt.name}」？`))) return;   // F6-12：勿对已转义串再传 confirmDialog
   await api(`/print-templates/${_pt.id}`, { method:"DELETE" });
   toast("已删除", true);
   _pt.id = null; _pt.name = ""; _pt.zones = []; _pt.bg = null; _pt.sel = null; _pt.multi = [];
@@ -1895,6 +1895,20 @@ async function printWarehouseDoc(kind, id){
     (d.remark ? `<div class="u-fs12 u-mt6">备注：${esc(d.remark)}</div>` : "") +
     `<div class="wpri-sign u-mt12">${sign}</div>`;  $("#printModal").classList.add("show");
 }
+
+  // F5-10：登出复位（auth.logout 调用）—— 打印管理/模板编辑会话态 + localStorage 模板草稿（跨账号残留）。
+  global.PrintReset = function () {
+    _printTab = "print";
+    _pr = { form:"supply", cid:null, content:"order", recordId:null, tplId:"default",
+      contracts:[], contractsForm:null, contract:null, records:[], recordIds:[], recLabels:[], recQ:"", cidQ:"",
+      page:1, pageTotal:1, templates:[], data:{}, pendingNav:null };
+    _pt = { form:"supply", content:"order", tpls:[], tplKey:null, id:null, name:"", is_default:false,
+      orientation:"portrait", printBg:false, bg:null, bgChanged:false, bgClear:false,
+      zones:[], sel:null, multi:[], zoom:1, grid:0,
+      bgSnap:true, bgLines:null, bgKey:"" };
+    _ptDraftRestored = false;
+    ptClearDraft();
+  };
 
   global.Print = {
     closePrintModal,

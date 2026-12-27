@@ -243,6 +243,9 @@ class AttachmentRead(ORMModel):
     ref_count: int = 1
     ref_owners: List[AttachmentRefOwner] = Field(default_factory=list)
     ref_owners_truncated: bool = False
+    #: F6-07：归档列表（/attachments/archive）按行回填「当前账号可否编辑该附件（改标签/移出归档）」；
+    #: 其它端点不填（None）。前端据此隐藏/禁用写入口，避免提交才 403。
+    can_edit: Optional[bool] = None
 
 
 class AttachmentBindIn(BaseModel):

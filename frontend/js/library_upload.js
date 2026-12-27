@@ -283,8 +283,8 @@
     const total = S.files.length;
     const untagged = pend.filter(it => !it.tags.length).length;
     const sel = $("#lib_up_selinfo"); if (sel) sel.textContent = `已选 ${total} 个文件，待上传/可重试 ${pending} 个`;
-    go.textContent = pending ? `上传（${pending}）` : "上传";
-    go.disabled = pending === 0 || untagged > 0;
+    go.textContent = S.busy ? "上传中…" : (pending ? `上传（${pending}）` : "上传");
+    go.disabled = !!S.busy || pending === 0 || untagged > 0;   // F6-02：上传中禁用
     go.title = untagged > 0 ? `还有 ${untagged} 个文件未打标（强制打标）` : "";
     // 勾选工具条（D24）
     const np = S.pick.size;
@@ -345,10 +345,14 @@
         const n = owned[t.id] || 0;
         const checked = nScope > 0 && n === nScope;
         const partial = nScope > 0 && n > 0 && n < nScope;     // 半选（仅批量下可能）
-        const disabled = nScope === 0;
-        const ckTitle = partial
-          ? `title="已勾选的 ${nScope} 个文件中有 ${n} 个带此标签 —— 点一下即给全部 ${nScope} 个加上"`
-          : (checked && nScope > 1 ? `title="全部 ${nScope} 个勾选文件都有此标签 —— 点一下即从全部移除"` : "");
+        // F6-07：无该标签子树写授权的节点置灰（后端上传/改标签会 403）
+        const ro = (t.can_write === false);
+        const disabled = nScope === 0 || ro;
+        const ckTitle = ro
+          ? `title="无该标签子树的写授权（只读），不能选择"`
+          : (partial
+            ? `title="已勾选的 ${nScope} 个文件中有 ${n} 个带此标签 —— 点一下即给全部 ${nScope} 个加上"`
+            : (checked && nScope > 1 ? `title="全部 ${nScope} 个勾选文件都有此标签 —— 点一下即从全部移除"` : ""));
         // ⚠️ `indeterminate` **不能写成 HTML 属性**（浏览器忽略）⇒ 用 data 标记、渲染后 DOM 后处理。
         const ck = `<input type="checkbox" class="libtag-ck u-wauto" name="lib_upload_tag" data-tid="${t.id}"
           ${checked ? "checked" : ""} ${partial ? `data-indet="1"` : ""} ${disabled ? "disabled" : ""} ${ckTitle}
@@ -381,6 +385,13 @@
   function toggle(tid, checked) {
     const scope = _scope();
     if (!scope.length) return;
+    // F6-07：只读标签不允许勾选（置灰之外再加一道逻辑闸，防键盘/脚本绕过）
+    const _tg = (S.tags || []).find(x => x.id === tid);
+    if (checked && _tg && _tg.can_write === false) {
+      _setTip("无该标签子树的写授权，不能选择只读标签；请让管理员在「资料库权限管理」中开通", "warn");
+      _redrawAll();
+      return;
+    }
     let applied = 0, nRejected = 0, nReplaced = 0, nUnchanged = 0;
     let firstRejected = null, firstReplaced = null;
     scope.forEach(it => {
@@ -434,17 +445,21 @@
 
   // ---------------------------------------------------------- 上传执行
   async function go() {
+    if (S.busy) return;                    // F6-02：重入锁（连点/上传中再点不得并行第二条循环）
     const pending = S.files.filter(_canTag);
     if (!pending.length) return;
     if (pending.some(it => !it.tags.length)) {
       _setTip("尚有文件未打标（强制打标）：请先为每个待上传文件至少勾选 1 个标签。", "warn");
       return;
     }
+    S.busy = true; _redrawAll();
+    try {
     let okN = 0, failN = 0;
     // 一次「上传」点击 = 一个批次（2026-12-17）：本页逐文件发请求，若批号在请求内生成，
     // N 个文件会变成 N 个各含 1 条任务的批 ⇒ 标题栏分母恒 1。批号在此生成一次、全程共用。
     const batchId = global.newBatchId();
     for (const it of pending) {
+      if (!_canTag(it) || it.status === "run" || it.status === "ok") continue;  // F6-02：防御
       it.status = "run"; it.msg = ""; _redrawAll();
       const ext = _extOf(it.f.name);
       const cat = IMG_EXT.has(ext) ? "photo" : "doc";
@@ -476,7 +491,10 @@
       ? `完成：成功 ${okN} 个 / 失败 ${failN} 个。具体原因见各失败文件行下方<b>红字</b>；
         调整标签或文件后可再点「上传」重试失败项（已成功的不重复上传）。`
       : `全部上传成功（${okN} 个），见右侧「执行结果」。`) + idxNote, okN ? "ok" : "warn");
-    _redrawAll();
+    } finally {
+      S.busy = false;
+      _redrawAll();
+    }
   }
 
   async function clearAll() {

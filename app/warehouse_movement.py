@@ -15,18 +15,26 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
-from typing import Iterable, Optional, Sequence, Any
+from typing import Optional, Sequence
 
-from .domain_errors import ConflictError, DomainError, InvalidError, NotFoundError
-from sqlalchemy import delete, select, text
+from .domain_errors import ConflictError, InvalidError, NotFoundError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import models
 from .constants import (
-    ASSET_CONSUMED, ASSET_IN_STOCK, ASSET_IN_TRANSIT, ASSET_SCRAPPED,
+    ASSET_CONSUMED, ASSET_DELIVERED, ASSET_IN_STOCK, ASSET_IN_TRANSIT, ASSET_SCRAPPED,
+    DOC_ASSET_DELIVER,
     TRANSFER_DRAFT, TRANSFER_POSTED, TRANSFER_RECEIVED, TRANSFER_SHIPPED, TRANSFER_VOID,
 )
 from . import asset_service
+# 库存原语的唯一实现在 `inventory_actions`（B5-24 方案 C′：入库 / 出库 只此两条路）。
+# 此处 re-export 保留既有导入路径（routers 仍从本模块取 apply_in / avg_cost 等）。
+from .inventory_actions import (  # noqa: F401
+    NewAssets, apply_in, apply_out_normal, apply_out_supplier, avg_cost,
+    contracts_of_source, ensure_balance_rows, lock_balance, lock_balances_sorted,
+    set_balance, stock_adjust, stock_in, stock_out,
+)
 
 _ZERO = Decimal(0)
 _Q2 = Decimal("0.01")
@@ -54,198 +62,6 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# ============================== 库存核心（与 routers/warehouse.py 同口径） ==============================
-async def ensure_balance_rows(
-    db: AsyncSession, warehouse_id: int, keys: Iterable[tuple[int, Optional[int]]]
-) -> None:
-    for material_id, location_id in {(int(m), (int(l) if l else None)) for m, l in keys}:
-        await db.execute(
-            text(
-                "INSERT INTO stock_balances "
-                "(warehouse_id, location_id, material_id, qty, amount, updated_at) "
-                "VALUES (:wid, :lid, :mid, 0, 0, now()) "
-                "ON CONFLICT DO NOTHING"
-            ),
-            {"wid": warehouse_id, "lid": location_id, "mid": material_id},
-        )
-
-
-async def lock_balance(
-    db: AsyncSession, warehouse_id: int, material_id: int, location_id: Optional[int]
-) -> models.StockBalance:
-    stmt = select(models.StockBalance).where(
-        models.StockBalance.warehouse_id == warehouse_id,
-        models.StockBalance.material_id == material_id,
-    )
-    stmt = stmt.where(
-        models.StockBalance.location_id.is_(None)
-        if location_id is None else models.StockBalance.location_id == location_id
-    )
-    bal = (await db.execute(stmt.with_for_update())).scalar_one_or_none()
-    if bal is None:
-        raise DomainError(f"库存行初始化失败：warehouse_id={warehouse_id} material_id={material_id} " f"location_id={location_id}（ensure_balance_rows 之后仍取不到，请检查唯一约束/库位）", 500)
-    return bal
-
-
-async def lock_balances_sorted(
-    db: AsyncSession, keys: Iterable[tuple[int, int, Optional[int]]]
-) -> None:
-    """按 (warehouse_id, material_id, location_id) 全局排序后逐行 FOR UPDATE。
-
-    并发下两张单据按各自 row_no 顺序锁同一批库存行会互相等待 ⇒ 死锁。
-    所有写 `stock_balances` 的路径在 `ensure_balance_rows` 之后、逐行取余额之前
-    统一先走这里预锁，保证跨事务加锁顺序一致（对照 `_post_one_step` 的原排序做法）。
-    `location_id` 可能为 None，排序键用 (是否有值, 值) 规避 None/int 比较异常。
-    """
-    uniq = {(int(w), int(m), (int(l) if l else None)) for w, m, l in keys}
-    ordered = sorted(uniq, key=lambda k: (k[0], k[1], k[2] is not None, k[2] or 0))
-    for wid, mid, lid in ordered:
-        await lock_balance(db, wid, mid, lid)
-
-
-def apply_out_supplier(
-    bal: models.StockBalance, qty: Decimal, unit_cost: Decimal
-) -> tuple[Decimal, Decimal, Decimal]:
-    """供应商仓出库：**允许负库存**，金额同样为负（采购发出量台账）。"""
-    cur_qty = _d(bal.qty)
-    cur_amount = _d(bal.amount)
-    out_amount = _q2(qty * unit_cost)
-    return out_amount, _q4(cur_qty - qty), _q2(cur_amount - out_amount)
-
-
-def apply_out_normal(bal: models.StockBalance, qty: Decimal, label: str = "") -> tuple[Decimal, Decimal, Decimal]:
-    """自有/客户仓出库：移动加权平均 + 清仓尾差归零 + 库存不足拒绝。"""
-    cur_qty = _d(bal.qty)
-    cur_amount = _d(bal.amount)
-    if cur_qty <= 0 or cur_qty < qty:
-        raise InvalidError(f"库存不足：{label or ('物料 id=' + str(bal.material_id))} 当前可用 {cur_qty}，本次需出 {qty}")
-    if qty == cur_qty:
-        return _q2(cur_amount), _ZERO, _ZERO
-    out_amount = _q2(cur_amount / cur_qty * qty)
-    new_qty = _q4(cur_qty - qty)
-    new_amount = _q2(cur_amount - out_amount)
-    if new_qty == 0:
-        return _q2(cur_amount), _ZERO, _ZERO
-    return out_amount, new_qty, new_amount
-
-
-def apply_in(bal: models.StockBalance, qty: Decimal, amount: Decimal) -> tuple[Decimal, Decimal]:
-    """入库后余额，返回 ``(new_qty, new_amount)``。
-
-    入库是纯加法（不涉及计价/清仓尾差），所以这里只有两行 —— 但**必须是唯一实现**：
-    `routers/warehouse.py` 的入库单过账也复用它，避免两处各写一遍 `_q4(bal.qty+qty)`。
-    """
-    return _q4(_d(bal.qty) + qty), _q2(_d(bal.amount) + amount)
-
-
-def avg_cost(bal: models.StockBalance) -> Decimal:
-    """余额均价 = 金额 / 数量（派生，不落库）。qty=0 时返回 0 —— 清仓时金额已被归零。"""
-    q = _d(bal.qty)
-    return _q6(_d(bal.amount) / q) if q else _ZERO
-
-
-async def contracts_of_source(
-    db: AsyncSession, order: models.WhTransferOrder,
-) -> tuple[Optional[int], Optional[int]]:
-    """从移动单的来源解析合同维度（R-0291 P3 / L1）。
-
-    返回 `(purchase_contract_id, supply_contract_id)`；解析不到就给 None ——
-    宁可为空，也不要按机型/物料猜一个合同（那会把流水记到别人的合同上）。
-    """
-    if not order.source_id:
-        return None, None
-    # R-0320：row 在三个分支分别是三种单据，同函数复用 ⇒ 标 Any
-    row: Any = None
-    if order.source_type == "purchase_arrival":
-        row = await db.get(models.PurchaseArrival, int(order.source_id))
-        if row is None:
-            return None, None
-        # 采购到货只是「采购合同」；**供货合同**要沿「采购下单 → 供货下单」这条外键链取
-        # （`purchase_orders.supply_shipment_id`，v6 反推用的同一条链）。
-        # 取不到就是「备库存货」——不要按物料/机型猜合同（会把流水记到别人的合同上）。
-        sc_id = None
-        if row.purchase_order_id:
-            po = await db.get(models.PurchaseOrder, int(row.purchase_order_id))
-            if po is not None and po.supply_shipment_id:
-                ship = await db.get(models.SupplyShipment, int(po.supply_shipment_id))
-                if ship is not None and ship.voided_at is None:
-                    sc_id = int(ship.contract_id)
-        return int(row.contract_id), sc_id
-    if order.source_type == "supply_arrival":
-        row = await db.get(models.SupplyShipment, int(order.source_id))
-        return None, (int(row.contract_id) if row is not None else None)
-    if order.source_type == "transfer_record":
-        row = await db.get(models.TransferRecord, int(order.source_id))
-        return None, (int(row.contract_id) if row is not None else None)
-    return None, None
-
-
-async def write_move_doc(
-    db: AsyncSession,
-    *,
-    warehouse_id: int,
-    location_id: Optional[int],
-    material_id: int,
-    biz_type: str,
-    qty_delta: Decimal,
-    amount_delta: Decimal,
-    unit_cost: Decimal,
-    balance_qty: Decimal,
-    balance_amount: Decimal,
-    user_id: Optional[int],
-    doc_type: str,
-    doc_id: Optional[int],
-    doc_no: Optional[str] = None,
-    doc_item_id: Optional[int] = None,
-    entry_origin: str = "auto",
-    purchase_contract_id: Optional[int] = None,
-    supply_contract_id: Optional[int] = None,
-    remark: Optional[str] = None,
-) -> models.StockMove:
-    """通用流水写入（R-0291 P4）：移动单、组装/拆解、手工单据共用。
-
-    ⚠️ 收口成一个函数的原因：组装/拆解不是移动单，但流水的字段口径
-    （余额快照、合同维度、来源标识）必须与移动单**逐字一致** —— 复制一份必然漂移。
-    """
-    mv = models.StockMove(
-        warehouse_id=warehouse_id, location_id=location_id, material_id=material_id,
-        biz_type=biz_type, qty_delta=qty_delta, amount_delta=amount_delta, unit_cost=unit_cost,
-        balance_qty=balance_qty, balance_amount=balance_amount,
-        doc_type=doc_type, doc_id=doc_id, doc_no=doc_no, doc_item_id=doc_item_id,
-        operator_id=user_id, remark=remark, entry_origin=entry_origin,
-        purchase_contract_id=purchase_contract_id, supply_contract_id=supply_contract_id,
-    )
-    db.add(mv)
-    await db.flush()
-    return mv
-
-
-async def write_move(
-    db: AsyncSession,
-    *,
-    warehouse_id: int,
-    location_id: Optional[int],
-    material_id: int,
-    biz_type: str,
-    qty_delta: Decimal,
-    amount_delta: Decimal,
-    unit_cost: Decimal,
-    balance_qty: Decimal,
-    balance_amount: Decimal,
-    user_id: Optional[int],
-    movement: models.WhTransferOrder,
-    remark: Optional[str] = None,
-) -> models.StockMove:
-    pc, sc = await contracts_of_source(db, movement)
-    return await write_move_doc(
-        db, warehouse_id=warehouse_id, location_id=location_id, material_id=material_id,
-        biz_type=biz_type, qty_delta=qty_delta, amount_delta=amount_delta, unit_cost=unit_cost,
-        balance_qty=balance_qty, balance_amount=balance_amount, user_id=user_id,
-        doc_type="movement", doc_id=movement.id, doc_no=movement.order_no,
-        entry_origin="auto", purchase_contract_id=pc, supply_contract_id=sc, remark=remark,
-    )
-
-
 # ============================== 移动单 ==============================
 async def consume_serial_assets(
     db: AsyncSession,
@@ -263,71 +79,40 @@ async def consume_serial_assets(
     supply_contract_id: Optional[int] = None,
     asset_ids: Optional[Sequence[int]] = None,
 ) -> tuple[list[models.InventoryAsset], Decimal]:
-    """一物一码耗用的**唯一收口**：扣码 + 扣余额 + 写流水，三件事同事务对齐。
+    """一物一码耗用的**唯一收口**：逐件取码 + 统一出库动作（扣码 + 写流水，同事务）。
 
-    为什么必须收口（2026-12-10，R-0291 回归）：一物一码的"数量"有两个记账面 ——
-    ``stock_balances``（汇总口径，库存总览/可用量读它）与 ``inventory_assets``（逐件口径）。
-    组装此前只把码置 ``consumed``、不动余额也不写流水 ⇒ 总览仍显示旧数、流水无行、
-    出库/调拨的"可用量"虚高，账实不符只能靠盘点兜底（实测 WS-001 就是这样补回来的）。
-
-    余额不足时**报错而不是硬扣**：余额与码数不一致本身就是账实问题，静默扣成负数
-    只会让差异越滚越大（正确做法是先盘点/对账）。
-
-    ⚠️ 本函数自己 ``ensure + lock`` 余额行；同一事务内对同一行二次加锁是安全的
-    （行锁已由本事务持有），但仍建议调用方按 ``material_id`` 升序调用以免跨事务死锁。
+    B5-24 方案 C′：一物一码的库存真源是 `inventory_assets`，不再维护数量余额；
+    本函数通过 `inventory_actions.stock_out()` 完成出库（资产置 `consumed` + 事件流水），
+    不再出现「扣码不扣余额」或「扣余额不扣码」的半边写。
 
     Args:
         qty: 耗用数量（必须为整数件）。
-        biz_type: 流水业务类型（组装 ``out_assemble``；套装移交沿用同名口径）。
-        doc_type / doc_id / doc_no: 流水回溯单据的三元组，与 ``write_move_doc`` 同口径。
+        biz_type: 流水业务类型（组装 ``out_assemble``）。
+        doc_type / doc_id / doc_no: 流水回溯单据的三元组，与 `_write_move` 同口径。
 
     Returns:
-        ``(按 FIFO 取出的资产列表, 本次耗用金额)`` —— 金额 = Σ 码面单位成本。
+        ``(按 FIFO/指定取出的资产列表, 本次耗用金额)`` —— 金额 = Σ 码面单位成本。
     """
     need = _q4(qty)
     if need <= 0:
         raise InvalidError("耗用数量必须大于 0")
     if need != int(need):
         raise InvalidError(f"一物一码物料只能整件耗用（当前 {need:g}）")
-
-    mat = await db.get(models.Material, int(material_id))
-    label = (mat.name if mat is not None else f"物料 #{material_id}")
-
-    await ensure_balance_rows(db, int(warehouse_id), [(int(material_id), None)])
-    bal = await lock_balance(db, int(warehouse_id), int(material_id), None)
-    cur_qty = _d(bal.qty)
-    if cur_qty < need:
-        raise InvalidError(
-            f"「{label}」余额与实物码不一致：余额 {cur_qty:g}，本次需 {need:g}。"
-            f"请先盘点/对账后再操作（仓库 #{warehouse_id}）"
-        )
-
+    wh = await db.get(models.Warehouse, int(warehouse_id))
+    if wh is None:
+        raise NotFoundError(f"仓库不存在（id={warehouse_id}）")
     picked = await asset_service.pick_assets_fifo(
         db, material_id=int(material_id), warehouse_id=int(warehouse_id), qty=need,
         asset_ids=asset_ids,
     )
-    out_amount = _q2(sum((Decimal(str(a.unit_cost)) for a in picked), _ZERO))
-    new_qty = _q4(cur_qty - need)
-    # 清仓（new_qty=0）时金额归零，与 apply_out_normal 同口径；金额为负说明历史漂移，
-    # 同样归零 —— 负数余额金额会污染后续移动加权均价。
-    new_amount = _ZERO if new_qty == 0 else _q2(_d(bal.amount) - out_amount)
-    if new_amount < 0:
-        new_amount = _ZERO
-
-    for a in picked:
-        a.status = ASSET_CONSUMED
-    bal.qty, bal.amount = new_qty, new_amount
-
-    unit = _q6(out_amount / need) if need else _ZERO
-    await write_move_doc(
-        db, warehouse_id=int(warehouse_id), location_id=None, material_id=int(material_id),
-        biz_type=biz_type, qty_delta=-need, amount_delta=-out_amount,
-        unit_cost=unit, balance_qty=new_qty, balance_amount=new_amount,
-        user_id=user_id, doc_type=doc_type, doc_id=doc_id, doc_no=doc_no,
+    res = await stock_out(
+        db, warehouse=wh, location_id=None, material_id=int(material_id), qty=need,
+        biz_type=biz_type, doc_type=doc_type, doc_id=doc_id, doc_no=doc_no,
+        user_id=user_id, remark=remark, assets=picked,
+        asset_attrs={"status": ASSET_CONSUMED},
         purchase_contract_id=purchase_contract_id, supply_contract_id=supply_contract_id,
-        remark=remark,
     )
-    return list(picked), out_amount
+    return list(picked), res.amount
 
 
 async def _warehouse(db: AsyncSession, wid: int, field: str) -> models.Warehouse:
@@ -379,6 +164,7 @@ async def create_movement(
     source_no: Optional[str] = None,
     remark: Optional[str] = None,
     item_serials: Optional[dict[int, Sequence[str]]] = None,
+    item_assets: Optional[dict[int, Sequence[models.InventoryAsset]]] = None,
 ) -> models.WhTransferOrder:
     """创建移动单。
 
@@ -400,7 +186,7 @@ async def create_movement(
         source_type=source_type, source_id=source_id, source_no=source_no, remark=remark,
     )
     if mode == "one_step":
-        await _post_one_step(db, order, objs, fw, tw, user_id, item_serials)
+        await _post_one_step(db, order, objs, fw, tw, user_id, item_serials, item_assets)
     return order
 
 
@@ -482,34 +268,27 @@ async def _source_contract_refs(
     return pc_id, sc_id, customer_id
 
 
-async def _allocate_procurement_assets(
-    db: AsyncSession,
-    *,
-    order: models.WhTransferOrder,
-    item: models.WhTransferItem,
-    tw: models.Warehouse,
-    qty,
-    unit_cost,
-    item_serials,
-    pc_id: Optional[int],
-    sc_id: Optional[int],
-    customer_id: Optional[int],
-) -> None:
-    """采购到货建码：写采购合同 + （合同货才有）供货合同与客户（2026-12-13）。
+def _procurement_new_assets(*, order, it, tw, is_serial, item_serials, refs):
+    """采购入库建码参数（v7：建码只写采购合同；供货合同/客户由供货到货再绑定）。
 
-    v7（2026-12-14）：**建码只写采购合同**；供货合同/客户由供货到货（自动反推或从库存到货）
-    再绑定 —— 绑定只由到货产生，避免“绑了合同但没到货”的码。`sc_id/customer_id` 仅保留
-    形参兼容调用方，本函数不再写入资产。
+    目标仓 = 自有仓 → 正常建码；目标仓 = 客户仓（直供）且一物一码 → 建码为「已交付」
+    （一物一码真源是资产台账，不再维护客户仓数量余额）。其余返回 None。
     """
-    await asset_service.allocate_assets_for_inbound(
-        db, material_id=item.material_id, warehouse_id=tw.id,
-        location_id=item.to_location_id, qty=qty, unit_cost=unit_cost,
-        doc_type="movement", doc_id=order.id, doc_item_id=item.id,
-        vendor_serials=(item_serials or {}).get(int(item.row_no)),
-        purchase_contract_id=pc_id,
-        supply_contract_id=None,
-        customer_id=None,
-    )
+    if order.movement_type != "procurement":
+        return None
+    pc_id, sc_id, sc_customer_id = refs
+    if tw.owner_type == models.OWNER_SELF:
+        return NewAssets(
+            vendor_serials=(item_serials or {}).get(int(it.row_no)),
+            purchase_contract_id=pc_id,
+        )
+    if is_serial:
+        return NewAssets(
+            purchase_contract_id=pc_id, supply_contract_id=sc_id,
+            customer_id=sc_customer_id or tw.owner_customer_id,
+            status=ASSET_DELIVERED,
+        )
+    return None
 
 
 async def _post_one_step(
@@ -520,90 +299,33 @@ async def _post_one_step(
     tw: models.Warehouse,
     user_id: Optional[int],
     item_serials: Optional[dict[int, Sequence[str]]] = None,
+    item_assets: Optional[dict[int, Sequence[models.InventoryAsset]]] = None,
 ) -> None:
+    """一步移动过账：逐行 出(源仓) + 入(目的仓)，两腿都走统一入库/出库动作。"""
     await ensure_balance_rows(
         db, fw.id, [(i.material_id, i.from_location_id) for i in items]
     )
     await ensure_balance_rows(
         db, tw.id, [(i.material_id, i.to_location_id) for i in items]
     )
-    # 同物料多行时不重复锁（同一事务内二次 for update 会自锁等待）；
-    # 源仓 / 目的仓合并按 (warehouse_id, material_id, location_id) 全局排序加锁，防并发死锁。
+    # 同物料多行时不重复锁；源仓 / 目的仓合并按 (warehouse_id, material_id, location_id) 全局排序加锁，防死锁。
     await lock_balances_sorted(
         db,
         [(fw.id, int(i.material_id), i.from_location_id) for i in items]
         + [(tw.id, int(i.material_id), i.to_location_id) for i in items],
     )
-
-    names = {
-        int(m.id): m.name
-        for m in (await db.execute(
-            select(models.Material).where(
-                models.Material.id.in_({int(i.material_id) for i in items})
-            )
-        )).scalars().all()
-    }
     serial_ids = await asset_service.serial_material_ids(db, {int(i.material_id) for i in items})
-    # 合同维度只解析一次：采购合同 + 供货合同 + 客户
-    pc_id, sc_id, sc_customer_id = await _source_contract_refs(db, order)
-
+    refs = await _source_contract_refs(db, order)
     for it in items:
-        qty = _q4(it.qty)
-        bal = await lock_balance(db, fw.id, it.material_id, it.from_location_id)
-        if fw.owner_type == "supplier":
-            unit_cost = _q6(it.unit_cost) or _q6(avg_cost(bal))
-            out_amount, new_qty, new_amount = apply_out_supplier(bal, qty, unit_cost)
-        else:
-            out_amount, new_qty, new_amount = apply_out_normal(
-                bal, qty, names.get(int(it.material_id), "")
-            )
-            unit_cost = _q6(out_amount / qty) if qty else _ZERO
-            it.unit_cost = unit_cost
-        it.amount = out_amount
-        bal.qty, bal.amount = new_qty, new_amount
-        await write_move(
-            db, warehouse_id=fw.id, location_id=it.from_location_id, material_id=it.material_id,
-            biz_type="out_purchase" if order.movement_type == "procurement" else "out_sale",
-            qty_delta=-qty, amount_delta=-out_amount, unit_cost=unit_cost,
-            balance_qty=new_qty, balance_amount=new_amount,
-            user_id=user_id, movement=order,
-            remark=f"移动单 {order.order_no} 出库（{order.movement_type}）",
+        is_serial = int(it.material_id) in serial_ids
+        await _post_one_step_line(
+            db, order=order, it=it, fw=fw, tw=tw, user_id=user_id,
+            picked=list((item_assets or {}).get(int(it.row_no)) or ()), refs=refs,
+            new_assets=_procurement_new_assets(
+                order=order, it=it, tw=tw, is_serial=is_serial,
+                item_serials=item_serials, refs=refs,
+            ),
         )
-
-        tgt = await lock_balance(db, tw.id, it.material_id, it.to_location_id)
-        tq, ta = _q4(_d(tgt.qty) + qty), _q2(_d(tgt.amount) + out_amount)
-        tgt.qty, tgt.amount = tq, ta
-        await write_move(
-            db, warehouse_id=tw.id, location_id=it.to_location_id, material_id=it.material_id,
-            biz_type="in_purchase" if order.movement_type == "procurement" else "in_sale",
-            qty_delta=qty, amount_delta=out_amount, unit_cost=unit_cost,
-            balance_qty=tq, balance_amount=ta,
-            user_id=user_id, movement=order,
-            remark=f"移动单 {order.order_no} 入库（{order.movement_type}）",
-        )
-        # R-0291 P2：一物一码建码 —— **采购到货主路径在这里**，不经过入库单。
-        #   只对自有仓建码（客户仓/供应商仓是台账，不是我的实物）；`item_serials` 按 row_no
-        #   对应本行写进 vendor_serial（序列号不进码面，见 asset_code.py）。
-        if order.movement_type == "procurement" and tw.owner_type == models.OWNER_SELF:
-            await _allocate_procurement_assets(
-                db, order=order, item=it, tw=tw, qty=qty, unit_cost=unit_cost,
-                item_serials=item_serials, pc_id=pc_id, sc_id=sc_id,
-                customer_id=sc_customer_id,
-            )
-        elif order.movement_type == "transfer" and int(it.material_id) in serial_ids:
-            # R-0291 P3：一步式调拨的资产换仓（不建码，只换位置）。
-            #   不换的话资产还挂在源仓、余额已到目的仓 ⇒ 对账必然不平。
-            picked = await asset_service.pick_assets_fifo(
-                db, material_id=it.material_id, warehouse_id=fw.id, qty=qty,
-            )
-            for a in picked:
-                a.warehouse_id = tw.id
-                a.location_id = it.to_location_id
-            await asset_service.bind_doc_assets(
-                db, doc_type="transfer", doc_id=order.id, doc_item_id=it.id,
-                asset_ids=[int(a.id) for a in picked],
-            )
-
     order.total_amount = _q2(sum((_d(i.amount) for i in items), _ZERO))
     order.status = TRANSFER_POSTED
     order.shipped_by = user_id
@@ -611,6 +333,58 @@ async def _post_one_step(
     order.received_by = user_id
     order.received_at = _now()
     await db.flush()
+
+
+async def _post_one_step_line(
+    db: AsyncSession, *, order, it, fw, tw, user_id, picked, refs, new_assets,
+) -> None:
+    """一步移动的单行：先出源仓、再入目的仓（两腿都是统一动作）。"""
+    qty = _q4(it.qty)
+    mid = int(it.material_id)
+    _pc_id, sc_id, sc_customer_id = refs
+    is_delivery = order.movement_type == "delivery"
+    biz_out = "out_purchase" if order.movement_type == "procurement" else "out_sale"
+    biz_in = "in_purchase" if order.movement_type == "procurement" else "in_sale"
+    out_attrs = None
+    if picked:
+        out_attrs = {
+            "status": ASSET_DELIVERED, "warehouse_id": int(tw.id),
+            "location_id": it.to_location_id, "customer_id": sc_customer_id,
+            "contract_id": sc_id, "outbound_at": _now(),
+        }
+        if order.source_type == "transfer_record" and order.source_id:
+            out_attrs.update(outbound_doc_type="transfer_record",
+                             outbound_doc_id=int(order.source_id))
+        else:
+            out_attrs.update(outbound_doc_type="movement", outbound_doc_id=int(order.id))
+    res_out = await stock_out(
+        db, warehouse=fw, location_id=it.from_location_id, material_id=mid, qty=qty,
+        biz_type=biz_out, doc_type="movement", doc_id=order.id, doc_no=order.order_no,
+        doc_item_id=it.id, user_id=user_id,
+        remark=f"移动单 {order.order_no} 出库（{order.movement_type}）",
+        unit_cost=_q6(it.unit_cost) if fw.owner_type == "supplier" else None,
+        allow_negative=(fw.owner_type == "supplier"),
+        assets=picked or None, asset_attrs=out_attrs,
+    )
+    if fw.owner_type != "supplier":
+        it.unit_cost = res_out.unit_cost
+    it.amount = res_out.amount
+    in_attrs = ({"status": ASSET_DELIVERED, "warehouse_id": int(tw.id),
+                 "location_id": it.to_location_id} if (is_delivery and picked) else None)
+    doc_link = None
+    if is_delivery and picked and order.source_type == "transfer_record" and order.source_id:
+        # 资产↔移交单关联（交付档案：资产详情「单据链接」按此显示）
+        doc_link = ("transfer_record", int(order.source_id), None, DOC_ASSET_DELIVER)
+    await stock_in(
+        db, warehouse=tw, location_id=it.to_location_id, material_id=mid, qty=qty,
+        amount=res_out.amount, unit_cost=res_out.unit_cost,
+        biz_type=biz_in, doc_type="movement", doc_id=order.id, doc_no=order.order_no,
+        doc_item_id=it.id, user_id=user_id,
+        remark=f"移动单 {order.order_no} 入库（{order.movement_type}）",
+        new_assets=new_assets,
+        assets=picked if (is_delivery and picked) else None,
+        asset_attrs=in_attrs, doc_link=doc_link,
+    )
 
 
 async def _assert_location_scope(
@@ -662,45 +436,39 @@ async def ship_movement(
     await lock_balances_sorted(
         db, [(fw.id, int(i.material_id), i.from_location_id) for i in items]
     )
-    names = {
-        int(m.id): m.name
-        for m in (await db.execute(
-            select(models.Material).where(
-                models.Material.id.in_({int(i.material_id) for i in items})
-            )
-        )).scalars().all()
-    }
     serial_ids = await asset_service.serial_material_ids(db, {int(i.material_id) for i in items})
     for it in items:
-        qty = _q4(it.qty)
-        bal = await lock_balance(db, fw.id, it.material_id, it.from_location_id)
-        out_amount, new_qty, new_amount = apply_out_normal(bal, qty, names.get(int(it.material_id), ""))
-        bal.qty, bal.amount = new_qty, new_amount
-        it.unit_cost = _q6(out_amount / qty) if qty else _ZERO
-        it.amount = out_amount
-        await write_move(
-            db, warehouse_id=fw.id, location_id=it.from_location_id, material_id=it.material_id,
-            biz_type="transfer_out", qty_delta=-qty, amount_delta=-out_amount,
-            unit_cost=it.unit_cost, balance_qty=new_qty, balance_amount=new_amount,
-            user_id=user_id, movement=order, remark=f"移动单 {order.order_no} 发出",
-        )
-        if int(it.material_id) in serial_ids:
-            # R-0291 P3：发出即在途 —— 资产必须离开 in_stock，否则第二张单还能把它再选一次。
-            picked = await asset_service.pick_assets_fifo(
-                db, material_id=it.material_id, warehouse_id=fw.id, qty=qty,
-            )
-            for a in picked:
-                a.status = ASSET_IN_TRANSIT
-            await asset_service.bind_doc_assets(
-                db, doc_type="transfer", doc_id=order.id, doc_item_id=it.id,
-                asset_ids=[int(a.id) for a in picked],
-            )
+        await _ship_item(db, order=order, it=it, fw=fw, user_id=user_id,
+                         is_serial=int(it.material_id) in serial_ids)
     order.total_amount = _q2(sum((_d(i.amount) for i in items), _ZERO))
     order.status = TRANSFER_SHIPPED
     order.shipped_by = user_id
     order.shipped_at = _now()
     await db.flush()
     return order
+
+
+async def _ship_item(db, *, order, it, fw, user_id, is_serial) -> None:
+    """调拨发出单行：源仓出库（一物一码 FIFO 取件、置在途、挂单据关联）。"""
+    qty = _q4(it.qty)
+    picked = []
+    if is_serial:
+        # R-0291 P3：发出即在途 —— 资产必须离开 in_stock，否则第二张单还能把它再选一次。
+        picked = await asset_service.pick_assets_fifo(
+            db, material_id=int(it.material_id), warehouse_id=int(fw.id), qty=qty,
+        )
+    res = await stock_out(
+        db, warehouse=fw, location_id=it.from_location_id, material_id=int(it.material_id),
+        qty=qty, biz_type="transfer_out", doc_type="movement", doc_id=order.id,
+        doc_no=order.order_no, doc_item_id=it.id, user_id=user_id,
+        remark=f"移动单 {order.order_no} 发出",
+        assets=picked or None,
+        asset_attrs={"status": ASSET_IN_TRANSIT} if picked else None,
+        # 资产↔调拨单关联沿用 doc_type="transfer"（接收端按它回查在途件）
+        doc_link=("transfer", int(order.id), int(it.id), DOC_ASSET_DELIVER) if picked else None,
+    )
+    it.unit_cost = res.unit_cost
+    it.amount = res.amount
 
 
 async def receive_movement(
@@ -725,40 +493,42 @@ async def receive_movement(
     await lock_balances_sorted(
         db, [(tw.id, int(i.material_id), i.to_location_id) for i in items]
     )
+    serial_ids = await asset_service.serial_material_ids(db, {int(i.material_id) for i in items})
     for it in items:
-        qty = _q4(it.qty)
-        amount = _q2(it.amount)
-        bal = await lock_balance(db, tw.id, it.material_id, it.to_location_id)
-        new_qty, new_amount = _q4(_d(bal.qty) + qty), _q2(_d(bal.amount) + amount)
-        bal.qty, bal.amount = new_qty, new_amount
-        await write_move(
-            db, warehouse_id=tw.id, location_id=it.to_location_id, material_id=it.material_id,
-            biz_type="transfer_in", qty_delta=qty, amount_delta=amount, unit_cost=_q6(it.unit_cost),
-            balance_qty=new_qty, balance_amount=new_amount,
-            user_id=user_id, movement=order, remark=f"移动单 {order.order_no} 接收",
+        picked = await _transit_assets_of_item(db, order, it) if int(it.material_id) in serial_ids else []
+        await stock_in(
+            db, warehouse=tw, location_id=it.to_location_id, material_id=int(it.material_id),
+            qty=_q4(it.qty), amount=_q2(it.amount), unit_cost=_q6(it.unit_cost),
+            biz_type="transfer_in", doc_type="movement", doc_id=order.id,
+            doc_no=order.order_no, doc_item_id=it.id, user_id=user_id,
+            remark=f"移动单 {order.order_no} 接收",
+            assets=picked or None,
+            asset_attrs=({"status": ASSET_IN_STOCK, "warehouse_id": int(tw.id),
+                          "location_id": it.to_location_id} if picked else None),
         )
-        picked = (await db.execute(
-            select(models.InventoryAsset)
-            .join(models.WhDocAsset, models.WhDocAsset.asset_id == models.InventoryAsset.id)
-            .where(
-                models.WhDocAsset.doc_type == "transfer",
-                models.WhDocAsset.doc_id == order.id,
-                models.WhDocAsset.doc_item_id == it.id,
-                models.InventoryAsset.status == ASSET_IN_TRANSIT,
-            )
-        )).scalars().all()
-        if picked:
-            if len(picked) != int(qty):
-                raise ConflictError(f"在途资产件数（{len(picked)}）与调拨数量（{int(qty)}）不一致，不能接收；请先对账")
-            for a in picked:
-                a.status = ASSET_IN_STOCK
-                a.warehouse_id = tw.id
-                a.location_id = it.to_location_id
     order.status = TRANSFER_RECEIVED
     order.received_by = user_id
     order.received_at = _now()
     await db.flush()
     return order
+
+
+async def _transit_assets_of_item(db, order, it):
+    """接收端回查本次调拨该行的在途资产（件数不符即拒绝，防错收）。"""
+    qty = _q4(it.qty)
+    picked = list((await db.execute(
+        select(models.InventoryAsset)
+        .join(models.WhDocAsset, models.WhDocAsset.asset_id == models.InventoryAsset.id)
+        .where(
+            models.WhDocAsset.doc_type == "transfer",
+            models.WhDocAsset.doc_id == order.id,
+            models.WhDocAsset.doc_item_id == it.id,
+            models.InventoryAsset.status == ASSET_IN_TRANSIT,
+        )
+    )).scalars().all())
+    if len(picked) != int(qty):
+        raise ConflictError(f"在途资产件数（{len(picked)}）与调拨数量（{int(qty)}）不一致，不能接收；请先对账")
+    return picked
 
 
 # ============================== 业务单据挂接 ==============================
@@ -828,7 +598,12 @@ async def _reverse_movement(
     source_type: Optional[str] = None,
     source_id: Optional[int] = None,
 ) -> None:
-    """冲销一张已过账的一步移动（源仓加回、目的仓扣回）。"""
+    """冲销一张已过账的一步移动（源仓加回、目的仓扣回）—— 两腿都是统一入库/出库动作。
+
+    注：2026-12-03 起供货移交不再现场组装（套装成品必须先由「仓库 → 组装」产出），
+    本函数不再处理「移动单内的 out_assemble / in_assemble 流水」—— 该旧分支已随
+    现场组装路径一并删除。
+    """
     if mv.status == TRANSFER_VOID:
         return
     if mv.mode == "two_step":
@@ -849,6 +624,10 @@ async def _reverse_movement(
         mv.void_reason = (reason or "源单作废")[:500]
         return
 
+    fw = await db.get(models.Warehouse, int(mv.from_warehouse_id))
+    tw = await db.get(models.Warehouse, int(mv.to_warehouse_id))
+    if fw is None or tw is None:
+        raise NotFoundError("移动单的源仓/目的仓不存在，无法作废")
     await ensure_balance_rows(db, mv.from_warehouse_id, [(i.material_id, i.from_location_id) for i in items])
     await ensure_balance_rows(db, mv.to_warehouse_id, [(i.material_id, i.to_location_id) for i in items])
     # M3：源仓 + 目的仓合并按 key 排序预锁，防并发交叉单死锁
@@ -857,138 +636,64 @@ async def _reverse_movement(
         [(mv.from_warehouse_id, int(i.material_id), i.from_location_id) for i in items]
         + [(mv.to_warehouse_id, int(i.material_id), i.to_location_id) for i in items],
     )
-
-    for it in items:
-        qty = _q4(it.qty)
-        amount = _q2(it.amount)
-        src = await lock_balance(db, mv.from_warehouse_id, it.material_id, it.from_location_id)
-        sq, sa = _q4(_d(src.qty) + qty), _q2(_d(src.amount) + amount)
-        src.qty, src.amount = sq, sa
-        await write_move(
-            db, warehouse_id=mv.from_warehouse_id, location_id=it.from_location_id,
-            material_id=it.material_id, biz_type="inbound_void",
-            qty_delta=qty, amount_delta=amount, unit_cost=_q6(it.unit_cost),
-            balance_qty=sq, balance_amount=sa, user_id=user_id, movement=mv,
-            remark=f"移动单 {mv.order_no} 作废冲销（源仓加回）",
-        )
-
-        tgt = await lock_balance(db, mv.to_warehouse_id, it.material_id, it.to_location_id)
-        tq = _q4(_d(tgt.qty) - qty)
-        if tq < 0:
-            raise InvalidError("目的仓的货已流转，无法作废；请先用反向移动冲抵（货已不在原目的仓）")
-        # M1：目的仓金额可能已不足全额冲销（零成本入库摊薄均价后货又被出走）。
-        # 余额只能减到 0，流水也必须按「实际可冲金额」记，否则 Σ流水金额 ≠ 余额金额
-        # （reconcile ① 必报差异）。差额单独写一条零值调整流水留痕，不破坏恒等式。
-        actual = _q2(max(_ZERO, min(amount, _d(tgt.amount))))
-        ta = _q2(_d(tgt.amount) - actual)
-        tgt.qty, tgt.amount = tq, ta
-        await write_move(
-            db, warehouse_id=mv.to_warehouse_id, location_id=it.to_location_id,
-            material_id=it.material_id, biz_type="outbound_void",
-            qty_delta=-qty, amount_delta=-actual, unit_cost=_q6(it.unit_cost),
-            balance_qty=tq, balance_amount=ta, user_id=user_id, movement=mv,
-            remark=f"移动单 {mv.order_no} 作废冲销（目的仓扣回）",
-        )
-        gap = _q2(amount - actual)
-        if gap > 0:
-            await write_move(
-                db, warehouse_id=mv.to_warehouse_id, location_id=it.to_location_id,
-                material_id=it.material_id, biz_type="outbound_void",
-                qty_delta=_ZERO, amount_delta=_ZERO, unit_cost=_ZERO,
-                balance_qty=tq, balance_amount=ta, user_id=user_id, movement=mv,
-                remark=(
-                    f"移动单 {mv.order_no} 作废冲销金额调整：应冲 {amount}，"
-                    f"实际仅可冲 {actual}，差额 {gap} 已在此前出库成本中消化"
-                ),
-            )
-
-    # R-0291 P3：资产回滚 —— 一步式移动被冲销后，实物状态必须跟着改。
-    #   · procurement（来货被作废）：实物随退货离开，资产终态 scrapped。
-    #     **不物理删**：码可能已经打印贴到设备上，删了历史追溯就断了。
-    #   · transfer（换仓被冲销）：实物退回源仓，状态保持 in_stock。
     serial_ids = await asset_service.serial_material_ids(db, {int(i.material_id) for i in items})
     for it in items:
-        if int(it.material_id) not in serial_ids:
-            continue
-        doc_type = "transfer" if mv.movement_type == "transfer" else "movement"
-        picked = await asset_service.assets_of_doc_item(db, doc_type, mv.id, int(it.id))
-        for a in picked:
-            if mv.movement_type == "procurement":
-                a.status = ASSET_SCRAPPED
-                note = f"源单作废：{(reason or '')[:100]}"
-                a.remark = f"{a.remark}｜{note}" if a.remark else note
-            else:
-                a.status = ASSET_IN_STOCK
-                a.warehouse_id = mv.from_warehouse_id
-                a.location_id = it.from_location_id
-
-    # 套装移交作废：还要冲销「组装耗用 / 组装产出」两条流水。
-    # 为什么必须做：上面的 delivery 冲销会把成品 A 加回源仓；若不冲掉 in_assemble，
-    # 源仓就会留下"账上有、实物没有"的成品（组装件早已被客户签收/继续流转），
-    # 而组件也不会回到仓库 —— 账实同时错两处。
-    amoves = (await db.execute(
-        select(models.StockMove).where(
-            models.StockMove.doc_type == "movement",
-            models.StockMove.doc_id == mv.id,
-            models.StockMove.biz_type.in_(("out_assemble", "in_assemble")),
-        ).order_by(models.StockMove.id)
-    )).scalars().all()
-    if amoves:
-        # ① 扣回组装产出的成品（此时源仓 A 已被 delivery 冲销加回 qty）
-        for amv in amoves:
-            if amv.biz_type != "in_assemble":
-                continue
-            # in_assemble 的 qty_delta/amount_delta 本来就是正数 ⇒ 冲销就是原值取负
-            void_q = _q4(amv.qty_delta)
-            void_a = _q2(amv.amount_delta)
-            bal = await lock_balance(db, mv.from_warehouse_id, amv.material_id, amv.location_id)
-            nq = _q4(_d(bal.qty) - void_q)
-            if nq < 0:
-                raise InvalidError("成品库存已不足，无法作废该套装移交（货已进一步流转）；请先用反向业务冲抵")
-            na = _q2(max(_ZERO, _d(bal.amount) - void_a))
-            bal.qty, bal.amount = nq, na
-            await write_move(
-                db, warehouse_id=mv.from_warehouse_id, location_id=amv.location_id,
-                material_id=amv.material_id, biz_type="outbound_void",
-                qty_delta=-void_q, amount_delta=-void_a, unit_cost=_q6(amv.unit_cost),
-                balance_qty=nq, balance_amount=na, user_id=user_id, movement=mv,
-                remark=f"移动单 {mv.order_no} 作废冲销（组装产出扣回）",
-            )
-        # ② 把耗用的组件加回（按 material_id 排序，与过账加锁顺序一致）
-        for amv in sorted((x for x in amoves if x.biz_type == "out_assemble"),
-                        key=lambda x: int(x.material_id)):
-            void_q = _q4(-_d(amv.qty_delta))
-            void_a = _q2(-_d(amv.amount_delta))
-            bal = await lock_balance(db, mv.from_warehouse_id, amv.material_id, amv.location_id)
-            nq = _q4(_d(bal.qty) + void_q)
-            na = _q2(_d(bal.amount) + void_a)
-            bal.qty, bal.amount = nq, na
-            await write_move(
-                db, warehouse_id=mv.from_warehouse_id, location_id=amv.location_id,
-                material_id=amv.material_id, biz_type="inbound_void",
-                qty_delta=void_q, amount_delta=void_a, unit_cost=_q6(amv.unit_cost),
-                balance_qty=nq, balance_amount=na, user_id=user_id, movement=mv,
-                remark=f"移动单 {mv.order_no} 作废冲销（组装耗用退回）",
-            )
-        # 成品 A 归零后不留行（成品没有独立库存事实，留一行会被误当成"账上有成品"）
-        for mid in {int(x.material_id) for x in amoves if x.biz_type == "in_assemble"}:
-            await db.execute(
-                delete(models.StockBalance).where(
-                    models.StockBalance.warehouse_id == mv.from_warehouse_id,
-                    models.StockBalance.material_id == mid,
-                    models.StockBalance.location_id.is_(None),
-                    models.StockBalance.qty == 0,
-                    models.StockBalance.amount == 0,
-                )
-            )
-
+        await _reverse_item(db, mv=mv, it=it, fw=fw, tw=tw, user_id=user_id, reason=reason,
+                            is_serial=int(it.material_id) in serial_ids)
     mv.status = TRANSFER_VOID
     mv.voided_at = _now()
     mv.void_reason = (reason or "源单作废")[:500]
-
-    # P2d-1b2：匹配计数回退随 `supply_demand_matches` 一起删除 —— 库存/移动单本身的
-    # 回退逻辑（上方余额、流水、组装耗用退回）不依赖匹配行，一字不动。
     await db.flush()
+
+
+async def _reverse_item(db, *, mv, it, fw, tw, user_id, reason, is_serial) -> None:
+    """冲销单行：源仓加回（入）+ 目的仓扣回（出）；一物一码同行动台。"""
+    qty, amount = _q4(it.qty), _q2(it.amount)
+    doc_type = "transfer" if mv.movement_type == "transfer" else "movement"
+    picked = ((await asset_service.assets_of_doc_item(db, doc_type, mv.id, int(it.id)))
+              if is_serial else [])
+    src_attrs = None
+    if is_serial and mv.movement_type == "transfer":
+        src_attrs = {"status": ASSET_IN_STOCK, "warehouse_id": int(fw.id),
+                     "location_id": it.from_location_id}
+    await stock_in(
+        db, warehouse=fw, location_id=it.from_location_id, material_id=int(it.material_id),
+        qty=qty, amount=amount, unit_cost=_q6(it.unit_cost), biz_type="inbound_void",
+        doc_type="movement", doc_id=mv.id, doc_no=mv.order_no, doc_item_id=it.id,
+        user_id=user_id, remark=f"移动单 {mv.order_no} 作废冲销（源仓加回）",
+        assets=picked if src_attrs else None, asset_attrs=src_attrs,
+    )
+    out_attrs, note, actual = None, None, amount
+    if is_serial and mv.movement_type == "procurement" and picked:
+        # 来货被作废：实物随退货离开，资产终态 scrapped（不物理删，码可能已贴到设备上）
+        out_attrs = {"status": ASSET_SCRAPPED}
+        note = f"源单作废：{(reason or '')[:100]}"
+    if not is_serial:
+        tgt_bal = await lock_balance(db, int(tw.id), int(it.material_id), it.to_location_id)
+        tq = _q4(_d(tgt_bal.qty) - qty)
+        if tq < 0:
+            raise InvalidError("目的仓的货已流转，无法作废；请先用反向移动冲抵（货已不在原目的仓）")
+        # M1：目的仓金额可能已不足全额冲销（零成本入库摊薄均价后货又被出走）。
+        # 余额只能减到 0，流水也按「实际可冲金额」记，否则 Σ流水金额 ≠ 余额金额。
+        actual = _q2(max(_ZERO, min(amount, _d(tgt_bal.amount))))
+    await stock_out(
+        db, warehouse=tw, location_id=it.to_location_id, material_id=int(it.material_id),
+        qty=qty, amount=actual, unit_cost=_q6(it.unit_cost), biz_type="outbound_void",
+        doc_type="movement", doc_id=mv.id, doc_no=mv.order_no, doc_item_id=it.id,
+        user_id=user_id, remark=f"移动单 {mv.order_no} 作废冲销（目的仓扣回）",
+        assets=picked if out_attrs else None, asset_attrs=out_attrs, remark_append=note,
+    )
+    gap = _q2(amount - actual) if not is_serial else _ZERO
+    if gap > 0:
+        # 差额单独写一条零值调整流水留痕，不破坏 Σ流水 = 余额 的恒等式
+        await stock_adjust(
+            db, warehouse=tw, location_id=it.to_location_id, material_id=int(it.material_id),
+            qty_delta=_ZERO, amount_delta=_ZERO, biz_type="outbound_void",
+            doc_type="movement", doc_id=mv.id, doc_no=mv.order_no, doc_item_id=it.id,
+            user_id=user_id, unit_cost=_ZERO,
+            remark=(f"移动单 {mv.order_no} 作废冲销金额调整：应冲 {amount}，"
+                    f"实际仅可冲 {actual}，差额 {gap} 已在此前出库成本中消化"),
+        )
 
 
 async def void_movement_of_source(
@@ -1018,20 +723,3 @@ async def void_movement_of_source(
         db, mv, user_id, reason, source_type=source_type, source_id=source_id
     )
     return mv
-
-def set_balance(balance, new_qty, new_amount) -> None:
-    """**唯一允许改余额值的地方**（R-0321）。
-
-    为什么单独抽一个函数、而不是让各路由直接 `bal.qty = ...`：
-    余额与流水必须成对出现 —— 「改了值但没写流水」会留下对账查不出来的孤儿状态
-    （余额动了、流水说没动，或者反过来）。收成一个入口后，
-    `tests/api/test_layer_boundaries.py` 可以按「routers 里有没有 `.qty, ... .amount =`」
-    来守卫，而不是靠人记得。
-
-    ⚠️ 它只赋值，**不写流水** —— 调用方必须紧接着写一条 `stock_moves`。
-    这一点靠 review 与「余额↔流水」对账组兜底，不做成"一步完成"是因为
-    各处的流水字段（合同维度、来源标识）差异很大，硬统一会逼出八套可选参数。
-
-    调用方随后应调 `write_move_doc`（或 router 的 `_write_move`）。
-    """
-    balance.qty, balance.amount = new_qty, new_amount

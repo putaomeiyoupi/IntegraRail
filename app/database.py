@@ -115,7 +115,12 @@ async def get_db(request: Request):
                     },
                 )
             except Exception:  # noqa: BLE001
-                pass          # 审计上下文写不进去也要放行（否则全站写入被审计拖死）
+                # B6-05：set_config 在 DB 层失败会把事务置 aborted ⇒ 必须回滚后再放行，
+                #   否则端点第一条查询即 PendingRollbackError（与「放行」声明相反）
+                try:
+                    await session.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             yield session
         except Exception:

@@ -309,7 +309,11 @@ async def create_party_address(payload: schemas.PartyAddressCreate,
         raise HTTPException(404, "供应商不存在")
 
     cond = (models.PartyAddress.customer_id == cid) if cid else (models.PartyAddress.supplier_id == sid)
-    existing = await db.scalar(select(func.count(models.PartyAddress.id)).where(cond)) or 0
+    # B5-42：只数**启用**地址 —— 全部停用后新建的第一条必须自动成为默认（否则下单找不到默认地址）
+    existing = await db.scalar(
+        select(func.count(models.PartyAddress.id)).where(
+            cond, models.PartyAddress.is_active.is_(True))
+    ) or 0
     is_default = bool(payload.is_default) or existing == 0
     if is_default:
         await _clear_party_defaults(db, cid, sid)
@@ -341,6 +345,9 @@ async def update_party_address(aid: int, payload: schemas.PartyAddressUpdate,
     data = payload.model_dump(exclude_unset=True)
 
     if data.get("is_default") is True:
+        # B5-42：停用地址不得占默认位（唯一索引不看 is_active）；同次 PATCH 显式启用的除外
+        if not data.get("is_active", addr.is_active):
+            raise HTTPException(400, "停用的地址不能设为默认地址，请先启用再设默认")
         await _clear_party_defaults(db, addr.customer_id, addr.supplier_id, exclude_id=addr.id)
     if data.get("is_active") is False:
         data["is_default"] = False

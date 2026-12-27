@@ -74,7 +74,9 @@ async def create_stock_arrival(
     qty = Decimal(len(ids)) if serial else Decimal(str(qty))
     await supply_arrive_guard(db, contract.id, order.id, qty)
     if not serial:
-        avail = await stock_reservation.available_qty(db, int(item.material_id), int(warehouse_id))
+        # B6-01：锁余额行后再读可用量（与 reserve 同事务），跨合同并发到货不会各自通过校验
+        avail = await stock_reservation.available_qty(
+            db, int(item.material_id), int(warehouse_id), lock=True)
         if avail + Decimal("0.0001") < qty:
             raise HTTPException(
                 400,

@@ -211,8 +211,9 @@ async def resolve_config(db: Optional[AsyncSession] = None) -> VisionConfig:
         api_base=str(base_raw).strip() or DEFAULT_API_BASE,
         model=str(model_raw).strip() or DEFAULT_MODEL,
         api_key=str(key_raw).strip(),
-        timeout=as_float(str(to_raw), DEFAULT_TIMEOUT),
-        max_tokens=as_int(str(mt_raw), DEFAULT_MAX_TOKENS),
+        # B2-02：与 transcribe 对齐 —— 钳制写在解析处（DB 可被直接改，不依赖界面）
+        timeout=float(params_mod.clamp(K_TIMEOUT, as_float(str(to_raw), DEFAULT_TIMEOUT))),
+        max_tokens=int(params_mod.clamp(K_MAX_TOKENS, as_int(str(mt_raw), DEFAULT_MAX_TOKENS))),
         mode=mode,
         min_ocr_chars=int(params_mod.clamp(K_MIN_OCR_CHARS, moc_raw)),
         overlap_min_chars=int(params_mod.clamp(K_OVERLAP_MIN_CHARS, omc_raw)),

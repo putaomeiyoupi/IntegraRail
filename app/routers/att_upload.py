@@ -183,9 +183,11 @@ async def upload_attachments(
     biz_tags: list[models.LibraryTag] = []
     if owner_type in ARCHIVE_OWNER_TYPES:
         source_tag = await source_tag_for(db, owner_type)
+        # B5-41：单目标时无论来自 owner_id 还是 owner_ids，都在外层预取一次业务叶标签；
+        # 下方循环 `biz_tags if len(targets) == 1 else 按 _t 解析` 复用本结果。
         biz_tags = (
-            await resolve_attachment_biz_tags(db, owner_type, owner_id)
-            if owner_id is not None else []
+            await resolve_attachment_biz_tags(db, owner_type, targets[0])
+            if len(targets) == 1 else []
         )
 
     created: List[models.Attachment] = []

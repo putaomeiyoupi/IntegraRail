@@ -273,6 +273,9 @@ async def update_supply_contract(
     assert_fresh(c, payload.expected_updated_at, label="该供货合同")
     data = payload.model_dump(exclude_unset=True)
     data.pop("expected_updated_at", None)   # 不是列，别让它走到 setattr
+    # B4-14：改挂的客户必须存在（不存在直接 400，不让 FK 抛 500/IntegrityError）
+    if data.get("customer_id") is not None and await db.get(models.Customer, data["customer_id"]) is None:
+        raise HTTPException(status_code=400, detail="所选客户不存在")
     # 审计 P2-#6（保守 A）：先校验再落库。传**合并后的最终值** —— 只看入参放不住
     # 「入参单看都合法、与库内现值组合起来非法」的形态（如只传 effective_date，
     # 而库里 expiry_date 比它还早）。

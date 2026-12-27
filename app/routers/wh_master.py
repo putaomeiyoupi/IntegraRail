@@ -5,6 +5,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
@@ -297,7 +298,7 @@ async def update_warehouse(wid: int, payload: schemas.WarehouseUpdate, db: Async
             raise HTTPException(400, "该仓库已有库位流水，不能切换库位管理开关")
     # 所有者字段一旦给了就整体校验（前端可能只改 owner_type，此时其余列沿用旧值）
     merged = {k: getattr(wh, k) for k in (
-        "owner_type", "owner_customer_id", "owner_supplier_id", "owner_name",
+        "owner_type", "owner_customer_id", "owner_supplier_id", "owner_name", "is_virtual",
     )}
     merged.update({k: v for k, v in data.items() if k in merged})
     # 「改类型」时把不再适用的标识列清空，否则会撞 ck_warehouses_owner。
@@ -313,6 +314,45 @@ async def update_warehouse(wid: int, payload: schemas.WarehouseUpdate, db: Async
     else:
         merged.update(owner_customer_id=None, owner_supplier_id=None)
     await _validate_owner(db, merged)
+    # B5-27：所有者三元组变化必须有守卫 —— 有业务数据（余额/流水/资产/单据）的仓不允许改归属；
+    #   改走后还要保证原所有者名下仍有仓（不得把往来单位的唯一仓「改」成别人的）。
+    orig_owner = (wh.owner_type, wh.owner_customer_id, wh.owner_supplier_id, wh.owner_name)
+    new_owner = (merged["owner_type"], merged["owner_customer_id"],
+                 merged["owner_supplier_id"], merged["owner_name"])
+    if new_owner != orig_owner:
+        owner_refs = [
+            (models.StockBalance, models.StockBalance.warehouse_id == wid, "库存"),
+            (models.StockMove, models.StockMove.warehouse_id == wid, "库存流水"),
+            (models.InventoryAsset, models.InventoryAsset.warehouse_id == wid, "一物一码资产"),
+            (models.WhInboundOrder, models.WhInboundOrder.warehouse_id == wid, "入库单"),
+            (models.WhOutboundOrder, models.WhOutboundOrder.warehouse_id == wid, "出库单"),
+            (models.WhTransferOrder, or_(models.WhTransferOrder.from_warehouse_id == wid,
+                                         models.WhTransferOrder.to_warehouse_id == wid), "调拨单"),
+            (models.WhStocktakeOrder, models.WhStocktakeOrder.warehouse_id == wid, "盘点单"),
+            (models.SupplyShipment, or_(models.SupplyShipment.from_warehouse_id == wid,
+                                        models.SupplyShipment.to_warehouse_id == wid), "供货单"),
+            (models.TransferRecord, or_(models.TransferRecord.from_warehouse_id == wid,
+                                        models.TransferRecord.to_warehouse_id == wid), "移交记录"),
+            (models.PurchaseArrival, or_(models.PurchaseArrival.warehouse_id == wid,
+                                         models.PurchaseArrival.from_warehouse_id == wid), "采购到货"),
+            (models.PurchaseSignoff, models.PurchaseSignoff.warehouse_id == wid, "采购签收"),
+            (models.PurchaseOrder, or_(models.PurchaseOrder.deliver_to_warehouse_id == wid,
+                                       models.PurchaseOrder.from_warehouse_id == wid), "采购下单"),
+            (models.StockReservation, models.StockReservation.warehouse_id == wid, "库存预留"),
+            (models.AssemblyOrder, models.AssemblyOrder.warehouse_id == wid, "组装单"),
+        ]
+        for model, cond, label in owner_refs:
+            cnt = await db.scalar(select(func.count()).select_from(model).where(cond)) or 0
+            if cnt:
+                raise HTTPException(400, f"该仓库已有{label}记录，不能变更所有者类型/归属；请新建仓库")
+        await _assert_not_last_party_warehouse(
+            db,
+            owner_type=orig_owner[0],
+            owner_id=(orig_owner[1] if orig_owner[0] == "customer"
+                      else orig_owner[2] if orig_owner[0] == "supplier" else None),
+            wh_name=wh.name,
+            action="变更所有者",
+        )
     data.update({k: merged[k] for k in merged})
     # 停用最后一座往来单位仓 = 让该客户的合同在后续步骤突然无解 ⇒ 前移到档案动作拦截
     if data.get("is_active") is False and wh.is_active:
@@ -358,12 +398,29 @@ async def delete_warehouse(wid: int, db: AsyncSession = Depends(get_db)):
          "调拨单"),
         (models.WhStocktakeOrder, models.WhStocktakeOrder.warehouse_id == wid, "盘点单"),
         (models.WarehouseLocation, models.WarehouseLocation.warehouse_id == wid, "库位"),
+        # B5-30：补齐所有指向 warehouses.id 的外键引用（否则撞 FK → 500）
+        (models.InventoryAsset, models.InventoryAsset.warehouse_id == wid, "一物一码资产"),
+        (models.StockReservation, models.StockReservation.warehouse_id == wid, "库存预留"),
+        (models.AssemblyOrder, models.AssemblyOrder.warehouse_id == wid, "组装单"),
+        (models.SupplyShipment, or_(models.SupplyShipment.from_warehouse_id == wid,
+                                    models.SupplyShipment.to_warehouse_id == wid), "供货单"),
+        (models.TransferRecord, or_(models.TransferRecord.from_warehouse_id == wid,
+                                    models.TransferRecord.to_warehouse_id == wid), "移交记录"),
+        (models.PurchaseArrival, or_(models.PurchaseArrival.warehouse_id == wid,
+                                     models.PurchaseArrival.from_warehouse_id == wid), "采购到货"),
+        (models.PurchaseSignoff, models.PurchaseSignoff.warehouse_id == wid, "采购签收"),
+        (models.PurchaseOrder, or_(models.PurchaseOrder.deliver_to_warehouse_id == wid,
+                                   models.PurchaseOrder.from_warehouse_id == wid), "采购下单"),
     ):
         cnt = await db.scalar(select(func.count()).select_from(model).where(cond)) or 0
         if cnt:
             raise HTTPException(400, f"该仓库已有{label}记录，不能删除；请改为停用")
-    await db.delete(wh)
-    await db.commit()
+    try:
+        await db.delete(wh)
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(400, "该仓库仍被其他业务数据引用，不能删除；请改为停用")
     return {"ok": True}
 
 
@@ -454,8 +511,25 @@ async def delete_location(lid: int, db: AsyncSession = Depends(get_db)):
     )) or 0
     if moves:
         raise HTTPException(400, "该库位已有库存流水，不能删除；请改为停用")
-    await db.delete(loc)
-    await db.commit()
+    # B5-30：库位被单据明细/资产引用同样不能删（FK RESTRICT → 否则 500）
+    loc_refs = [
+        (models.WhInboundItem, models.WhInboundItem.location_id == lid, "入库单明细"),
+        (models.WhOutboundItem, models.WhOutboundItem.location_id == lid, "出库单明细"),
+        (models.WhTransferItem, or_(models.WhTransferItem.from_location_id == lid,
+                                    models.WhTransferItem.to_location_id == lid), "调拨单明细"),
+        (models.WhStocktakeItem, models.WhStocktakeItem.location_id == lid, "盘点单明细"),
+        (models.InventoryAsset, models.InventoryAsset.location_id == lid, "一物一码资产"),
+    ]
+    for model, cond, label in loc_refs:
+        cnt = await db.scalar(select(func.count()).select_from(model).where(cond)) or 0
+        if cnt:
+            raise HTTPException(400, f"该库位已有{label}引用，不能删除；请改为停用")
+    try:
+        await db.delete(loc)
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(400, "该库位仍被其他业务数据引用，不能删除；请改为停用")
     return {"ok": True}
 
 

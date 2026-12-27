@@ -651,10 +651,11 @@ async def delete_user(
 ):
     """删除用户。
 
-    三重保护：
+    四重保护：
     1. 不能删除当前登录账号（删完自己令牌立刻失效，纯属误操作）。
     2. 不能删掉最后一名在岗管理员。
-    3. 该用户已产生业务数据（合同 created_by / 调整记录 adjusted_by 等外键引用）时，
+    3. 不能删除内置 admin 账号（系统 fail-closed 兜底，仅允许改密/启停）。
+    4. 该用户已产生业务数据（合同 created_by / 调整记录 adjusted_by 等外键引用）时，
        DB 抛 IntegrityError -> 回滚 -> 400，引导改用「停用」。
 
     审计 P2-#2：落 ``action=delete_user``，并**快照**被删账号的资料/权限/启用态 ——
@@ -669,6 +670,13 @@ async def delete_user(
         raise HTTPException(status_code=404, detail="用户不存在")
     if user.id == operator.id:
         raise HTTPException(status_code=400, detail="不能删除当前登录账号，请改用其他管理员账号操作")
+    # B5-39：内置 admin 是系统 fail-closed 兜底账号（lifespan 启动审计按它探测），
+    # 与「admin 仅允许重置密码 / 启停」口径一致 ⇒ 不可删除。
+    if user.username == PROTECTED_ADMIN_USERNAME:
+        raise HTTPException(
+            status_code=400,
+            detail="admin 为系统内置账号，不可删除；如需停用请使用「停用」",
+        )
 
     await _guard_last_admin(db, user, "删除该账号")
 

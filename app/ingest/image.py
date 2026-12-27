@@ -280,20 +280,38 @@ def _silence_rapidocr_logger() -> None:
         h.setLevel(logging.WARNING)
 
 
-def _run_with_timeout(fn, timeout: int):
+def _run_with_timeout(fn, timeout: int, on_release=None):
     """在 daemon 线程里跑 `fn`，超时返回 None。
 
     用裸 `threading.Thread(daemon=True)` 而非 `ThreadPoolExecutor`：
     后者的工作线程是 non-daemon 且注册了 atexit join，一旦某个 OCR 卡住，
     **整个进程都无法退出**；daemon 线程则随主进程一起结束。
+
+    ``on_release``（B2-04）：真正的工作线程结束（或主线程确认它已结束）时恰好调用一次
+    —— 超时返回后线程仍在跑，调用方（`_run_engine`）必须等它真正结束再释放 in-flight 计数。
     """
     box: dict = {}
+    lock = threading.Lock()
+    state = {"released": False}
+
+    def _release() -> None:
+        with lock:
+            if state["released"]:
+                return
+            state["released"] = True
+        if on_release is not None:
+            try:
+                on_release()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _wrap() -> None:
         try:
             box["value"] = fn()
         except Exception as e:  # noqa: BLE001  线程内异常必须兜住，否则静默丢失
             box["error"] = e
+        finally:
+            _release()
 
     t = threading.Thread(target=_wrap, daemon=True, name="ssr-ocr")
     t.start()
@@ -301,6 +319,7 @@ def _run_with_timeout(fn, timeout: int):
     if t.is_alive():
         logger.warning("图片 OCR 超时（>%ss），放弃等待并返回空结果", timeout)
         return None
+    _release()   # 幂等兜底（正常已由 _wrap 的 finally 调用）
     if "error" in box:
         raise box["error"]
     return box.get("value")
@@ -559,13 +578,28 @@ def _run_engine(engine, payload: bytes, layout_cfg: Optional[layout_mod.LayoutCo
     global _engine_last_used, _engine_inflight
     _engine_last_used = time.monotonic()
     _engine_inflight += 1
-    try:
-        return _run_with_timeout(
-            lambda: _recognize_rich(engine, payload, layout_cfg), OCR_TIMEOUT_SECONDS
-        )
-    finally:
+    lock = threading.Lock()
+    state = {"released": False}
+
+    def _release() -> None:
+        # B2-04：超时返回后工作线程仍在用引擎 ⇒ in-flight 计数必须等线程真正结束才减，
+        #   否则 unload_if_idle 会卸掉仍在用的引擎（瞬时双份 onnx 内存）。
+        global _engine_last_used, _engine_inflight
+        with lock:
+            if state["released"]:
+                return
+            state["released"] = True
         _engine_inflight -= 1
         _engine_last_used = time.monotonic()
+
+    try:
+        return _run_with_timeout(
+            lambda: _recognize_rich(engine, payload, layout_cfg), OCR_TIMEOUT_SECONDS,
+            on_release=_release,
+        )
+    except BaseException:
+        _release()
+        raise
 
 
 def ocr_text(

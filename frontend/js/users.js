@@ -180,6 +180,15 @@ async function aclRefresh(){
   catch(e){ toast("刷新失败："+e.message); }
   finally{ if(btn){ btn.disabled=false; btn.textContent="刷新"; } }
 }
+/** 合同级权限矩阵的两份 effect 映射是否等价（**按值**比较，不看键集合——F5-01：
+ *  同一权限码 `grant ⇄ deny` 切换时键集不变，旧实现会误判「未改动」而静默丢弃）。 */
+function _aclEffectsEqual(a, b){
+  const ak=Object.keys(a||{}).filter(k=>a[k]), bk=Object.keys(b||{}).filter(k=>b[k]);
+  if(ak.length!==bk.length) return false;
+  ak.sort();
+  for(let i=0;i<ak.length;i++){ if(ak[i]!==bk[i] || a[ak[i]]!==b[bk[i]]) return false; }
+  return true;
+}
 async function aclSave(){
   if(!_aclMatrix) return;
   const ct=_aclMatrix.contract_type, cid=_aclMatrix.contract_id, src=_aclSource||"matrix";
@@ -188,8 +197,7 @@ async function aclSave(){
   (_aclMatrix.rows||[]).forEach(r=>{
     const desired={...((r.contract_effects)||{})};
     const orig=_aclOriginal[r.user_id]||{};
-    const dk=Object.keys(desired).sort().join(","), ok=Object.keys(orig).sort().join(",");
-    if(dk===ok) return; // 未改动，跳过
+    if(_aclEffectsEqual(desired, orig)) return; // 未改动（按值比较），跳过
     Object.keys(desired).forEach(code=>{
       if(desired[code]!=='deny') return;
       if(r.is_super_admin){
@@ -216,8 +224,7 @@ async function aclSave(){
     const desired={};
     Object.keys(r.contract_effects||{}).forEach(code=>{ desired[code]=r.contract_effects[code]; });
     const orig=_aclOriginal[r.user_id]||{};
-    const dk=Object.keys(desired).sort().join(","), ok=Object.keys(orig).sort().join(",");
-    if(dk!==ok){
+    if(!_aclEffectsEqual(desired, orig)){
       tasks.push(api("/contract-permissions/apply",{method:"POST",body:JSON.stringify({
         user_id:r.user_id, contract_type:ct, contract_id:cid, grants:desired, source:src
       })}).catch(e=>{ throw new Error(`用户 ${r.username||r.user_id}: ${e.message}`, { cause: e }); }));
@@ -416,18 +423,12 @@ async function tplLoad(){
 }
 /* ---------- 新建用户 ---------- */
 // 门户→用户管理·新建用户弹窗：分配模块级权限（一级权限 module:*）。
-// ⚠️ 与权限子页签的 UM_MODULES 同源同序（都是 module:* 四码），改动必须一起改；
+// ⚠️ F5-11：模块清单**从后端派生**（`umModList()` —— /permissions/modules 的键，
+//    或回落 /permissions 的 module:* 目录），不再硬编码；后端新增模块自动多一项。
 //    后端 /users 创建时从空集合起步，前端提交所勾选的模块权限码，
 //    模块内细粒度权限在「用户管理 → 权限」页签（本文件 up* 系列）再补。
-const NU_MODULES = [
-  { code: "module:contract",      label: "合同管理" },
-  { code: "module:library",       label: "资料库" },
-  { code: "module:commissioning", label: "调试管理" },
-  { code: "module:warehouse",     label: "仓库管理" },
-  { code: "module:material",      label: "物资主数据" },
-];
-
 async function uNewUser(){
+  const mods = umModList();
   openModal(`<div class="sec-title">新建用户</div>
     <div class="row">
       <div><label>用户名 *</label><input id="nu_name" placeholder="登录名，如 zhangsan" autocomplete="off"></div>
@@ -445,9 +446,9 @@ async function uNewUser(){
     <div class="sec-title u-mt14">模块权限分配</div>
     <div class="muted u-fs12 u-mv2-8" >勾选该用户可访问的模块（门户入口显隐由此决定）。模块内细粒度操作权限请保存后到「首页 → 用户管理 → 权限」页签里配置。</div>
     <div class="perm-grid" id="nu_modules">
-      ${NU_MODULES.map(m=>`<label class="perm-check">
+      ${mods.map(m=>`<label class="perm-check">
         <input type="checkbox" class="np-chk" name="nu_module" data-code="${escA(m.code)}">
-        <span><span class="t">${esc(m.label)}</span><span class="c">${esc(m.code)}</span></span>
+        <span><span class="t">${esc(m.name)}</span><span class="c">${esc(m.code)}</span></span>
       </label>`).join("")}
     </div>
     <div class="muted u-fs11 u-mt6">单模块账号可独立使用对应模块；供需匹配岗需同时授予供货/采购读权限（supply:read / purchase:read）。</div>
@@ -759,18 +760,35 @@ async function doChangePwd(){
 
    ⚠️ 零内联样式 / 零内联事件（§4.5 / §4.6）：颜色走 CSS 变量，交互走 data-act 委托。 */
 
-/** 模块访问码的**显示**信息（品牌名 + 一句说明）。
- *  ⚠️ 只有「显示名/说明」写在这里；**权限码/分组一律来自 GET /permissions**，
- *     「实际闸门 + 所属分组」一律来自 GET /permissions/modules
- *     （后端 app/permissions.py::MODULE_SCOPE 是唯一真源）—— 前端再写第二份闸门表，
- *     后端改了闸门这里会照旧显示「已给」，正是这个页面要防的那种错误。 */
-const UM_MODULES = [
-  { code:"module:contract",      name:"合同管理", desc:"供货 / 采购 / 物流 / 匹配 / 往来单位" },
-  { code:"module:library",       name:"资料库",   desc:"项目资料 / 文档管理 / 标签检索" },
-  { code:"module:commissioning", name:"调试管理", desc:"项目台账 / 逐项调试 / 模板 / 统计" },
-  { code:"module:warehouse",     name:"仓库管理", desc:"库存台账 / 出入库 / 调拨 / 盘点 / 仓库档案" },
-  { code:"module:material",      name:"物资主数据", desc:"物料档案 / 套件组成 / 导入导出" }
-];
+/** 模块访问码的**显示文案**（品牌名 + 一句说明）—— 只是文案，不是清单真源。
+ *  ⚠️ F5-11：**模块清单与顺序**由 `umModList()` 从 `GET /permissions/modules`
+ *     （后端 `MODULE_SCOPE` 的键）派生，失败时回落 `GET /permissions` 的 `module:*` 目录；
+ *     后端新增模块 ⇒ 界面自动多一行，未登记文案时名称回落权限码/目录标签。
+ *     「实际闸门 + 所属分组」一律来自 `/permissions/modules`（唯一真源）。 */
+const UM_MODULE_META = {
+  "module:contract":      { name:"合同管理",   desc:"供货 / 采购 / 物流 / 匹配 / 往来单位" },
+  "module:library":       { name:"资料库",     desc:"项目资料 / 文档管理 / 标签检索" },
+  "module:commissioning": { name:"调试管理",   desc:"项目台账 / 逐项调试 / 模板 / 统计" },
+  "module:warehouse":     { name:"仓库管理",   desc:"库存台账 / 出入库 / 调拨 / 盘点 / 仓库档案" },
+  "module:material":      { name:"物资主数据", desc:"物料档案 / 套件组成 / 导入导出" }
+};
+
+/** 模块清单（F5-11 单真源）：顺序 = `/permissions/modules` 键序；加载失败时回落 `/permissions` 的
+ *  `module:*` 目录项。返回 [{code, name, desc}] —— 后端新增模块码时界面自动多一项。 */
+function umModList(){
+  const sc = global._moduleScope || {};
+  let codes = Object.keys(sc);
+  if(!codes.length){
+    (_permCatalog||[]).forEach(p=>{
+      const c = String((p && p.code) || "");
+      if(c.indexOf("module:") === 0 && codes.indexOf(c) < 0) codes.push(c);
+    });
+  }
+  return codes.map(c=>{
+    const mt = UM_MODULE_META[c] || {};
+    return { code: c, name: mt.name || permLabel(c) || c, desc: mt.desc || "" };
+  });
+}
 
 global._moduleScope = null;   // {module 码: {gates:[...], groups:[...]}}，懒加载缓存
 global._permBundles = null;   // {modules:{mod:{read,operate,sensitive}}, system:[], sensitive:[]}，懒加载缓存
@@ -785,7 +803,12 @@ async function loadModuleScope(){
   if(global._moduleScope) return global._moduleScope;
   let r = null;
   try{ r = await api("/permissions/modules"); }
-  catch(e){ console.warn("[users] 模块口径加载失败（准入表会退化为无闸门提示）", e); }
+  catch(e){
+    // F5-09：失败**不缓存**空对象（此前存 {} ⇒ 本会话永不重试，准入提示静默缺失）；给可见提示
+    console.warn("[users] 模块口径加载失败（准入表会退化为无闸门提示）", e);
+    if (global.toast) global.toast("权限模块口径加载失败：模块准入提示暂不可用，请稍后重试", false);
+    return null;
+  }
   global._moduleScope = (r && typeof r === "object") ? r : {};
   return global._moduleScope;
 }
@@ -810,7 +833,7 @@ function edBundleHtml(pfx, perms, locked){
   const pb = global._permBundles;
   if(!pb) return "";
   const has = c => (perms||[]).indexOf(c) >= 0;
-  const cards = UM_MODULES.map(m=>{
+  const cards = umModList().map(m=>{
     const b = (pb.modules||{})[m.code] || {read:[],operate:[],sensitive:[]};
     const sens = (b.sensitive||[]).map(c=>`<label class="um-sensrow">
         <input type="checkbox" data-um-sens="${escA(c)}" ${has(c)?"checked":""} ${locked?"disabled":""}
@@ -1021,7 +1044,7 @@ function edL1Html(pfx, perms, locked){
   const has = c => perms.indexOf(c) >= 0;
   const sc = global._moduleScope || {};
   const memo = global._umMemo[pfx] || {};
-  const rows = UM_MODULES.map(m=>{
+  const rows = umModList().map(m=>{
     const gates = (sc[m.code] && sc[m.code].gates) || [];
     let gateOn = 0;
     const chips = gates.map(g=>{
@@ -1085,7 +1108,7 @@ function edL2Html(pfx, perms, locked){
   return `<div class="um-layer"><span class="um-num">2</span><b>模块内权限 —— 进去之后他能做什么</b>
       <span class="fx1"></span><span class="pill" id="${pfx}_l2cnt"></span></div>
     <p class="muted u-fs12 u-lh17 u-mb8">按后端给的 <span class="um-mono">group</span> 分 ${gs.length} 组排成一张表，
-      超了<b>表内滚动</b>（组标题吸顶）。准入那 ${UM_MODULES.length} 行在上半，不在这里重复。</p>
+      超了<b>表内滚动</b>（组标题吸顶）。准入那 ${umModList().length} 行在上半，不在这里重复。</p>
     <div class="um-tblbox"><table><tbody>${body}</tbody></table></div>
     <div class="muted u-fs12 u-mt8">灰底 + 点不动 = 该组所属模块没准入（打开上面那个模块的准入即可勾选，被自动取消的项会原样恢复）。</div>
     <div class="muted u-fs12 u-mt6" id="${pfx}_tip"></div>`;
@@ -1141,8 +1164,9 @@ function edSync(pfx){
   const sc = global._moduleScope || {};
   const box = c => { const el = p.querySelector('[data-um-code="'+c+'"]'); return !!(el && el.checked); };
   const swOn = c => { const el = p.querySelector('[data-um-mod="'+c+'"]'); return !!(el && el.checked); };
+  const mods = umModList();
   let open = 0;
-  UM_MODULES.forEach(m=>{
+  mods.forEach(m=>{
     const on = swOn(m.code);
     if(on) open++;
     const gates = (sc[m.code] && sc[m.code].gates) || [];
@@ -1171,7 +1195,7 @@ function edSync(pfx){
     }
   });
   const l1 = document.getElementById(pfx+"_l1cnt");
-  if(l1) l1.textContent = "已开 " + open + " / " + UM_MODULES.length;
+  if(l1) l1.textContent = "已开 " + open + " / " + mods.length;
 
   // 下半：组计数 + 未准入灰显 + **行级禁用**（规则：模块未准入 ⇒ 其下权限不可勾选）
   let sel = 0, rows = 0;
@@ -1208,7 +1232,7 @@ function edSync(pfx){
   const sb = p.querySelector(".um-tblbox");
   if(tip && sb){
     tip.textContent = sb.scrollHeight > sb.clientHeight + 1
-      ? (UM_MODULES.length + " 个准入开关在上半（不滚动）· 下面这 " + rows + " 项在本区内滚动") : "";
+      ? (mods.length + " 个准入开关在上半（不滚动）· 下面这 " + rows + " 项在本区内滚动") : "";
   }
   edBundleSync(pfx);
   edSyncDirty(pfx);
@@ -1222,7 +1246,7 @@ function edBundleSync(pfx){
   const locked = !!global._edLocked[pfx];
   const box = c => { const el = p.querySelector('[data-um-code="'+c+'"]'); return !!(el && el.checked); };
   const swOn = c => { const el = p.querySelector('[data-um-mod="'+c+'"]'); return !!(el && el.checked); };
-  UM_MODULES.forEach(m=>{
+  umModList().forEach(m=>{
     const card = p.querySelector('[data-um-bundle="'+m.code+'"]');
     if(!card) return;
     const b = (pb.modules||{})[m.code] || {read:[],operate:[],sensitive:[]};
@@ -1569,7 +1593,7 @@ async function upOnTplPick(v){
     const ck = p.querySelector('[data-um-code="'+item.code+'"]');
     if(ck) ck.checked = false;
   });
-  UM_MODULES.forEach(m=>{
+  umModList().forEach(m=>{
     const el = p.querySelector('[data-um-mod="'+m.code+'"]');
     if(el && !el.disabled) el.checked = norm.indexOf(m.code) >= 0;
   });
@@ -1615,7 +1639,7 @@ async function upSave(){
     if(mod && perms.indexOf(mod) < 0){ byMod[mod] = (byMod[mod]||0) + 1; }
   });
   const modNames = Object.keys(byMod).map(m=>{
-    const it = UM_MODULES.filter(x=>x.code===m)[0];
+    const it = umModList().filter(x=>x.code===m)[0];
     return (it?it.name:m) + " " + byMod[m] + " 项";
   });
   if(modNames.length){

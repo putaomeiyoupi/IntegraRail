@@ -25,12 +25,14 @@ from .domain_errors import DomainError, InvalidError, NotFoundError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import asset_service, models, stock_reservation, warehouse_bom
+from . import models, stock_reservation, warehouse_bom
 from .constants import (
     ASSEMBLY_DRAFT, ASSEMBLY_POSTED,
     ASSET_CONSUMED, ASSET_DISASSEMBLED, ASSET_IN_STOCK,
 )
+from . import inventory_actions as inv
 from . import warehouse_movement as wmv
+from .inventory_actions import NewAssets, stock_in, stock_out
 from .numbering_alloc import allocate_no
 
 _ZERO = Decimal("0")
@@ -84,6 +86,28 @@ def _ownership_of(
     if allow_contract and (contract_id is None or sc_id != int(contract_id)):
         raise InvalidError("同合同转换要求所有实物都属于同一份目标供货合同")
     return sc_id, cust_id
+
+
+
+def assign_parent_assets(produced, consumed_assets, qty) -> None:
+    """B3-01：子件按「子件物料分组 + 每组按台轮转」挂父件（不再对总列表连续切片）。
+
+    ``consumed_assets`` 按物料分组依次追加（先物料的全部件，再下一个物料的全部件）；
+    每台成品应拿到每个子件物料组里的连续 `qty_per` 个，而不是把整个列表按台数均分切片。
+    """
+    if not consumed_assets or not produced:
+        return
+    n_int = int(qty) if qty else 0
+    if n_int <= 0:
+        return
+    groups: dict[int, list] = {}
+    for child in consumed_assets:
+        groups.setdefault(int(child.material_id), []).append(child)
+    for idx, a in enumerate(produced):
+        for grp in groups.values():
+            per = len(grp) // n_int
+            for child in grp[idx * per:(idx + 1) * per]:
+                child.parent_asset_id = int(a.id)
 
 
 async def assemble(
@@ -162,22 +186,14 @@ async def assemble(
                     unit_cost=_q6(a.unit_cost), amount=_q2(a.unit_cost),
                 ))
         else:
-            await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(comp_id), None)])
-            bal = await wmv.lock_balance(db, int(warehouse_id), int(comp_id), None)
-            unit = wmv.avg_cost(bal)
-            amount = _q2(Decimal(str(unit)) * need)
-            new_qty = _q4(Decimal(str(bal.qty)) - need)
-            if new_qty < 0:
-                raise InvalidError(f"组件「{mat.name}」库存不足：需 {need:g}，现有 {bal.qty:g}")
-            new_amount = _q2(Decimal(str(bal.amount)) - amount)
-            bal.qty, bal.amount = new_qty, new_amount
-            await wmv.write_move_doc(
-                db, warehouse_id=int(warehouse_id), location_id=None, material_id=int(comp_id),
-                biz_type="out_assemble", qty_delta=-need, amount_delta=-amount,
-                unit_cost=_q6(unit), balance_qty=new_qty, balance_amount=new_amount,
-                user_id=user_id, doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
+            # 数量组件出库：统一出库动作（移动加权平均扣余额 + 写 out_assemble 流水）
+            res = await stock_out(
+                db, warehouse=wh, location_id=None, material_id=int(comp_id), qty=need,
+                biz_type="out_assemble", doc_type="assembly", doc_id=int(order.id),
+                doc_no=order.order_no, user_id=user_id, entry_origin="auto",
                 remark=f"组装 {order.order_no} 耗用",
             )
+            amount, unit = res.amount, res.unit_cost
             db.add(models.AssemblyLine(
                 order_id=order.id, direction="out", material_id=int(comp_id),
                 asset_id=None, qty=need, unit_cost=_q6(unit), amount=amount,
@@ -202,14 +218,17 @@ async def assemble(
         # R-0320：原来直接 .tracking_mode —— 成品物料被删时组装直接 500（真隐患）
         raise NotFoundError(f"成品物料不存在：{product_material_id}")
     serial_product = (pm.tracking_mode or "quantity") == "serial"
-    produced: list[models.InventoryAsset] = []
+    # 产出整机入库：统一入库动作（一物一码逐台建码；数量记账只加数量），同一事务。
+    res_in = await stock_in(
+        db, warehouse=wh, location_id=None, material_id=int(product_material_id), qty=qty,
+        amount=total_cost, unit_cost=_q6(unit_cost_a), biz_type="in_assemble",
+        doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no, user_id=user_id,
+        entry_origin="auto", remark=f"组装 {order.order_no} 产出 {n_int} 台",
+        new_assets=(NewAssets(supply_contract_id=sc_id, customer_id=cust_id)
+                    if serial_product else None),
+    )
+    produced = list(res_in.assets)
     if serial_product:
-        produced = await asset_service.allocate_assets_for_inbound(
-            db, material_id=int(product_material_id), warehouse_id=int(warehouse_id),
-            location_id=None, qty=qty, unit_cost=unit_cost_a,
-            doc_type="assembly", doc_id=int(order.id), doc_item_id=None,
-            supply_contract_id=sc_id, customer_id=cust_id,
-        )
         if not produced:
             raise DomainError("一物一码成品应产出实物码，但未生成——请检查asset_service", 500)
         for a in produced:
@@ -217,31 +236,12 @@ async def assemble(
                 order_id=order.id, direction="in", material_id=int(product_material_id),
                 asset_id=int(a.id), qty=_q4(1), unit_cost=_q6(a.unit_cost), amount=_q2(a.unit_cost),
             ))
-        # 子件指向产出件（按顺序分段：批量组装时第 i 台对应第 i 组零件）
-        if consumed_assets:
-            per_product = len(consumed_assets) // n_int if n_int else 0
-            for idx, a in enumerate(produced):
-                seg = consumed_assets[idx * per_product:(idx + 1) * per_product]
-                for child in seg:
-                    child.parent_asset_id = int(a.id)
+        assign_parent_assets(produced, consumed_assets, qty)  # B3-01
     else:
         db.add(models.AssemblyLine(
             order_id=order.id, direction="in", material_id=int(product_material_id),
             asset_id=None, qty=qty, unit_cost=_q6(unit_cost_a), amount=_q2(total_cost),
         ))
-
-    await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(product_material_id), None)])
-    bal_a = await wmv.lock_balance(db, int(warehouse_id), int(product_material_id), None)
-    na_qty = _q4(Decimal(str(bal_a.qty)) + qty)
-    na_amount = _q2(Decimal(str(bal_a.amount)) + total_cost)
-    bal_a.qty, bal_a.amount = na_qty, na_amount
-    await wmv.write_move_doc(
-        db, warehouse_id=int(warehouse_id), location_id=None, material_id=int(product_material_id),
-        biz_type="in_assemble", qty_delta=qty, amount_delta=total_cost,
-        unit_cost=_q6(unit_cost_a), balance_qty=na_qty, balance_amount=na_amount,
-        user_id=user_id, doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
-        remark=f"组装 {order.order_no} 产出 {n_int} 台",
-    )
 
     order.status = ASSEMBLY_POSTED
     order.total_cost = _q2(total_cost)
@@ -328,9 +328,22 @@ async def disassemble(
         await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(product_material_id), None)])
         bal0 = await wmv.lock_balance(db, int(warehouse_id), int(product_material_id), None)
         a_cost = _q2(wmv.avg_cost(bal0) * qty)
+    # 整机出库（统一出库动作）：一物一码置 disassembled 留痕；数量成品按账面成本扣减
+    deduct = a_cost
+    if not serial_product:
+        await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(product_material_id), None)])
+        bal0 = await wmv.lock_balance(db, int(warehouse_id), int(product_material_id), None)
+        deduct = _q2(min(a_cost, Decimal(str(bal0.amount))))
+    await stock_out(
+        db, warehouse=wh, location_id=None, material_id=int(product_material_id), qty=qty,
+        amount=deduct, biz_type="out_assemble", doc_type="assembly", doc_id=int(order.id),
+        doc_no=order.order_no, user_id=user_id, entry_origin="auto",
+        remark=f"拆解 {order.order_no} 消耗整机 {int(qty)} 台",
+        assets=assets or None,
+        asset_attrs=({"status": ASSET_DISASSEMBLED, "parent_asset_id": None}
+                     if serial_product else None),
+    )
     for a in assets:
-        a.status = ASSET_DISASSEMBLED
-        a.parent_asset_id = None
         db.add(models.AssemblyLine(
             order_id=order.id, direction="out", material_id=int(product_material_id),
             asset_id=int(a.id), qty=_q4(1), unit_cost=_q6(a.unit_cost),
@@ -349,8 +362,6 @@ async def disassemble(
         if serial and need != int(need):
             raise InvalidError(f"组件「{mat.name}」是一物一码，产出数量必须是整数")
 
-        await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(comp_id), None)])
-        bal = await wmv.lock_balance(db, int(warehouse_id), int(comp_id), None)
         # 单价优先级：人工填的 > 当前均价 > 最近入库价 > 0（后者只在前两者都缺时兜底，
         #   并且这种「必须人工填」的情况已在预检里拦过）
         manual = (component_prices or {}).get(int(comp_id))
@@ -365,19 +376,8 @@ async def disassemble(
                 raise InvalidError(f"零件「{mat.name}」没有历史单价（该仓无库存、也从未入库过），" "请先在预检窗口填写单价再拆解")
             unit = price
         amount = _q2(Decimal(str(unit)) * need)
-        new_qty = _q4(Decimal(str(bal.qty)) + need)
-        new_amount = _q2(Decimal(str(bal.amount)) + amount)
-        bal.qty, bal.amount = new_qty, new_amount
-        await wmv.write_move_doc(
-            db, warehouse_id=int(warehouse_id), location_id=None, material_id=int(comp_id),
-            biz_type="in_assemble", qty_delta=need, amount_delta=amount,
-            unit_cost=_q6(unit), balance_qty=new_qty, balance_amount=new_amount,
-            user_id=user_id, doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
-            remark=f"拆解 {order.order_no} 产出零件",
-        )
-
         if serial:
-            # 优先恢复这台整机身上挂着的原子件（保留码与追溯链）
+            # 优先恢复这台整机身上挂着的原子件（保留码与追溯链）；不足部分新建码
             children = (await db.execute(
                 select(models.InventoryAsset).where(
                     models.InventoryAsset.parent_asset_id.in_(ids),
@@ -385,7 +385,7 @@ async def disassemble(
                     models.InventoryAsset.status == ASSET_CONSUMED,
                 ).with_for_update()
             )).scalars().all()
-            restore = children[:int(need)]
+            restore = list(children[:int(need)])
             for ch in restore:
                 old_cost = Decimal(str(ch.unit_cost))
                 new_cost = _q6(unit)
@@ -398,53 +398,37 @@ async def disassemble(
                         source_id=int(order.id), source_no=order.order_no,
                         changed_by=user_id, note="拆解重估：按当前均价入账",
                     ))
-                ch.status = ASSET_IN_STOCK
-                ch.parent_asset_id = None
-                ch.warehouse_id = int(warehouse_id)
-                ch.location_id = None
-                # 拆出来的子件继承整机归属；入库绑定快照同步，避免作废/再移交时回退到旧合同
-                ch.contract_id = sc_id
-                ch.customer_id = cust_id
-                ch.allocated_supply_contract_id = sc_id
-                ch.unit_cost = new_cost   # 按当前均价重估，差额进 cost_diff
+            # 零件入库（统一入库动作）：既有子件回库 + 不足部分建新码，同一流水/同一事务
+            res = await stock_in(
+                db, warehouse=wh, location_id=None, material_id=int(comp_id), qty=need,
+                amount=amount, unit_cost=_q6(unit), biz_type="in_assemble",
+                doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
+                user_id=user_id, entry_origin="auto",
+                remark=f"拆解 {order.order_no} 产出零件",
+                new_assets=NewAssets(supply_contract_id=sc_id, customer_id=cust_id),
+                assets=restore,
+                asset_attrs={"status": ASSET_IN_STOCK, "parent_asset_id": None,
+                             "contract_id": sc_id, "customer_id": cust_id,
+                             "allocated_supply_contract_id": sc_id,
+                             "unit_cost": Decimal(str(unit))},
+            )
+            for a in res.assets:
                 db.add(models.AssemblyLine(
                     order_id=order.id, direction="in", material_id=int(comp_id),
-                    asset_id=int(ch.id), qty=_q4(1), unit_cost=_q6(unit), amount=_q2(unit),
+                    asset_id=int(a.id), qty=_q4(1), unit_cost=_q6(unit), amount=_q2(unit),
                 ))
-            remain = int(need) - len(restore)
-            if remain > 0:
-                created = await asset_service.allocate_assets_for_inbound(
-                    db, material_id=int(comp_id), warehouse_id=int(warehouse_id),
-                    location_id=None, qty=Decimal(remain), unit_cost=Decimal(str(unit)),
-                    doc_type="assembly", doc_id=int(order.id), doc_item_id=None,
-                    supply_contract_id=sc_id, customer_id=cust_id,
-                )
-                for c in created:
-                    db.add(models.AssemblyLine(
-                        order_id=order.id, direction="in", material_id=int(comp_id),
-                        asset_id=int(c.id), qty=_q4(1), unit_cost=_q6(unit), amount=_q2(unit),
-                    ))
         else:
+            await stock_in(
+                db, warehouse=wh, location_id=None, material_id=int(comp_id), qty=need,
+                amount=amount, unit_cost=_q6(unit), biz_type="in_assemble",
+                doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
+                user_id=user_id, entry_origin="auto", remark=f"拆解 {order.order_no} 产出零件",
+            )
             db.add(models.AssemblyLine(
                 order_id=order.id, direction="in", material_id=int(comp_id),
                 asset_id=None, qty=need, unit_cost=_q6(unit), amount=amount,
             ))
         comp_cost_total += amount
-
-    # 整机库存减少（按资产实际成本扣）
-    await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(product_material_id), None)])
-    bal_a = await wmv.lock_balance(db, int(warehouse_id), int(product_material_id), None)
-    deduct = _q2(min(Decimal(str(a_cost)), Decimal(str(bal_a.amount))))
-    na_qty = _q4(Decimal(str(bal_a.qty)) - qty)
-    na_amount = _q2(Decimal(str(bal_a.amount)) - deduct)
-    bal_a.qty, bal_a.amount = na_qty, na_amount
-    await wmv.write_move_doc(
-        db, warehouse_id=int(warehouse_id), location_id=None, material_id=int(product_material_id),
-        biz_type="out_assemble", qty_delta=-qty, amount_delta=-deduct,
-        unit_cost=_q6(deduct / qty if qty else _ZERO), balance_qty=na_qty, balance_amount=na_amount,
-        user_id=user_id, doc_type="assembly", doc_id=int(order.id), doc_no=order.order_no,
-        remark=f"拆解 {order.order_no} 消耗整机 {int(qty)} 台",
-    )
 
     order.status = ASSEMBLY_POSTED
     order.total_cost = _q2(a_cost)
@@ -466,9 +450,16 @@ async def _component_unit_cost(
     否则成本凭空消失；回退到该物料在本仓最近一笔入库单价，仍取不到才返回 None，
     交给人工填价（用户 2026-12-03 定调）。
     """
-    await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(material_id), None)])
-    bal = await wmv.lock_balance(db, int(warehouse_id), int(material_id), None)
-    unit = wmv.avg_cost(bal)
+    mat = await db.get(models.Material, int(material_id))
+    serial = mat is not None and (mat.tracking_mode or "quantity") == "serial"
+    if serial:
+        # 一物一码真源是资产台账（B5-24）：均价 = 在仓件 Σ成本 / 件数
+        snap_q, snap_a = await inv.asset_stock_snapshot(db, int(warehouse_id), int(material_id))
+        unit = (snap_a / snap_q) if snap_q else _ZERO
+    else:
+        await wmv.ensure_balance_rows(db, int(warehouse_id), [(int(material_id), None)])
+        bal = await wmv.lock_balance(db, int(warehouse_id), int(material_id), None)
+        unit = wmv.avg_cost(bal)
     if unit != 0:
         return Decimal(str(unit)), "avg"
     last_cost = await db.scalar(

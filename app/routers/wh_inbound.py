@@ -9,20 +9,14 @@ from .. import models, schemas
 from ..constants import DOC_DRAFT, DOC_POSTED, DOC_VOID
 from ..database import get_db
 from sqlalchemy import delete as sa_delete
-from .. import asset_service
 from .. import warehouse_links as links
 from ..helpers import paginate
-from ..warehouse_movement import apply_in as _apply_in
 from decimal import Decimal
 from sqlalchemy.exc import IntegrityError
 from ..numbering_alloc import allocate_no
 from ..deps import get_current_user
 from ..money import _d
-from ..warehouse_movement import (
-    set_balance as _set_balance,
-    apply_in as _apply_in,
-    lock_balances_sorted as _lock_balances_sorted,
-)
+from ..inventory_actions import NewAssets, lock_balances_sorted as _lock_balances_sorted, stock_in
 
 from .warehouse import (
     _assert_doc_follows_source,
@@ -30,9 +24,9 @@ from .warehouse import (
     _ZERO, _assert_location_scope, _assert_materials,
  _assert_non_empty, _assert_self_warehouse, _ensure_balance_rows,
     _get_inbound, _get_warehouse,
-    _lock_balance, _material_map, _name_map, _now,
+    _material_map, _name_map, _now,
     _q2, _q4, _q6, _recalc_totals,
-    _write_move, escape_like,
+    escape_like,
 )
 
 router = APIRouter()
@@ -301,30 +295,19 @@ async def post_inbound(oid: int, db: AsyncSession = Depends(get_db),
         db, [(order.warehouse_id, int(i.material_id), i.location_id) for i in items]
     )
     for it in items:
-        bal = await _lock_balance(db, order.warehouse_id, it.material_id, it.location_id)
-        qty = _q4(it.qty)
-        amount = _q2(it.amount)
-        new_qty, new_amount = _apply_in(bal, qty, amount)
-        _set_balance(bal, new_qty, new_amount)
-        await _write_move(
-            db, warehouse_id=order.warehouse_id, location_id=it.location_id, material_id=it.material_id,
+        # B5-24 方案 C′：入库走统一动作（数量物料改余额+流水；一物一码建码入台账+事件流水）
+        await stock_in(
+            db, warehouse=wh, location_id=it.location_id, material_id=int(it.material_id),
+            qty=_q4(it.qty), amount=_q2(it.amount), unit_cost=_q6(it.unit_price),
             biz_type={
                 "purchase_in": "in_purchase", "return_in": "in_return", "other_in": "in_other",
             }.get(order.biz_type, "in_other"),
-            qty_delta=qty, amount_delta=amount, unit_cost=_q6(it.unit_price),
-            balance_qty=new_qty, balance_amount=new_amount,
-            user_id=user.id, doc_type="inbound", doc_id=order.id, doc_no=order.order_no,
-            doc_item_id=it.id, source_type=order.source_type, source_id=order.source_id,
-            source_no=order.source_no,
-            remark=f"入库单 {order.order_no} 过账",
+            doc_type="inbound", doc_id=order.id, doc_no=order.order_no, doc_item_id=it.id,
+            user_id=user.id, source_type=order.source_type, source_id=order.source_id,
+            source_no=order.source_no, remark=f"入库单 {order.order_no} 过账",
+            # 仅自有仓建码（外部仓是台账，不建实物资产；一物一码外部仓入库仅为事件）
+            new_assets=NewAssets() if wh.owner_type == models.OWNER_SELF else None,
         )
-        # R-0291 P2：手工入库建码（仅自有仓；外部仓是台账，不建实物资产）
-        if wh.owner_type == models.OWNER_SELF:
-            await asset_service.allocate_assets_for_inbound(
-                db, material_id=it.material_id, warehouse_id=order.warehouse_id,
-                location_id=it.location_id, qty=qty, unit_cost=_q6(it.unit_price),
-                doc_type="inbound", doc_id=order.id, doc_item_id=it.id,
-            )
 
     order.status = DOC_POSTED
     order.posted_by = user.id

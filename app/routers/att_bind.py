@@ -36,7 +36,8 @@ async def _bind_targets_acl(
     """
     # 源：读权限（无权即 403，不做静默跳过 —— 用户是显式指定这个文件的）
     await _ensure_attachment_access(
-        request, current_user, db, src.owner_type, src.owner_id, need_write=False
+        request, current_user, db, src.owner_type, src.owner_id, need_write=False,
+        attachment=src,
     )
     acl_memo: dict = {}
     for _t in targets:
@@ -177,7 +178,8 @@ async def list_attachment_pool(
     for r in by_key.values():
         try:
             await _ensure_attachment_access(
-                request, current_user, db, owner_type, r.owner_id, need_write=False, memo=memo
+                request, current_user, db, owner_type, r.owner_id, need_write=False, memo=memo,
+                attachment=r,
             )
         except HTTPException:
             continue  # 无权的设备其指南不进池（静默剔除，不报错）

@@ -302,11 +302,12 @@ async def adjust_supply_items_batch(
         )
     )).scalars().all()
     mats = {m.id: m for m in (await db.execute(select(models.Material))).scalars().all()}
-    code_map = {}
+    # B4-11：值改为列表（同合同允许同物资多分类明细 ⇒ 同一编码可对应多条，命中 >1 报 ambiguous）
+    code_map: dict = {}
     for it in items:
         m = mats.get(it.material_id)
         if m and m.code:
-            code_map[m.code.strip().lower()] = it
+            code_map.setdefault(m.code.strip().lower(), []).append(it)
 
     recs: list = []
     total = 0
@@ -326,11 +327,16 @@ async def adjust_supply_items_batch(
             rec["reason"] = "缺少物资编码"
         else:
             # R-0320：`it` 在上面的循环里是明细对象，这里复用它接 Optional 会冲突
-            _hit = code_map.get(code.strip().lower())
-            if _hit is None:
+            _hits = code_map.get(code.strip().lower()) or []
+            if not _hits:
                 rec["kind"] = "not_found"
                 rec["reason"] = "该物资编码不在本合同明细中"
+            elif len(_hits) > 1:
+                rec["kind"] = "ambiguous"
+                rec["reason"] = (f"物资编码「{code}」在本合同匹配到 {len(_hits)} 条明细"
+                                 f"（同物资多分类），无法确定是哪一条")
             else:
+                _hit = _hits[0]
                 rec["old_qty"] = _hit.planned_qty
                 if adj_raw is None:
                     rec["kind"] = "no_change"
@@ -372,9 +378,10 @@ async def adjust_supply_items_batch(
     missing_code = sum(1 for r in recs if r["kind"] == "missing_code")
     bad_value = sum(1 for r in recs if r["kind"] == "bad_value")
     below_child = sum(1 for r in recs if r["kind"] == "below_child")
+    ambiguous = sum(1 for r in recs if r["kind"] == "ambiguous")
 
     # 任一异常 -> 不改动任何行，返回报告
-    if not_found or missing_code or bad_value or below_child:
+    if not_found or missing_code or bad_value or below_child or ambiguous:
         log = [schemas.SupplyQtyAdjustImportLogItem(
             row=r["ri"], material_code=r["code"] or None, name=r["name"], spec=r["spec"],
             old_qty=r["old_qty"],
@@ -385,7 +392,7 @@ async def adjust_supply_items_batch(
             adjusted=False, total=total,
             matched=sum(1 for r in recs if r["item"] is not None),
             not_found=not_found, missing_code=missing_code, bad_value=bad_value,
-            below_child=below_child,
+            below_child=below_child, ambiguous=ambiguous,
             no_change=sum(1 for r in recs if r["kind"] == "no_change"),
             adjusted_count=0, log=log,
         )

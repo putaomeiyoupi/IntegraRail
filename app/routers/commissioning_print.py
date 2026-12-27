@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
-from datetime import datetime
 from typing import Literal, cast, Dict, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -22,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import models, schemas
 from ..constants import COMMISSIONING_PASSED
+from ..commissioning_reopen_baseline import latest_items, reopen_baselines, report_records
 from ..commissioning_perm import ACCESS_READ, build_project_acl_from_db
 from ..commissioning_device_fields import bound_fields_map
 from ..database import get_db
@@ -240,10 +240,11 @@ async def print_options(
         if d.category_id is not None:
             cat_dev_cnt[d.category_id] = cat_dev_cnt.get(d.category_id, 0) + 1
     cat_tpl_rows: List[models.CommissioningTemplate] = []
-    if cat_ids:
+    all_cat_ids = [c.id for c in cats]   # B5-17：按**可见分类**挂模板（不是「恰好有设备」的分类）
+    if all_cat_ids:
         cat_tpl_rows = list((await db.execute(
             select(models.CommissioningTemplate)
-            .where(models.CommissioningTemplate.category_id.in_(cat_ids))
+            .where(models.CommissioningTemplate.category_id.in_(all_cat_ids))
             .order_by(models.CommissioningTemplate.category_id, models.CommissioningTemplate.name)
         )).scalars().all())
     cat_tpl_cnt: Dict[int, int] = {}
@@ -470,6 +471,7 @@ async def print_payload(
     for st in stages:
         stage_ids_by_proj[st.project_id].append(st.id)
 
+    reopen_baseline = await reopen_baselines(db, dev_ids, stage_ids)   # B5-16
     # 项目根名：页头项目名取**段/设备所在项目**，不取当前选中项目（§7.6 要点 10 / T33）
     proj_names: Dict[int, str] = {}
     root_ids = set(proj_of_dev.values())
@@ -701,15 +703,13 @@ async def print_payload(
                 not_done.append(schemas.PrintNotDoneOut(reason="no_items", **base))
                 continue
 
+            rs_report = report_records(rs, reopen_baseline.get((dev.id, sid)))  # B5-16
             # 🔴 2026-10-20（`R-0208`）：**逐项取「最新一条」**，不再取「最后一次 passed」。
             #   旧写法（`ri.result == "passed"` 才收）会把「早期通过、最新又失败」的项
             #   **洗回通过** —— 与新口径「以最新一轮为准」直接冲突。
             #   ⚠️ 判定必须与阶段结论**同一把尺子**：下列 `latest` 的构造与
             #   `commissioning._compute_stage_status_cumulative` 同口径（record id 倒序取首次出现）。
-            latest: Dict[int, Tuple[models.CommissioningRecord, models.CommissioningRecordItem]] = {}
-            for r in reversed(rs):        # rs 已按时间升序 ⇒ 倒序遍历，首次命中即最新
-                for ri in rec_items.get(r.id, []):
-                    latest.setdefault(ri.item_no, (r, ri))
+            latest = latest_items(rs_report, rec_items)
 
             failed = [ri.item_name for _, ri in latest.values() if ri.result != COMMISSIONING_PASSED]
             if failed:
@@ -761,8 +761,8 @@ async def print_payload(
                 # ⚠️ `performed_by` 可空（历史数据）⇒ 先判空再查 dict（`dict.get(None)` 与显式 None
                 #   语义等价，此处只是让类型收敛，供 mypy 门禁；行为不变）
                 performer_name=(
-                    (uname.get(rs[-1].performed_by) if rs[-1].performed_by is not None else None)
-                    or rs[-1].performer_name or None
+                    (uname.get(rs_report[-1].performed_by) if rs_report[-1].performed_by is not None else None)
+                    or rs_report[-1].performer_name or None
                 ),
                 ok=True, missing_count=0, items=picked,
                 **seg_fields,   # §7.6 要点 3：实物码 / 物料 / 序列号 / 段号与起止时间

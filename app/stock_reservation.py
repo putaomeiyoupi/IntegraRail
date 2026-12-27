@@ -53,8 +53,21 @@ async def reserved_qty(
 
 
 async def available_qty(
-    db: AsyncSession, material_id: int, warehouse_id: int,
+    db: AsyncSession, material_id: int, warehouse_id: int, *, lock: bool = False,
 ) -> Decimal:
+    """可用量 = 余额 − 有效预留。
+
+    ``lock=True``（B6-01）：先对 `(warehouse_id, material_id, location_id IS NULL)` 余额行
+    `SELECT … FOR UPDATE` 串行化同仓同物料的并发到货（此前锁的是供货下单行，跨合同并发会超预留）。
+    """
+    if lock:
+        await db.execute(
+            select(models.StockBalance.id).where(
+                models.StockBalance.warehouse_id == int(warehouse_id),
+                models.StockBalance.material_id == int(material_id),
+                models.StockBalance.location_id.is_(None),
+            ).with_for_update()
+        )
     return _q(await balance_qty(db, material_id, warehouse_id) - await reserved_qty(db, material_id, warehouse_id))
 
 

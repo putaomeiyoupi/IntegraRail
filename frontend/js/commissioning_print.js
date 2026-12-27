@@ -203,11 +203,13 @@
           stage_ids: [...S.stageSel],
           include_void: S.includeVoid,
         };
-      S.payload = await api('/commissioning/print/payload', {
+      // F3-02：先校验序号再落 S.payload（此前先赋值 → 旧响应晚到会覆盖新请求的载荷）
+      const p = await api('/commissioning/print/payload', {
         method: 'POST',
         body: JSON.stringify(body),
       });
       if (seq !== _reqSeq) return;           // 已被更新的请求取代
+      S.payload = p;
       S.warnings = (S.payload && S.payload.warnings) || [];
     } catch (e) {
       if (seq !== _reqSeq) return;
@@ -224,12 +226,17 @@
     if (!main) return;
     main.innerHTML = shellHtml();
     if (!S.loaded) {
-      main.querySelector('.cp-main').innerHTML = '<div class="cp-empty">正在加载打印数据…</div>';
+      const placeholder = main.querySelector('.cp-main');
+      placeholder.innerHTML = '<div class="cp-empty">正在加载打印数据…</div>';
       loadOptions()
-        .then(() => { main.innerHTML = shellHtml(); paint(); reloadPayload(); })
+        .then(() => {
+          // F3-03：首载竞态 —— 加载期间已切走（页签被重绘 ⇒ 占位节点脱离）则不得回写 shell
+          if (!placeholder.isConnected || !main.contains(placeholder)) return;
+          main.innerHTML = shellHtml(); paint(); reloadPayload();
+        })
         .catch(e => {
-          const box = main.querySelector('.cp-main');
-          if (box) box.innerHTML = '<div class="cp-empty">加载失败：' + esc((e && e.message) || e) + '</div>';
+          if (!placeholder.isConnected || !main.contains(placeholder)) return;
+          placeholder.innerHTML = '<div class="cp-empty">加载失败：' + esc((e && e.message) || e) + '</div>';
         });
       return;
     }
@@ -832,11 +839,11 @@
         '本阶段纳入 ' + (o.total || o.rows.length) + ' 项调试内容，均已取得通过记录，实测数据满足设计要求。' +
         '<br>结论：<b>合 格</b></div></div>'
       : '';
-    const qr = qrBox('', qrText(o.docNo, d, o.stageName, '|' + dayOf(new Date().toISOString())));
+    const qr = qrBox('', qrText(o.docNo, d, o.stageName, '|' + dayOf(global.todayStr())));
     return '<div class="cp-page"><div class="cp-body">' +
       '<div class="cp-cl-head"><div class="cp-cl-logo"><div class="cp-cl-mark">R</div>' +
         '<div class="cp-cl-co"><b>设备调试</b><span>COMMISSIONING</span></div></div>' +
-        '<div class="cp-cl-doc">文档编号 <b>' + esc(o.docNo) + '</b><br>打印日期 <b>' + dayOf(new Date().toISOString()) + '</b>' +
+        '<div class="cp-cl-doc">文档编号 <b>' + esc(o.docNo) + '</b><br>打印日期 <b>' + dayOf(global.todayStr()) + '</b>' +
           qr + '</div></div>' +
       '<div class="cp-title">' + title + '</div>' +
       '<div class="cp-sub">' + (o.kind === 'record' ? 'COMMISSIONING RECORD' : 'COMMISSIONING REPORT') + '</div>' +
@@ -867,7 +874,7 @@
         (o.round.result === 'passed' ? '✓ 通过' : '✗ 未通过') + '</b></div>' : '';
     return '<div class="cp-page"><div class="cp-mn">' +
       '<div class="cp-mntop"><div class="co"><b>设备调试</b>COMMISSIONING</div>' +
-        '<div class="no">文档编号 <b>' + esc(o.docNo) + '</b><br>打印日期 <b>' + dayOf(new Date().toISOString()) + '</b></div></div>' +
+        '<div class="no">文档编号 <b>' + esc(o.docNo) + '</b><br>打印日期 <b>' + dayOf(global.todayStr()) + '</b></div></div>' +
       '<div class="cp-mntitle">调试<b>' + (o.kind === 'record' ? '记录' : '报告') + '</b></div>' +
       '<div class="cp-mnsub">' + esc(hasField('project') ? (o.projectName || '') : '') + '</div>' +
       '<div class="cp-mnmeta">' + meta.map(m =>
@@ -908,7 +915,7 @@
     return '<div class="cp-page land cp-wd">' +
       '<div class="cp-wd-h"><div class="l"><b>' + title + '</b><span>COMMISSIONING ' +
         (o.kind === 'record' ? 'RECORD' : 'REPORT') + '</span></div>' +
-        '<div class="r">' + esc(o.docNo) + '<br>' + dayOf(new Date().toISOString()) +
+        '<div class="r">' + esc(o.docNo) + '<br>' + dayOf(global.todayStr()) +
         qrBox('sm', qrText(o.docNo, d, o.stageName)) + '</div></div>' +
       (hasField('project') && o.projectName ? '<div class="cp-wd-proj">项目名称：<b>' + esc(o.projectName) + '</b></div>' : '') +
       '<div class="cp-wd-strip">' + strip.map(x =>
@@ -935,7 +942,7 @@
         '<span>调试阶段</span><b>' + esc(o.stageNames) + '</b>' +
         '<span>设备数量</span><b>' + o.devCount + ' 台' +
           (o.pending ? '（另 ' + o.pending + ' 台未完成）' : '') + '</b>' +
-        '<span>编制日期</span><b>' + dayOf(new Date().toISOString()) + '</b>' +
+        '<span>编制日期</span><b>' + dayOf(global.todayStr()) + '</b>' +
         (extrasOn().length ? extrasOn().map(e => '<span>' + esc(e.label) + '</span><b>' + esc(e.value) + '</b>').join('') : '') +
       '</div><div class="seal">（盖章处）</div></div>' +
       '</div></div></div>';
@@ -1218,7 +1225,7 @@
     const stack = document.getElementById('cp_stack');
     if (!stack) return;
     renderWarnings(S.payload);
-    if (!S.devSel.size || !S.stageSel.size) {
+    if (!segMode() && (!S.devSel.size || !S.stageSel.size)) {   // F3-01：段模式豁免（与 reloadPayload 同判据）
       stack.innerHTML = '<div class="cp-empty">请至少选择 1 台设备与 1 个调试阶段。</div>';
       S.lastHtml = '';
       applyZoom();
@@ -1458,6 +1465,27 @@
   }
   function zoomIn() { S.zoom = Math.min(1.4, +(S.zoom + 0.06).toFixed(2)); applyZoom(); }
   function zoomOut() { S.zoom = Math.max(0.5, +(S.zoom - 0.06).toFixed(2)); applyZoom(); }
+
+  // F3-05：登出复位（auth.logout 调用）—— S 含跨账号数据（所选设备/阶段、签署单位名、补充信息、预览载荷）。
+  global.CPrintReset = function () {
+    _reqSeq += 1;                    // 作废在飞取数
+    if (_reloadTimer) { clearTimeout(_reloadTimer); _reloadTimer = 0; }
+    S.loaded = false;
+    S.nodes = []; S.devices = []; S.stages = []; S.templates = [];
+    S.cats = []; S.catTpls = [];
+    S.nodeId = null; S.catId = null; S.catTplId = null;
+    S.devSel = new Set(); S.stageSel = new Set();
+    S.mode = 'report'; S.merge = 'single'; S.lastMerge = 'single'; S.tpl = 'classic';
+    S.fields = new Set(['project', 'location', 'performer', 'sign', 'qr', 'page', 'segment']);
+    S.scope = 'current'; S.segSel = new Set();
+    S.includeVoid = false; S.stageInit = false;
+    S.warnings = [];
+    S.signs = [{ kind: '建设单位', name: '' }, { kind: '监理单位', name: '' }, { kind: '施工单位', name: '' }];
+    S.extras = []; S.payload = null; S.lastHtml = '';
+    S.zoom = 0.82; S.busy = false;
+    S.treeOpen = new Set(); S.treeFold = new Set();
+    S.catTreeOpen = new Set(); S.catTplOpen = new Set();
+  };
 
   global.CPrint = {
     render,

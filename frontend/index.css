@@ -13,6 +13,9 @@
      简写会波及同族的长写（如 .u-para 的 margin 会盖掉 .err 的 margin-top），一旦提到后层就变成
      「无条件压过」，属于**静默的行为变更**。分桶前后已用级联冲突守卫（test_frontend_cascade_conflicts）
      核对：命中数必须仍是 0（历史豁免 3 条）。
+   ⚠️ 2026-12-27（OCR-F0-06）：utilities 层里原先混入的 12 条多声明/简写类（.u-hint/.u-prewrap/
+      .u-row* / .save-bar / .u-col-gap / .u-info-col / .u-tags-wrap / .u-sub-note）已迁回 components 末尾；
+      改动本层前先核对「只收单属性类」这条契约。
 
    🔴 新写样式的纪律（违反会静默改行为，且从源码上看不出来）：
      1. 组件样式写进 components；元素级重置写进 base；
@@ -48,7 +51,6 @@
     --chip-ink:#4338ca; --chip-line:#c7d2fe;                        /* 分类树「设备数」旗标 / pill */
     --warn-bg-2:#fff7ed; --warn-ink-2:#9a3412;
     --warn-line:#fed7aa; --warn-line-2:#fdba74;                     /* 橙色提示块 /「模板数」旗标 / 锁定提示 */
-    --info-bg:#dbeafe; --info-ink:#1e40af;                          /* tag-info */
     --ok-bg:#dcfce7; --ok-bg-2:#f0fdf4; --ok-d:#15803d; --ok-line:#bbf7d0;   /* 成功态：底 / 浅底 / 深字 / 边框 */
     --bad-bg-2:#fef2f2; --bad-line:#fecaca; --bad-ink:#991b1b;      /* 失败态：浅底 / 边框 / 深字 */
     --hl-bg:#fde68a; --hl-ink:#78350f;                              /* 搜索命中高亮 */
@@ -86,10 +88,11 @@
        阴影/遮罩同理：深色下 `rgba(15,23,42,…)` 完全看不见，值必须换一档（见下方 dark 块）。 */
     --on-accent:#fff;
     --paper:#fff;
-    /* 品牌色的**文字档**：浅色沿用 `--brand-d`（同值，零视觉变化）；深色必须换成更亮的一档。
+    /* 品牌色的**文字档**：浅色沿用 `--brand-d`（同值，零视觉变化）；深色换成更亮的一档（#58a6ff）。
        动机（2026-10-22 实测）：`.nt-banner` = `--brand-d`(#1f6feb) on `--chip`(#1f2d3d)，
-       深色下对比度仅 ≈2.4:1 —— 截图里几乎读不出来。`--brand-d` 本身不能直接改亮：
-       打印设计器 `.cp-tnode.on` 落在**恒白纸面**上，必须保持深蓝。 */
+       深色下对比度仅 ≈2.4:1 —— 截图里几乎读不出来。`--brand-d` 不能直接改亮（实心/边框仍用它）。
+       ⚠️ 2026-12-27（F0-05）订正：旧注释称「`.cp-tnode.on` 落在恒白纸面」**不实** —— 它在 `.cp-side`
+       （--panel 底）上，现改用 --brand-ink；打印纸面（`.cp-page` 等）走 --paper / 硬编码纸面色，不读此变量。 */
     --brand-ink:#1d4ed8;
     --header-bg:linear-gradient(90deg,var(--brand),var(--brand-d));
     --shadow-1:0 1px 3px rgba(0,0,0,.04);                 /* .card */
@@ -131,7 +134,6 @@
     --bad-2:#ff7b72; --bad-bg:#43181c; --bad-bg-2:#2d1214; --bad-line:#6b2b2b; --bad-ink:#ffa198;
     --warn-bg:#432f13; --warn-ink:#e3b341; --warn-2:#ffa657;
     --warn-bg-2:#2b1d10; --warn-ink-2:#ffa657; --warn-line:#5c3b1a; --warn-line-2:#7a4a1d;
-    --info-bg:#12283f; --info-ink:#79c0ff;
     --ok-bg:#123a24; --ok-bg-2:#0b2417; --ok-d:#56d364; --ok-line:#1c4429;
     --chip-ink:#a5b4fc; --chip-line:#2a3c52;
     --hl-bg:#4a3a10; --hl-ink:#f0d98c;
@@ -158,13 +160,8 @@
     --mask-soft:rgba(1,4,9,.60);
     --ring-brand:rgba(47,129,247,.28);
   }
-  /* 深色下标题栏不再是蓝底 ⇒ 补一条与正文区同色的分界线 */
-  [data-theme="dark"] header{border-bottom:1px solid var(--line)}
-  /* `.lb-bbox-row` 的悬停/选中原本是 `--panel`（= 抽屉底），深色下同色 ⇒ 无反馈，改次面 */
-  [data-theme="dark"] .lb-bbox-row:hover,
-  [data-theme="dark"] .lb-bbox-row.on{background:var(--surface-2)}
-  html{scrollbar-width:none;-ms-overflow-style:none}
-  html::-webkit-scrollbar{width:0;height:0}
+  /* F0-04（2026-12-27）：原在此层的 `header` 深色边线 / `.lb-bbox-row` 深色覆盖 / `html` 滚动条规则
+     已分别迁至 base 与 components —— tokens 层按契约只放自定义属性。 */
 }
 
 @layer base {
@@ -190,6 +187,11 @@
     display:flex;align-items:center;justify-content:space-between;gap:14px;
     position:sticky;top:0;z-index:20}
   header h1{font-size:17px;margin:0;font-weight:600}
+  /* F0-04：深色下标题栏不再是蓝底 ⇒ 补一条与正文区同色的分界线（原在 tokens 被分层压过） */
+  [data-theme="dark"] header{border-bottom:1px solid var(--line)}
+  /* 全站隐藏滚动条（原在 tokens 层）。 */
+  html{scrollbar-width:none;-ms-overflow-style:none}
+  html::-webkit-scrollbar{width:0;height:0}
   table{width:100%;border-collapse:collapse;font-size:var(--fs-base)}
   th,td{padding:10px 12px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
   th{color:var(--muted);font-weight:600;background:var(--surface-3);white-space:nowrap}
@@ -290,8 +292,10 @@
   button.ghost:disabled{opacity:.45;cursor:not-allowed;background:var(--surface-2);color:var(--muted);border-color:var(--line)}
   .libtag-lockhint{font-size:var(--fs-sm);color:var(--warn);margin-top:6px;line-height:1.5}
   /* 大树支持（标签管理/权限管理共用）：树搜索框 + 命中高亮 */
+  /* F0-02（2026-12-27）：原在此写 `outline:none` 会以 components 层压过 base 层统一 :focus-visible 焦点环 ⇒
+     已删；改由 base 层 `:focus-visible{outline:2px solid var(--brand)}` 生效，自绘边框变色保留作增强。 */
   .libtag-q{width:200px;padding:5px 10px;font-size:var(--fs-sm);border:1px solid var(--line);border-radius:var(--r-md);
-    background:var(--panel);color:var(--ink);outline:none;transition:border-color .15s}
+    background:var(--panel);color:var(--ink);transition:border-color .15s}
   .libtag-q:focus{border-color:var(--brand)}
   .libtag-q::-webkit-search-cancel-button{cursor:pointer}
   .libtag-hl{background:var(--hl-bg);color:var(--hl-ink);border-radius:2px;padding:0 1px}
@@ -457,6 +461,8 @@
     #printModal .box.box-print{max-width:none;margin:0;padding:0;border:0;border-radius:0;box-shadow:none;background:none}
     #printArea{position:static;width:auto}
     #printArea,#printArea *{visibility:visible}
+    /* F0-01：强制输出背景色（浏览器默认「背景图形」关闭时，深色表头/结论条/斑马纹仍按预览打印） */
+    #printArea,#printArea *{-webkit-print-color-adjust:exact;print-color-adjust:exact}
     /* 每页容器 = **实体 A4**（210×297mm）：框位置存的是百分比 ⇒ 自动落到毫米坐标，与 1:1 底图对齐。
        自动分页套打（R-0172）：每页后**强制分页**，最后一页不强制（否则多送一张空白页）。 */
     #printArea .ov-page{width:210mm;height:297mm;aspect-ratio:auto;max-width:none;margin:0;border:none;box-shadow:none;
@@ -495,9 +501,8 @@
   .pf-pick-q{margin:0 0 6px}
   .pf-pick-body{height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;padding:2px 6px}
   /* 预览翻页条（R-0172 自动分页）：**恒占位**的稳定行（K=1 时按钮 disabled，行本身不塌陷）——
-     按使用者要求用「左右翻页」而不是横/竖向滚动条。 */
+     按使用者要求用「左右翻页」而不是横/竖向滚动条。内部 button 的禁用态由 button.ghost:disabled 负责。 */
   .pf-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:8px}
-  .pf-pager:disabled{opacity:.5}
   .pf-ri{display:flex;align-items:flex-start;gap:8px;padding:4px;border-bottom:1px solid var(--line-hint);cursor:pointer;margin:0}
   .pf-ri:last-child{border-bottom:none}
   .pf-ri.on{background:var(--chip)}
@@ -700,8 +705,6 @@ body.ro-contract [data-write]{display:none!important}
   .chip{display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:var(--r-pill);font-size:var(--fs-sm);background:var(--chip);color:var(--brand);margin:2px 4px 2px 0;vertical-align:middle}
   .chip .x{border:0;background:transparent;color:var(--brand);cursor:pointer;font-size:var(--fs-md);line-height:1;padding:0}
   /* 用户与权限：权限矩阵 / 只读权限卡片 */
-  .perm-block{border-top:1px dashed var(--line);padding-top:14px;margin-top:14px}
-  .perm-block:first-child{border-top:0;padding-top:4px;margin-top:4px}
   .perm-head{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
   .perm-group{margin-top:10px;padding-left:10px;border-left:3px solid var(--chip)}
   .perm-group-title{font-size:var(--fs-sm);color:var(--muted);font-weight:600;margin-bottom:6px}
@@ -733,11 +736,6 @@ body.ro-contract [data-write]{display:none!important}
   /* 供需匹配来源标签 */
   .tag{display:inline-block;padding:1px 7px;border-radius:9px;font-size:var(--fs-xs);line-height:1.6;white-space:nowrap}
   .tag-auto{background:var(--warn-bg);color:var(--warn-ink)}
-  .tag-info{background:var(--info-bg);color:var(--info-ink)}
-  .tag-muted{background:var(--fill);color:var(--muted)}
-  .tag-locked{background:var(--bad-bg);color:var(--bad-ink)}
-  /* 新建匹配 3 列布局（母项：1 供货 + N 采购） */
-  .match-row{display:grid;grid-template-columns:1fr 2fr 1fr;gap:8px;align-items:center;margin-bottom:6px}
 .w100 {width:100%}
 .wsnp {white-space:nowrap}
 .fx1 {flex:1}
@@ -749,10 +747,6 @@ body.ro-contract [data-write]{display:none!important}
 .mv6h {margin:6px 0}
 .fw600 {font-weight:600}
 
-
-/* ===== 
-
-/* ===== 
 
 /* ===== 样式收口（2026-09-06）：library_* 模块静态内联 style 抽取，值原样迁移，勿改 ===== */
 .lb-meta-edit{margin-bottom:8px}
@@ -774,6 +768,10 @@ body.ro-contract [data-write]{display:none!important}
 .lb-bbox-row{cursor:pointer;padding:2px 6px;border-radius:var(--r-sm);line-height:1.5}
 .lb-bbox-row:hover{background:var(--panel)}
 .lb-bbox-row.on{background:var(--panel);font-weight:500}
+  /* F0-04：`.lb-bbox-row` 的悬停/选中在深色下原本与抽屉底同色（--panel）⇒ 无反馈；改次面。
+     原写在 tokens 层被上面两条压过从未生效，现放本层（顺序在 .lb-bbox-row 之后）。 */
+  [data-theme="dark"] .lb-bbox-row:hover,
+  [data-theme="dark"] .lb-bbox-row.on{background:var(--surface-2)}
 .lb-prev-mask{position:fixed;inset:0;z-index:900;background:var(--mask-soft);display:flex;justify-content:flex-end}
 .lb-prev-txt{margin:0;white-space:pre-wrap;word-break:break-all;font-size:12.5px;line-height:1.7;background:var(--panel);border:1px solid var(--line);border-radius:var(--r-md);padding:12px}
 .lb-thumb{background:var(--panel);border-radius:var(--r-md);overflow:hidden}
@@ -811,7 +809,6 @@ body.ro-contract [data-write]{display:none!important}
 .u-p12{padding:12px}
 .u-p16{padding:16px}
 .u-p1x6{padding:1px 6px}
-.u-p1x8{padding:1px 8px}
 .u-p20{padding:20px}
 .u-p24{padding:24px}
 .u-p2x8{padding:2px 8px}
@@ -836,11 +833,11 @@ body.ro-contract [data-write]{display:none!important}
 .u-btn-bad     { background:var(--bad); color:var(--on-accent); border-color:var(--bad) }
 .u-fill-muted  { background:var(--fill); color:var(--muted) }
 .u-para        { line-height:var(--lh,1.6); margin:var(--m,2px 0 18px) }
-  /* ⚠️ 它带的是 `margin` **简写** ⇒ 与它同元素的**窄工具类**会被静默盖掉：
-     `.u-para u-mt10`（只有 `margin-top`）里的 10px **从未生效**（`.u-para` 定义在 `.u-mt10` 之后，
-     同特异性后者胜）—— 2026-09-24 实测全仓有 6 处这种「写了但一直是 2px」的写法，已删除（`R-0102`）。
-     ⇒ **要调这一块的间距，只能用旋钮 `--m`**（族：`.u-m6hvar` / `.u-m8-18var` / `.u-m10-0-6var` /
-     `.u-m6-0-4var` / `.u-m2-0-6var` / `.u-m6-0-2var`），**不要**再挂 `.u-mtN` / `.u-myN`。
+  /* ⚠️ 层序（tokens < base < components < utilities）：`.u-para` 在 components、单属性 `.u-mtN` 在 utilities
+     ⇒ 同元素时 **`margin-top` 由 utilities 赢**（F0-06 订正：旧注释「`.u-para u-mt10` 从未生效」是分层前的结论）。
+     但 **components 层内**的 `margin` 简写仍会盖掉更早的 `.err` 的 `margin-top`（`.err u-para` 历史豁免，见级联守卫）。
+     ⇒ 要整体调这一块的四边间距，仍用旋钮 `--m`（族：`.u-m6hvar` / `.u-m8-18var` /
+     `.u-m6-0-4var` / `.u-m2-0-6var` / `.u-m6-0-2var`），不要依赖层序硬拼。
      守卫：`tests/api/test_frontend_cascade_conflicts.py::test_shorthand_does_not_override_earlier_longhand`（ratchet，新增即红）。 */
 .st-014{padding:8px 0}
 
@@ -1081,7 +1078,7 @@ body.ro-contract [data-write]{display:none!important}
   /* ↑ 「更正」弹窗那行（`.d-flex u-aic`）的实测数据输入框 —— **定宽**而非 `width:100%`
      （本行是 flex，`width:100%` 会把整行撑破；实测单行 flex 与 grid 轨道要分开给类）。 */
   /* ⚠️ 2026-10-10 修复（垂直居中）：全局 `label{font-size:var(--fs-sm);display:block;
-     margin-top:8px}`（index.css:185）—— 行内这三个 label（☐本轮调试 / 通过 / 未过）
+     margin-top:8px}`（全局 `label` 规则）—— 行内这三个 label（☐本轮调试 / 通过 / 未过）
      都被这 8px 上边距**整体下压**，与行中心的项名差 4px（实测 nameMid=326 vs ckMid=330）。
      这里把行内 label 的上边距清零，由 grid 的 `align-items:center` 负责垂直居中。
      🔴 2026-10-20：顺带把**字号**也提到 `--fs-base`（13px）—— 行首 label 即使删掉
@@ -1249,20 +1246,14 @@ button.cs-stats-dirty { background:var(--panel); color:var(--brand-ink); border:
      但表头的**内容最小宽**（2 行 × 4 字 ≈ 56px + padding）若大于 66 会把列撑宽、
      反过来挤掉两个输入列 ⇒ 双写一份把两边的约束钉在同一值上。 */
 
-/* 🔴 2026-10-20 已删除的三条规则（矩阵化后无任何调用点）：
+/* 🔴 2026-10-20 已删除的规则（矩阵化后无任何调用点）：
    `.cs-ti-stages`（行内 178px 固定宽的 ▾ + chips 容器）、`.cs-stage-chips`（chip 换行区）、
-   `.cs-stage-pop`（▾ 多选浮层）。
-   `.cs-chip-tag`（「停用」小标）**保留** —— 阶段字典卡片 `renderStages` 仍在用它，
-   且矩阵表头的停用表达换成了 `.cs-ti-vh.off`（灰 + 删除线），不依赖它。 */
-.cs-chip-tag    { margin-left:4px; padding:0 4px; border-radius:3px; font-size:10px;
-                  background:var(--chip-line); color:var(--chip-ink); white-space:nowrap }
+   `.cs-stage-pop`（▾ 多选浮层）。矩阵表头的停用表达用 `.cs-ti-vh.off`（灰 + 删除线）。
+   2026-12-27（F0-03）：`.cs-chip-tag` 亦全仓零引用（阶段字典改用 `.pill`）⇒ 已删。 */
 /* 定宽（非 max-width）：给 flex 行内的 `.combo` 用 —— 它是块级容器，宽度靠内容撑，
    里面 input 又是 100%，不加定宽会塌成占位文字的宽度。`flex:0 0` 防被同行元素挤扁。 */
 .u-w320         { width:320px; flex:0 0 320px }
 .u-py24         { padding:24px 0 }             /* 族：u-lh17var（`.u-para` 的 --lh 旋钮） */
-.perm-block.flat{ border-top:0; padding-top:0; margin-top:0 }
-  /* ↑ 「权限分配」区里紧跟标题的 perm-block（`users.js` 两处：用户权限 / 模板权限）。
-     原先是内联三连置零 —— 压过 `.perm-block:first-child{border-top:0;padding-top:4px;margin-top:4px}`。 */
 .acl3           { display:inline-flex; gap:3px }
   /* ↑ 合同级权限矩阵单元格：一行三态按钮（无/授予/拒绝）。原先这行写在每个 span 的内联 style 上 */
 .acl3-btn       { padding:2px 8px; border:1px solid var(--line-2); border-radius:4px; font-size:12px;
@@ -1282,7 +1273,7 @@ button.cs-stats-dirty { background:var(--panel); color:var(--brand-ink); border:
 .u-mv-4-10      { margin:-4px 0 10px }     /* 负上边距：贴合上方控件（表单提示行） */
 button.ghost.u-btn-bad-ghost { color:var(--bad); border-color:var(--line-danger) }
   /* ↑ 明细「操作」列的删除按钮（供货/采购各一处）。⚠️ 选择器必须带 `button.` + `.ghost`：
-     `button.ghost`(0,1,1) 在 L178 定了 color/border，**单个 `.u-xxx` 类（0,1,0）压不过它**
+     `button.ghost`（0,1,1）定了 color/border，**单个 `.u-xxx` 类（0,1,0）压不过它**
      —— 这正是这处原先只能写内联的原因（「工具类突然不生效」的典型成因）。 */
 .sup-linked     { padding:0 6px; border-radius:3px; font-size:12px; background:var(--warn-bg);
                   color:var(--warn-2); border:1px solid var(--line-danger) }
@@ -1332,9 +1323,9 @@ button.ghost.u-btn-bad-ghost { color:var(--bad); border-color:var(--line-danger)
 .u-py3          { padding:3px 0 }
 .u-mv8-18       { margin:8px 0 18px }          /* 族：u-m6-0-4var / u-m2-0-6var */
 .u-note.fs12    { font-size:12px }
-  /* ↑ ⚠️ **不能**写成 `.u-note u-fs12`：`.u-note`(L439) 在 `.u-fs12`(L420) **之后** ⇒
-     `font-size` 会被 `.u-note{font-size:var(--fs-xs)}` 拿回去（12px 静默变成 11px）。
-     要覆盖它只能靠更靠后的**复合**选择器 —— 与 `.perm-block.flat`、`.pill.clearable` 同源。 */
+  /* ↑ F0-06 订正：分层后 `.u-fs12`（utilities）无条件压过 `.u-note`（components），旧注释
+     「`.u-note` 在 `.u-fs12` 之后 ⇒ 12px 被拿回 11px」只对旧单层文件成立。保留复合选择器 `.u-note.fs12`
+     作为显式覆盖（与 `.pill.clearable` 同源）。 */
 button.ghost.u-btn-info-ghost { color:var(--brand-ink); border-color:var(--line-info) }
   /* ↑ 信息色 ghost 按钮（编号设置横幅的「前往设置」）。与 `.u-btn-bad-ghost` 同理：
      选择器必须带 `button.` + `.ghost`，否则压不过 `button.ghost`(0,1,1)。 */
@@ -1357,13 +1348,13 @@ button.ghost.u-btn-info-ghost { color:var(--brand-ink); border-color:var(--line-
   /* ↑ 资料库权限页的「读/写」勾选标签；禁用态另加 `.u-cna` + `.u-op45` */
 .lib-acl-side   { flex:0 0 380px; min-width:0 }
 .portal-card     { cursor:pointer; text-align:center; padding:28px 16px }
-  /* ↑ 门户功能卡片。⚠️ 必须放末尾：`.card`(L78) 同为单类且定了 `padding:20px`，靠后定义者胜。 */
+  /* ↑ 门户功能卡片。⚠️ 必须放末尾：`.card` 同为单类且定了 `padding`，靠后定义者胜。 */
 .portal-ico      { font-size:34px }
   /* ↑ 门户卡片上的 emoji 图标行 */
 .portal-grid     { gap:16px; max-width:760px; margin:48px auto }
-  /* ↑ 门户卡片栅格（`#portalGrid`）。⚠️ 必须放末尾：`.grid`(L80) 同为单类（gap 14px），靠后定义者胜。 */
+  /* ↑ 门户卡片栅格（`#portalGrid`）。⚠️ 必须放末尾：`.grid` 同为单类（gap），靠后定义者胜。 */
 .modal .box.box-print { max-width:780px }
-  /* ↑ 打印弹窗加宽。⚠️ `.modal .box`(L243) 是 (0,2,0) 且定了 `max-width:620px`，
+  /* ↑ 打印弹窗加宽。⚠️ `.modal .box` 是 (0,2,0) 且定了 `max-width`，
      **单个类（0,1,0）压不过它** ⇒ 只能靠更长的复合选择器（与 `button.ghost.u-btn-*-ghost` 同源）。 */
 .cf-box          { background:var(--panel,var(--panel)); color:var(--ink,var(--ink)); padding:22px;
                    border-radius:10px; max-width:440px; box-shadow:var(--shadow-cf) }
@@ -1379,14 +1370,8 @@ button.ghost.u-btn-info-ghost { color:var(--brand-ink); border-color:var(--line-
 .cf-val          { flex:1 1 auto; min-width:0 }
   /* ↑ 列筛选值的截断容器（配 `.u-ellip`）。⚠️ **不复用 `.u-flex1min`**：那是 `flex:1`（basis 0%），
      本条原值是 `flex:1 1 auto`（basis auto）—— 视觉等价但**计算值不同**，按「等价迁移」逐字保留。 */
-  /* ↑ 「未匹配项」页签（全部/供货/采购）。⚠️ 单类压得过 `button`(L177)（元素选择器 0,0,1）；
+  /* ↑ 「未匹配项」页签（全部/供货/采购）。⚠️ 单类压得过 `button`（元素选择器 0,0,1）；
      选中态改成 `.on` 而不是按 `side===v` 拼三种颜色 ⇒ 颜色只剩一个来源。 */
-td.is-danger     { color:var(--bad); font-weight:600 }
-td.is-warn       { color:var(--warn) }
-  /* ↑ 未匹配表「挂起天数」列（≥90 天 / ≥30 天）。⚠️ 带 `td` 前缀：本表在 `table.wide` 内，
-     防止将来更靠后的类改掉颜色。 */
-.match-subhd     { margin:8px 0 4px; font-weight:bold; font-size:13px }
-  /* ↑ 「新建匹配」弹窗里的分区小标题 */
 .pt-table        { table-layout:fixed }
 .pt-table th:nth-child(1) { width:13% }
 .pt-table th:nth-child(2) { width:27% }
@@ -1613,7 +1598,7 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .cp-tnode{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:5px;cursor:pointer;
   color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cp-tnode:hover{background:var(--surface-2)}
-.cp-tnode.on{background:var(--sel-bg);color:var(--brand-d)}
+.cp-tnode.on{background:var(--sel-bg);color:var(--brand-ink)}   /* F0-05：深色下 --brand-d on --sel-bg 仅 3.29:1，改 --brand-ink（6.03:1） */
 .cp-tnode[data-lvl="1"]{padding-left:6px}
 .cp-tnode[data-lvl="2"]{padding-left:18px}
 .cp-tnode[data-lvl="3"]{padding-left:30px}
@@ -1777,7 +1762,6 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
   border-left:.75px solid #9ca3af;margin-bottom:10px}
 .cp-meta .m{border-right:.75px solid #9ca3af;border-bottom:.75px solid #9ca3af;padding:5px 7px 4px;min-height:13mm}
 .cp-meta .m.w2{grid-column:span 2}
-.cp-meta .m.w4{grid-column:span 4}
 .cp-meta .lb{font-size:8px;color:#6b7280;letter-spacing:.6px;margin-bottom:2px}
 .cp-meta .vl{font-size:11px;color:#111827;line-height:1.35;word-break:break-all}
 .cp-meta .vl.mono{font-family:Consolas,monospace;font-size:10.5px}
@@ -1849,14 +1833,6 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .cp-bsum .n{font-family:Consolas,monospace;font-size:20px;font-weight:700;color:#1f3d36;line-height:1.1}
 .cp-bsum .t{font-size:8.5px;color:#6b7280;margin-top:2px}
 .cp-bsec{font-size:10.5px;color:#374151;line-height:2;margin:4mm 0 0}
-.cp-bdev{border:.75px solid #cbd5e1;margin-bottom:7px}
-.cp-bdev .hd{display:flex;align-items:center;gap:8px;background:#f8fafc;padding:4px 8px;
-  border-bottom:.75px solid #cbd5e1}
-.cp-bdev .hd b{font-size:10.5px;font-family:Consolas,monospace;color:#1f3d36}
-.cp-bdev .hd .sp{flex:1}
-.cp-bdev .bd{display:grid;grid-template-columns:repeat(4,1fr);gap:2px 10px;padding:5px 8px;
-  font-size:8.5px;color:#4b5563}
-.cp-bdev .bd i{font-style:normal;color:#9ca3af;margin-right:3px}
 .cp-bnote{font-size:9px;color:#4b5563;line-height:1.7;border-left:2px solid #b08d57;
   background:#fbf9f4;padding:6px 9px;margin-top:8px}
 
@@ -2052,6 +2028,49 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 
 /* 打印页二维码占位文案（print.js 使用） */
 .csel-ph{color:var(--muted-2)}
+
+  /* ↑ 掩码日期框（2026-10，替代原生 type=date 的 6 位年份手感）。文本框 + 内嵌日历按钮，
+     外层 position:relative 供按钮绝对定位；display:inline-flex 让它随 label 宽度拉伸。
+     F0-06：与下面 12 条同类的多声明工具类，一并放 components 末尾。 */
+  .u-datewrap   { position:relative; display:inline-flex; align-items:center; width:100% }
+  .u-datemask   { padding-right:34px; font-variant-numeric:tabular-nums; letter-spacing:.3px }
+
+  /* ---- F0-06（2026-12-27）：多声明/简写工具类迁回 components 层末尾 ----
+     以下 12 条原在 utilities 层 ⇒ 会**无条件**压过 components 同属性规则（简写还会波及长写），
+     与文件头契约「utilities 只收单属性类」不符。迁回本层末尾：相对次序不变，
+     单属性工具类（.u-mtN / .u-mbN…）重新无条件压过它们。
+     ⚠️ 以后新增多声明/简写类一律写进本层，不要再放进 utilities。 */
+.u-hint{font-size:var(--fs-xs);line-height:1.6;margin-top:8px;border-top:1px solid var(--line-hint);padding-top:6px}
+/* 保留换行 + 自动折行（多行文本展示：总结/备注等 textarea 来源内容）。
+   2026-10-20（R-0209）新增：弹窗里渲染多行总结用 —— 禁内联样式（CSP），
+   也不复用 .lb-prev-txt（它带边框/底色/padding，是资料库预览块的样式）。 */
+.u-prewrap{white-space:pre-wrap;word-break:break-word}
+
+/* 复合 utility（2026-09-07 内联收编：从 inline style 抽出，变量化允许值覆盖） */
+.u-row         { display:flex; gap:var(--gap,8px) }
+.u-row-end     { display:flex; gap:var(--gap,8px); justify-content:flex-end }
+.u-row-between { display:flex; align-items:center; justify-content:space-between; margin-bottom:var(--mb,0) }
+.u-row-center  { display:flex; align-items:center; gap:var(--gap,8px) }
+/* R-0353（2026-12-11）：长表格的**保存栏吸底**。
+   🔴 缺陷现场：用户管理「权限」页与「资源授权」页的保存/撤销行都排在整张长表格**之后**，
+      用户改完表格要一路滚到底才能点保存 —— 改到一半想保存时，"保存"根本不在视野里。
+   ⚠️ 前提（已逐个核过）：两页的保存行都在 `.card` 内、**不在** `.tbl-scroll` 里，
+      且 `#panel` / `.wrap` / `body` / `html` 均未设 `overflow` ⇒ 粘性容器就是文档滚动区。
+      ⚠️ 将来若给这两页的祖先加 `overflow:auto/hidden`，吸底会**静默失效**（sticky 找不到滚动容器），
+      届时必须回到这里复核。
+   ⚠️ `z-index:5` 是必要的：`.tbl-scroll{position:relative}` 等定位元素在 DOM 顺序上可能靠后，
+      不给 z-index 会被表格内容盖住半截。取值刻意**小于** `header`(20) 与各类浮层（`.pop` 120 / `.toast` 99）。
+   ⚠️ 必须给不透明底色 + 上边框：否则滚到它下方的表格行会与按钮文字互相穿透。
+   ⚠️ **不加负 margin** 去贴卡片边缘：资源授权页的保存行在 `.card > .d-flex > .fx1` 这条
+      flex 链里，负 margin 会让它溢出 flex 项的宽度、把右侧树栏挤歪。宁可左右留白，
+      也不能改动既有布局（本次只解决"够得着保存"，不顺手重排）。 */
+.save-bar{position:sticky;bottom:0;z-index:5;background:var(--panel);
+  border-top:1px solid var(--line);padding:10px 0}
+.u-row-mb      { display:flex; align-items:center; gap:var(--gap,8px); margin-bottom:var(--mb,0) }
+.u-col-gap     { display:flex; flex-direction:column; gap:var(--gap,12px) }
+.u-info-col    { display:flex; flex-direction:column; gap:var(--gap,4px); font-size:13px }
+.u-tags-wrap   { display:flex; gap:var(--gap,8px); flex-wrap:wrap }
+.u-sub-note    { font-size:12px; margin-top:var(--mt,6px) }
 }
 
 @layer utilities {
@@ -2088,7 +2107,6 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-g4{gap:4px}
 .u-g6{gap:6px}
 .u-g8{gap:8px}
-.u-hint{font-size:var(--fs-xs);line-height:1.6;margin-top:8px;border-top:1px solid var(--line-hint);padding-top:6px}
 .u-jcc{justify-content:center}
 .u-jcfe{justify-content:flex-end}
 .u-lh16{line-height:1.6}
@@ -2119,36 +2137,7 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-wauto{width:auto}
 .u-wn{white-space:nowrap}
 .u-wno{white-space:normal}
-/* 保留换行 + 自动折行（多行文本展示：总结/备注等 textarea 来源内容）。
-   2026-10-20（R-0209）新增：弹窗里渲染多行总结用 —— 禁内联样式（CSP），
-   也不复用 .lb-prev-txt（它带边框/底色/padding，是资料库预览块的样式）。 */
-.u-prewrap{white-space:pre-wrap;word-break:break-word}
 
-/* 复合 utility（2026-09-07 内联收编：从 inline style 抽出，变量化允许值覆盖） */
-.u-row         { display:flex; gap:var(--gap,8px) }
-.u-row-end     { display:flex; gap:var(--gap,8px); justify-content:flex-end }
-.u-row-between { display:flex; align-items:center; justify-content:space-between; margin-bottom:var(--mb,0) }
-.u-row-center  { display:flex; align-items:center; gap:var(--gap,8px) }
-/* R-0353（2026-12-11）：长表格的**保存栏吸底**。
-   🔴 缺陷现场：用户管理「权限」页与「资源授权」页的保存/撤销行都排在整张长表格**之后**，
-      用户改完表格要一路滚到底才能点保存 —— 改到一半想保存时，"保存"根本不在视野里。
-   ⚠️ 前提（已逐个核过）：两页的保存行都在 `.card` 内、**不在** `.tbl-scroll` 里，
-      且 `#panel` / `.wrap` / `body` / `html` 均未设 `overflow` ⇒ 粘性容器就是文档滚动区。
-      ⚠️ 将来若给这两页的祖先加 `overflow:auto/hidden`，吸底会**静默失效**（sticky 找不到滚动容器），
-      届时必须回到这里复核。
-   ⚠️ `z-index:5` 是必要的：`.tbl-scroll{position:relative}` 等定位元素在 DOM 顺序上可能靠后，
-      不给 z-index 会被表格内容盖住半截。取值刻意**小于** `header`(20) 与各类浮层（`.pop` 120 / `.toast` 99）。
-   ⚠️ 必须给不透明底色 + 上边框：否则滚到它下方的表格行会与按钮文字互相穿透。
-   ⚠️ **不加负 margin** 去贴卡片边缘：资源授权页的保存行在 `.card > .d-flex > .fx1` 这条
-      flex 链里，负 margin 会让它溢出 flex 项的宽度、把右侧树栏挤歪。宁可左右留白，
-      也不能改动既有布局（本次只解决"够得着保存"，不顺手重排）。 */
-.save-bar{position:sticky;bottom:0;z-index:5;background:var(--panel);
-  border-top:1px solid var(--line);padding:10px 0}
-.u-row-mb      { display:flex; align-items:center; gap:var(--gap,8px); margin-bottom:var(--mb,0) }
-.u-col-gap     { display:flex; flex-direction:column; gap:var(--gap,12px) }
-.u-info-col    { display:flex; flex-direction:column; gap:var(--gap,4px); font-size:var(--fs,13px) }
-.u-tags-wrap   { display:flex; gap:var(--gap,8px); flex-wrap:wrap }
-.u-sub-note    { font-size:12px; margin-top:var(--mt,6px) }
 /* 2026-09-11：把控件组推到行尾 —— 与 `fx1` 弹性占位不同，`margin-left:auto` 在
    **该组被 flex-wrap 换到下一行时仍然生效**（此时 `fx1` 已被留在上一行，起不到右推作用）。
    统计报表顶部「统计口径 + 下拉 + 查询」用它保证查询按钮恒在行的最右端。 */
@@ -2224,7 +2213,6 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-tar { text-align:right }
 .u-w92 { width:92px }
 .u-w160 { width:160px }
-.u-db { display:block }
 .u-onone { outline:none }
 .u-lh18 { line-height:1.8 }
 
@@ -2234,7 +2222,7 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
    **CSSOM**：行上写 `data-lvl="N"`，渲染后由 `tree.js::applyIndent` 落 `padding-left`
    （`Tree.rowsInto(el, html)` 一步到位）。其余「同一类行完全相同」的声明外置到下面。
 
-   ⚠️ 定义位置必须在 `.muted`(L251) / `.u-cmuted`(L547) **之后**：这一组里 `.u-cmuted2`
+   ⚠️ 定义位置必须在 `.muted` / `.u-cmuted` **之后**：这一组里 `.u-cmuted2`
      与 `.muted` 都声明 `color`，行上同时带 `muted` 与 `u-cmuted2` 时靠「后定义者胜」
      拿到 `--muted-2`（与原先内联 `color:var(--muted-2)` 逐字等价）。挪到前面会静默变色。
    ⚠️ `.libtag-row.tall` / `.libtag-row.wrap` 刻意写成**复合选择器**（特异性高于
@@ -2248,24 +2236,14 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-minw210      { min-width:210px }
   /* ↑ 左树右内容双栏（模板与分类页 / 项目授权页）。轨道宽度用旋钮给，避免两条轨道各抄一份 minmax。 */
 .u-aside380x460 { --aside-min:380px; --aside-max:460px }
-  /* ↑ 停用阶段的小标：**唯一使用者 = 阶段字典卡片 `renderStages`**（矩阵表头的停用表达
-     改用 `.cs-ti-vh.off` 灰 + 删除线，不再用 chip 小标）。
-     ⚠️ 与阶段字典卡片的 `.pill`「停用」同一语义，但此处更小 —— chip 本身已经很小，套 `.pill` 会撑高。
-     🔴 **底色不能用 `--chip`**：它嵌在 `.chip` 内部，而 `.chip` 自身就是 `background:var(--chip)`
-     ⇒ 同色叠加等于"没有小标"。用 `--chip-line`（深一档的靛蓝边色）+ `--chip-ink`（深靛蓝字）。
-     ⚠️ `white-space:nowrap` 防「停用」两字在窄容器里被拆行。
-     ⚠️ 刻意不给停用 chip 加透明度（曾写 `.cs-chip-off{opacity:.72}`，已删）——
-     chip 里含 `×` 删除按钮，整体半透明会让它**看起来像 disabled**，而它其实完全可点。 */
 
 /* ---- 用户与权限（users.js）语义类 + 工具类补充（`R-0043` 第五步，2026-09-24）--------
-   ⚠️ 同样定义在文件末尾：`.perm-block.flat` 必须压过 `.perm-block:first-child`（同为 2 个简单
-      选择器，靠「后定义者胜」），`.acl3-btn` 的状态色必须压过基色。挪前面会静默失效。 */
+   ⚠️ `.acl3-btn` 的状态色必须压过基色，故仍放本层靠后位置。 */
 .u-mw230        { max-width:230px }
 .u-mw140        { max-width:140px }
 .u-mw320        { max-width:320px }
 .u-m6-0-4var    { --m:6px 0 4px }        /* 族：u-m6hvar / u-m8-18var（`.u-para` 的 --m 旋钮） */
 .u-m2-0-6var    { --m:2px 0 6px }
-.u-m10-0-6var   { --m:10px 0 6px }
 .u-lh18var      { --lh:1.8 }
   /* ↑ MCP 令牌一次性展示的只读输入框 */
 
@@ -2278,13 +2256,9 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-cink2        { color:var(--ink-2) }     /* 族：u-cink3 */
 .u-cmuted3      { color:var(--muted-3) }   /* 族：u-cmuted / u-cmuted2 / u-cmuted4 */
 .u-lh19         { line-height:1.9 }
-.u-datewrap   { position:relative; display:inline-flex; align-items:center; width:100% }
-  /* ↑ 掩码日期框（2026-10，替代原生 type=date 的 6 位年份手感）。文本框 + 内嵌日历按钮，
-     外层 position:relative 供按钮绝对定位；display:inline-flex 让它随 label 宽度拉伸。 */
-.u-datemask   { padding-right:34px; font-variant-numeric:tabular-nums; letter-spacing:.3px }
-  /* ↑ 序列号勾选行。⚠️ **不要**写成 `.u-row-center u-dif`：两条都是单类，而 `.u-row-center`(L505)
-     在 `.u-dif`(L415) **之后** ⇒ display 会被定成 flex（丢掉 inline-flex），级联守卫也会报这一类；
-     这里要的就是 inline-flex，故单开一个语义类。 */
+  /* ↑ 序列号勾选行。历史注释：`.u-row-center` 曾在 utilities 层定义在 `.u-dif` 之后 ⇒ 与 `.u-dif` 同挂会把
+     display 定成 flex。F0-06 已把 `.u-row-center` 迁回 components，层序上 `.u-dif`（utilities）现会赢；
+     仍单开语义类避免依赖层序。 */
 
 /* ---- 打印管理（print.js）（`R-0043` 第五步第八批，2026-09-24）--------------------------
    ⚠️ 逐区的位置/字号/对齐是**数据驱动的动态值**（拖拽出来的坐标）⇒ 不走 class，走 **CSSOM**
@@ -2297,13 +2271,11 @@ th.ua-col-hl{background:var(--warn-bg-2);box-shadow:inset 0 -2px 0 var(--warn-li
 .u-mb2          { margin-bottom:2px }
 .u-mt18         { margin-top:18px }
 .u-ml8          { margin-left:8px }
-.u-mr6          { margin-right:6px }
 .u-fs16         { font-size:16px }
 .u-mxw220       { max-width:220px }
 .u-mxw260       { max-width:260px }
 .u-mxw180       { max-width:180px }
 .u-minw160      { min-width:160px }
-.u-minw220      { min-width:220px }
 .u-minw280      { min-width:280px }
 .u-minw300      { min-width:300px }
 .u-fdc          { flex-direction:column }

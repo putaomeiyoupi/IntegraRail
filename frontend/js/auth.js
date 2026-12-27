@@ -136,16 +136,27 @@
     if(global.Users && global.Users.reset) global.Users.reset();
     // 调试管理页会话态（v2.1），登出即弃
     if(global.CommissioningReset) global.CommissioningReset();
+    // WP-08 登出复位（F3-05 / F4-08 / F5-10 / F6-11）：打印 / 仓库 / 实物码 / 打印管理 / 审计 / 往来 / 物资
+    if(global.CPrintReset) global.CPrintReset();
+    if(global.WarehouseReset) global.WarehouseReset();
+    if(global.AssetReset) global.AssetReset();
+    if(global.PrintReset) global.PrintReset();
+    if(global.AuditReset) global.AuditReset();
+    if(global.Parties && global.Parties.reset) global.Parties.reset();
+    if(global.Materials && global.Materials.reset) global.Materials.reset();
     // 浏览器历史（2026-12-02）：复位历史集成并把 hash 归零。
     // ⚠️ 必须归零：否则「进主界面 → 登出 → 再登录」会因 hash 残留直接跳主界面，
     //    违背「每次登录先见门户」(Q1)。Nav 未加载时静默跳过（不影响登出）。
     try{ global.Nav && global.Nav.reset(); }catch(e){ /* 忽略 */ }
-    global.$("#mainView").classList.add("hidden");
+    // F1-02：按 `_showView` 同一份 9 视图清单统一隐藏（此前漏 warehouseView/materialView/assetView
+    //   ⇒ 在仓库/物资/实物码页点退出或 401 后，登录页底下还压着上一账号的页面内容）。
+    const views = (global.App && global.App.VIEW_IDS)
+      || ["loginView","portalView","mainView","libraryView","userManageView","commissioningView","warehouseView","materialView","assetView"];
+    views.forEach(v => {
+      const el = global.$("#" + v);
+      if (el && v !== "loginView") el.classList.add("hidden");
+    });
     global.$("#loginView").classList.remove("hidden");
-    global.$("#portalView").classList.add("hidden");
-    global.$("#libraryView").classList.add("hidden");
-    global.$("#userManageView").classList.add("hidden");
-    global.$("#commissioningView").classList.add("hidden");
     global.$("#userbox").classList.add("hidden");
   }
 

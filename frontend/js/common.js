@@ -62,29 +62,23 @@
   // 数字格式化（空值显示 -）
   function fmt(n){return (n==null?"-":Number(n).toLocaleString("zh-CN",{maximumFractionDigits:2}));}
 
-  // 金额计算四舍五入保留两位小数（用于单价×数量等乘法，规避浮点误差）
-  // 银行家舍入（四舍六入五成双，向最接近的偶数舍入），保留 2 位小数。
-  // 细节：恰好处于中点(.5)时舍入到最接近的偶数；若 .5 之后还有非零小数则视为大于中点、进位。
-  // 用 ±1e-9 容限吸收浮点误差，使真正的中点值稳定落入"五成双"分支（而非被误判为四舍或六入）。
+  // 金额四舍五入到 2 位小数（HALF_UP，与后端 `app/money.py::r2` 同口径）。
+  // F1-01：旧实现是 HALF_EVEN 且用 `ax*100`（二进制误差）⇒ 与后端/PG 在 .5 分位差 0.01。
+  // 现按十进制字符串做「整数化 + 半进一」：toFixed(10) 先吸收浮点尾差，再取分位与第 3 位判定。
   function round2(x){
     if(x==null||x===""||isNaN(x=Number(x))) return 0;
+    if(!isFinite(x)) return 0;
     const neg = x < 0;
     const ax = Math.abs(x);
-    const scaled = ax * 100;            // 放大到"分"
-    const floor = Math.floor(scaled);
-    const frac = scaled - floor;        // 小数部分，落在 [0,1)
-    let rounded;
-    if (frac < 0.5 - 1e-9) {
-      rounded = floor;                  // 四舍
-    } else if (frac > 0.5 + 1e-9) {
-      rounded = floor + 1;              // 六入（含 .5 之后仍有非零小数）
-    } else {
-      // 恰好 .5（浮点误差容限内）：五成双——舍入到最接近的偶数
-      rounded = (floor % 2 === 0) ? floor : floor + 1;
-    }
-    let val = rounded / 100;
-    val = Math.round(val * 100) / 100;  // 消除浮点残留，如 1.1400000000000001
-    return neg ? -val : val;
+    if(ax >= 1e21) return x;                 // 超大数不做分位舍入（toFixed 会转指数形式）
+    const s = ax.toFixed(10);                // 固定 10 位小数，消掉 1.005→1.00499999… 一类尾差
+    const dot = s.indexOf(".");
+    const intPart = s.slice(0, dot);
+    const frac = s.slice(dot + 1);
+    let cents = BigInt(intPart + frac.slice(0, 2));
+    if (frac.charCodeAt(2) >= 53) cents += 1n;   // 第 3 位 >= '5'(53) → 半进一（HALF_UP）
+    const val = Number(cents) / 100;
+    return neg && val !== 0 ? -val : val;
   }
 
   function fmtMoney(v){ return '¥'+round2(v||0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}); }
@@ -1349,7 +1343,10 @@ let __confirmCtl=null;
  *  ⚠️ 顺序不能反：**先 `esc` 再替换** —— 反过来会把用户数据里的 `<` 当标签解析（XSS）。
  *     `esc` 之后星号不受影响，且 `(.+?)` 不跨行（`.` 不匹配 `\n`）⇒ 不会误吞整段。
  *  ⚠️ 刻意只认 `**粗体**` 一种标记：浮层是确认框，不是富文本编辑器。 */
-function _cfMsg(s){ return esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>"); }
+function _cfMsg(s){
+  // F6-13：多行文案的 \n 转 <br>（此前被 HTML 空白折叠成一段）。顺序仍是先 esc 再标记替换（防 XSS）。
+  return esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>");
+}
 
 function confirmOverlay(msg, opts){
   // 🔴 单例（2026-10-25）：此前**无任何互斥** —— 连续两次调用会叠出两层遮罩，
@@ -1569,16 +1566,7 @@ function ovMountAll(){
   global.degradedNotice = degradedNotice;    // D3：详情面板降级提示块（唯一实现）
   global.degradedReason = degradedReason;    // D3：降级原因原文（供 title / 自定义渲染）
   global.toast = toast;
-  // S9 分页截断提示：列表达到服务端默认页大小（200）时提示可能未展示完。
-  // 完整分页 UI（无限滚动/页码）属 S9 批次 3，落地前以此兜底防「误以为全量」。
-  function truncHint(list, pageSz) {
-    pageSz = pageSz || 200;
-    if (Array.isArray(list) && list.length >= pageSz) {
-      return `<tr><td colspan="24" class="muted u-fs12 tac u-p8">⚠ 已显示前 ${pageSz} 条（服务端分页上限）——数据可能未完全展示，后续完整分页控件规划中</td></tr>`;
-    }
-    return "";
-  }
-  global.truncHint = truncHint;
+  // F1-03（2026-12-27）：原 truncHint（S9 分页旧兜底，全仓零调用）已删 —— 分页统一走 Pager/apiPage。
   global.matComboLabel = matComboLabel;
   // P1 / B3b：候选行 HTML（含 BOM 徽标）、按需 BOM 摘要、通用悬浮卡
   // 裸全局暴露：contracts_supply / contracts_purchase 的调用点是**裸标识符**

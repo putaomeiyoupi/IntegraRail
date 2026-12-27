@@ -335,7 +335,7 @@
   async function tagDelete(id){
     const t = (global._libTags||[]).find(x=>x.id===id);
     if(!t) return;
-    const ok = await global.confirmDialog(`删除标签「${global.esc(t.name)}」？有子标签或被文件使用将被拒绝。`);
+    const ok = await global.confirmDialog(`删除标签「${t.name}」？有子标签或被文件使用将被拒绝。`);   // F6-12：confirmDialog 内部已 esc，勿二次转义
     if(!ok) return;
     try{
       await global.api("/library-tags/"+id, { method:"DELETE" });

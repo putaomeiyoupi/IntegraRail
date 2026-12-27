@@ -155,6 +155,8 @@ async def update_transfer(tid: int, payload: schemas.TransferUpdate, db: AsyncSe
     )).scalar_one_or_none()
     if order is None:
         raise HTTPException(404, "调拨单不存在")
+    if order.movement_type != "transfer":  # B5-34：写端点只允许仓库调拨单
+        raise HTTPException(400, "只有仓库调拨单可在此修改")
     if order.status != TRANSFER_DRAFT:
         raise HTTPException(400, "只有在途前的草稿调拨单可以修改")
     data = payload.model_dump(exclude_unset=True)
@@ -214,6 +216,8 @@ async def void_transfer(tid: int, payload: Optional[dict] = None,
     order = await db.get(models.WhTransferOrder, tid, with_for_update=True)
     if order is None:
         raise HTTPException(404, "调拨单不存在")
+    if order.movement_type != "transfer":  # B5-34
+        raise HTTPException(400, "只有仓库调拨单可在此作废")
     if order.status == TRANSFER_VOID:
         raise HTTPException(400, "该单已作废")
     if order.status != TRANSFER_DRAFT:
@@ -233,6 +237,8 @@ async def void_transfer(tid: int, payload: Optional[dict] = None,
 @router.delete("/transfers/{tid}", dependencies=[Depends(_WRITE)])
 async def delete_transfer(tid: int, db: AsyncSession = Depends(get_db)):
     order = await _get_transfer(db, tid)
+    if order.movement_type != "transfer":  # B5-34
+        raise HTTPException(400, "只有仓库调拨单可在此删除")
     if order.status != TRANSFER_DRAFT:
         raise HTTPException(400, "只有草稿状态的调拨单可以删除；已发出请作废")
     _assert_doc_follows_source(order, "调拨单")

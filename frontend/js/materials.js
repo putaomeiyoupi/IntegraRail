@@ -574,6 +574,7 @@ async function openMaterialForm(id){
     <div class="muted u-fs12 u-mt4">支持同时上传多张照片与多个 PDF；列表项可单独移除。<b>附件不强制</b>：不传也能保存，但物资详情里将没有可供核对的位置照片。</div>
     <button class="u-mt14" data-act="Materials.saveMaterial" data-args="${escA(JSON.stringify([(id||0)]))}">保存</button><div id="m_err" class="err"></div>`);
   window.__mPendingAdd=[]; window.__mPendingRemove=[];
+  if(!id) window.__mSavedMatId = 0;   // F6-04：新建弹窗重置「已创建但附件未完成」的幂等键
   window.__mExistingAtts = (m && m.attachments) ? m.attachments : [];
   Attach.renderMaterialAttachments();
   bindCombos([
@@ -609,6 +610,9 @@ function bindCombos(fields){
 }
 /* bindEntityCombo 已迁至 js/common.js（window.bindEntityCombo） */
 async function saveMaterial(id){
+  // F6-04：新建已成功但附件步骤失败 ⇒ 重试时按编辑（PATCH）处理，不再 POST 撞四元组查重
+  if(!id && window.__mSavedMatId) id = window.__mSavedMatId;
+  let createdNow = false;
   // 批 2-A：编码由后端分配——请求体不带 code（新增自动分配；编辑不提交即保持不变）
   const body={
     name:$("#m_name").value.trim(),
@@ -641,20 +645,26 @@ async function saveMaterial(id){
       patch.tracking_mode=body.tracking_mode;   // R-0291：有库存/已建码时后端会 400
       await api(`/materials/${id}`,{method:"PATCH",body:JSON.stringify(patch)});
     }
-    else{const created=await api("/materials",{method:"POST",body:JSON.stringify(body)});mid=created.id;}
+    else{const created=await api("/materials",{method:"POST",body:JSON.stringify(body)});mid=created.id;id=mid;window.__mSavedMatId=mid;createdNow=true;}
     // 上传新增附件（多文件、按类型标记 category）；本次保存 = 一个批次（2026-12-17）
     const addBatchId = global.newBatchId();
-    for(const f of (window.__mPendingAdd||[])){
+    for(const f of [...(window.__mPendingAdd||[])]){
       const cat=((f.type&&f.type.startsWith("image/"))||/\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name))?"photo":"doc";
       await apiFile(`/attachments?owner_type=material&owner_id=${mid}&category=${cat}&batch_id=${encodeURIComponent(addBatchId)}`, f, "files");
+      // F6-04：每成功一项立即从待办移除（失败重试不重复上传已成功项）
+      const arr=window.__mPendingAdd||[]; const k=arr.indexOf(f); if(k>=0) arr.splice(k,1);
     }
-    // 删除标记为移除的现有附件
-    for(const aid of (window.__mPendingRemove||[])){
-      await api(`/attachments/${aid}`,{method:"DELETE"});
+    // 删除标记为移除的现有附件（单项 404 视为已删，继续后续项）
+    for(const aid of [...(window.__mPendingRemove||[])]){
+      try{ await api(`/attachments/${aid}`,{method:"DELETE"}); }
+      catch(err){ const m=(err&&err.message)||""; if(!/404|不存在|not found/i.test(m)) throw err; }
+      const arr=window.__mPendingRemove||[]; const k=arr.indexOf(aid); if(k>=0) arr.splice(k,1);
     }
     window.__mPendingAdd=[]; window.__mPendingRemove=[]; window.__mExistingAtts=[];
     toast("已保存",true);closeModal();listMaterials();
-  }catch(e){$("#m_err").textContent=e.message;}
+  }catch(e){
+    $("#m_err").textContent=(createdNow?"物资已保存，但附件处理失败：":"")+e.message;
+  }
 }
 
   /* ---------- 停用物资（0097 / R-0232 / DEC-3）----------
@@ -691,7 +701,18 @@ async function activateMaterial(mid){
   listMaterials();
 }
 
+  // F6-11：登出复位（auth.logout 调用）—— 清列表/列筛选/分页/名称索引/BOM 态（跨账号残留）。
+  function reset() {
+    _matAll = [];
+    Object.keys(_matFilters).forEach(k => { delete _matFilters[k]; });   // col_filter 约定：就地增删，勿重新赋值
+    Object.keys(_matFltVals).forEach(k => { delete _matFltVals[k]; });
+    _matPage = 1; _matFltKey = "";
+    window.__matMap = {};
+    _bomMid = 0; _bomData = null; _bomMats = []; _bomParentMid = 0;
+  }
+
   global.Materials = {
+    reset,
     refreshRefPrice,
     listMaterials,
     matFltPass,

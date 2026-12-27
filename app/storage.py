@@ -114,8 +114,9 @@ class LocalStorageBackend:
                     if total > MAX_UPLOAD_BYTES:
                         raise ValueError("文件过大")
                     f.write(chunk)
-        except ValueError:
-            # 超限（或写入异常）：清理已落地的半成品，避免孤儿文件
+        except BaseException:
+            # B1-02：不只是 ValueError —— 源流异常中断 / 磁盘写失败 / 请求被取消都会留下
+            # 半成品；统一清理后原样抛出（CancelledError 属 BaseException，故捕获再抛）。
             if os.path.isfile(target):  # noqa: ASYNC240 —— 异常清理路径，单次 stat
                 try:
                     os.remove(target)
@@ -344,7 +345,12 @@ def get_storage_backend() -> StorageBackend:
     if name not in BACKENDS:
         logger.warning("未知 STORAGE_BACKEND=%r，回退到 local", name)
         name = "local"
-    return _backend_cache.setdefault(name, BACKENDS[name]())
+    # B1-01：dict.setdefault 的默认值表达式每次都会求值（缓存命中也会新建后端/boto3 client）
+    backend = _backend_cache.get(name)
+    if backend is None:
+        backend = BACKENDS[name]()
+        _backend_cache[name] = backend
+    return backend
 
 
 # ---- 模块级兼容 API：保持对 attachments.py / 其它调用方的零改动 ----

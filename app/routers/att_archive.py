@@ -18,6 +18,7 @@ from .attachments import (
     _apply_q_filter,
     _apply_tag_filters,
     _archive_visible_rows,
+    _ensure_attachment_access,
     _to_read,
 )
 
@@ -113,9 +114,24 @@ async def list_archive_attachments(
             .where(models.Device.id.in_(guide_ids))
         )).all()
         dev_labels = {i: (f"{c} {n}" if n else c) for i, c, n in dev_rows}
+    # F6-07：逐代表行判定「当前账号可否编辑」（改标签/移出归档需业务写权 + 标签写权）。
+    #   只对本页（page_groups）判定，memo 复用标签/合同 ACL 上下文，避免逐行全量装载。
+    edit_memo: dict = {}
+
+    async def _can_edit_rep(att: models.Attachment) -> bool:
+        try:
+            await _ensure_attachment_access(
+                request, current_user, db, att.owner_type, att.owner_id,
+                need_write=True, memo=edit_memo, attachment=att,
+            )
+            return True
+        except HTTPException:
+            return False
+
     reads = []
     for rep, members in page_groups:
         rd = _to_read(rep)
+        rd.can_edit = await _can_edit_rep(rep)
         rd.ref_count = len(members)
         rd.ref_owners = [
             schemas.AttachmentRefOwner(

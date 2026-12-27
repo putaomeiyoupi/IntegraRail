@@ -76,6 +76,14 @@ async def create_arrival(
     # 0097：软删行不可再挂新单据（拦直连 API）。
     if not item or item.deleted_at is not None:
         raise HTTPException(status_code=400, detail="明细不属于该合同")
+    # B4-04：下单行必须属于该明细且未作废（否则按单余量/反推供货到货会挂到别的明细上）
+    if payload.order_no and locked_order is not None:
+        if locked_order.voided_at is not None:
+            raise HTTPException(
+                status_code=400, detail=f"下单单号「{payload.order_no}」已作废，不能登记到货")
+        if int(locked_order.item_id) != int(item.id):
+            raise HTTPException(
+                status_code=400, detail=f"下单单号「{payload.order_no}」与到货明细不一致")
     # ⚠️ 数量必须大于 0：与 create_order 同口径（schema 仅 ge=0，qty=0 会穿透 guard 落库）
     if float(payload.qty) <= 1e-9:
         raise HTTPException(status_code=400, detail="到货数量必须大于 0")
@@ -348,6 +356,8 @@ async def update_arrival_serials(
     )
     if not arr:
         raise HTTPException(status_code=404, detail="到货记录不存在")
+    if arr.voided_at is not None:  # B4-13：作废是终态，不可再编辑
+        raise HTTPException(status_code=400, detail="该到货单已作废，不可编辑")
     err = validate_serials(payload.serial_numbers, arr.qty)
     if err:
         raise HTTPException(status_code=400, detail=err)

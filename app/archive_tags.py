@@ -97,16 +97,17 @@ async def _ensure_node(
     if node is not None:
         return node
     node = models.LibraryTag(parent_id=parent_id, name=name, exclusive=exclusive)
-    db.add(node)
     try:
-        await db.commit()
+        # B6-03：用 SAVEPOINT 而非调用方事务的 commit/rollback ——
+        #   并发唯一冲突只回滚到保存点，不把调用方已 flush 的业务写入（如 ship 行）一起回滚。
+        async with db.begin_nested():
+            db.add(node)
+            await db.flush()
     except IntegrityError:
-        await db.rollback()
         node = await _find(db, parent_id, name)
         if node is not None:
             return node
         raise
-    await db.refresh(node)
     return node
 
 
@@ -158,6 +159,9 @@ async def ensure_source_tree_on_startup() -> Optional[int]:
 
     try:
         async with SessionLocal() as db:
-            return await ensure_source_tree(db)
+            root = await ensure_source_tree(db)
+            # B6-03：建树提交时机归调用方（_ensure_node 不再中途 commit）⇒ 启动入口自己 commit
+            await db.commit()
+            return root
     except Exception:
         return None

@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ..common import ORMModel
 
@@ -106,6 +106,14 @@ class PartyAddressCreate(BaseModel):
     phone: Optional[str] = Field(default=None, max_length=40)
     is_default: bool = False
 
+    @field_validator("address", mode="before")
+    @classmethod
+    def _address_stripped(cls, v):
+        """B5-42：去首尾空白后再判非空（纯空白不得落成空串地址）。"""
+        if isinstance(v, str):
+            v = v.strip()
+        return v
+
 
 class PartyAddressUpdate(BaseModel):
     """地址簿编辑。
@@ -120,6 +128,14 @@ class PartyAddressUpdate(BaseModel):
     phone: Optional[str] = Field(default=None, max_length=40)
     is_default: Optional[bool] = None
     is_active: Optional[bool] = None
+
+    @field_validator("address", mode="before")
+    @classmethod
+    def _address_stripped(cls, v):
+        """B5-42：去首尾空白后再判非空（`"   "` 不得把已有地址改成空串）。"""
+        if isinstance(v, str):
+            v = v.strip()
+        return v
 
 
 # ------------------------------ 客户交付统计 ------------------------------

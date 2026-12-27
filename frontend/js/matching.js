@@ -68,7 +68,7 @@ async function listPayMatch(reset){
     <td>${esc(m.payment.no||"")} / ${esc(m.payment.payee||"")} / ${fmtMoney(m.payment.amount||0)}</td>
     <td>${fmtMoney(m.matched_amount)}</td>
     <td>${esc(m.note||"")}</td>
-    <td>${_pmCanWrite()?`<button class="sm" data-act="Matching.editPayMatch" data-args="${escA(JSON.stringify([(m.id), (m.matched_amount)]))}">编辑</button> <button class="sm danger" data-act="Matching.delPayMatch" data-args="${escA(JSON.stringify([(m.id)]))}">删除</button>`:'<span class="muted u-fs12">—</span>'}</td>
+    <td>${_pmCanWrite()?`<button class="sm" data-act="Matching.editPayMatch" data-args="${escA(JSON.stringify([(m.id), (m.matched_amount), (m.note||'')]))}">编辑</button> <button class="sm danger" data-act="Matching.delPayMatch" data-args="${escA(JSON.stringify([(m.id)]))}">删除</button>`:'<span class="muted u-fs12">—</span>'}</td>
   </tr>`;});
   h+=`</tbody></table><div id="pm_pager"></div></div>`;$("#panel").innerHTML=h;
   if(global.Pager) Pager.render($("#pm_pager"), {
@@ -77,10 +77,17 @@ async function listPayMatch(reset){
   });
 }
 async function newPayMatch(){
-  const [cs,pc]=await Promise.all([api("/supply-contracts"),api("/purchase-contracts")]);
+  // F2-06：合同与收/付款全部 `apiAll` 翻页拉全（不再默认 limit=200 只到前 200 份合同），
+  //   且各合同的收/付款并发取数（不再逐合同串行 N+1；单个合同失败不影响其余）。
+  const [cs,pc]=await Promise.all([apiAll("/supply-contracts"),apiAll("/purchase-contracts")]);
   let collOpts="",payOpts="";
-  for(const c of (cs||[])){const cols=await api(`/supply-contracts/${c.id}/collections?limit=500`);(cols||[]).forEach(x=>collOpts+=`<option value="${x.id}">${esc(c.contract_no)} | ${esc(x.collection_no)} | ${fmtMoney(x.amount)}</option>`);}
-  for(const c of (pc||[])){const pays=await api(`/purchase-contracts/${c.id}/payments?limit=500`);(pays||[]).forEach(x=>payOpts+=`<option value="${x.id}">${esc(c.contract_no)} | ${esc(x.payment_no)} | ${fmtMoney(x.amount)}</option>`);}
+  const collLists = await Promise.all((cs||[]).map(c =>
+    apiAll(`/supply-contracts/${c.id}/collections`).then(rows => ({c, rows})).catch(() => ({c, rows: []}))));
+  const payLists = await Promise.all((pc||[]).map(c =>
+    apiAll(`/purchase-contracts/${c.id}/payments`).then(rows => ({c, rows})).catch(() => ({c, rows: []}))));
+  // F2-07：作废收款/付款不作为可匹配选项（后端 `POST /payment-matches` 亦拒绝作废记录）
+  for(const {c, rows} of collLists){(rows||[]).filter(x=>!x.voided_at).forEach(x=>collOpts+=`<option value="${x.id}">${esc(c.contract_no)} | ${esc(x.collection_no)} | ${fmtMoney(x.amount)}</option>`);}
+  for(const {c, rows} of payLists){(rows||[]).filter(x=>!x.voided_at).forEach(x=>payOpts+=`<option value="${x.id}">${esc(c.contract_no)} | ${esc(x.payment_no)} | ${fmtMoney(x.amount)}</option>`);}
   openModal(`<div class="sec-title">新建资金匹配</div>
     <label>收款记录</label><select id="pm_c">${collOpts}</select>
     <label>付款记录</label><select id="pm_p">${payOpts}</select>
@@ -93,10 +100,11 @@ async function submitPayMatch(){
   const body={collection_id:+$("#pm_c").value,payment_id:+$("#pm_p").value,matched_amount:+$("#pm_a").value,note:$("#pm_n").value.trim()};
   try{await api("/payment-matches",{method:"POST",body:JSON.stringify(body)});toast("已匹配",true);closeModal();listPayMatch(); Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));}catch(e){$("#pm_err").textContent=e.message;}
 }
-function editPayMatch(id,a){
+function editPayMatch(id,a,note){
+  // F2-05：回填原备注，避免仅改金额时把说明静默清空
   openModal(`<div class="sec-title">修改资金匹配 #${id}</div>
     <label>匹配金额</label><input id="pm_a" type="number" step="0.01" value="${a}">
-    <label>说明</label><input id="pm_n">
+    <label>说明</label><input id="pm_n" value="${escA(note||"")}">
     <div id="pm_err" class="err"></div>
     <div class="u-mt14"><button data-act="Matching.submitPayMatchEdit" data-args="${escA(JSON.stringify([(id)]))}">保存</button></div>`);
 }
