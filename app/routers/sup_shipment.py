@@ -17,8 +17,10 @@ from ..config import MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, MAX_UPLOAD_TOTAL_BYTES
 from ..constants import (
     ASSET_IN_STOCK, CLEAN_DONE, FULFILLMENT_PENDING, FULFILLMENT_PURCHASE, FULFILLMENT_STOCK,
 )
-from .. import supply_sku_conversion, supply_stock_arrival
+from .. import supply_order_sources as order_sources, supply_sku_conversion, supply_stock_arrival
 from ..database import get_db
+from ..deps import get_current_user
+from ..contract_rules import ensure_contract_open_by_id
 from .. import models, schemas, number_checks
 from ..doc_void import mark_voided, revert_accum
 from ..permissions import has_permission, ADMIN_CODE
@@ -191,6 +193,21 @@ async def _sync_linked_purchase_orders(
         o.expected_date = new_expected_date
 
 
+def _payload_purchase_ids(payload: schemas.SupplyShipmentCreate) -> List[int]:
+    """下单 payload 的采购明细 id（新分配明细优先；兼容旧 purchase_item_ids / purchase_item_id）。"""
+    if payload.purchase_allocations is not None:
+        return [int(a.purchase_item_id) for a in payload.purchase_allocations]
+    if payload.purchase_item_ids:
+        return [int(x) for x in payload.purchase_item_ids]
+    return [int(payload.purchase_item_id)] if payload.purchase_item_id else []
+
+
+def _qty_text(v) -> str:
+    """数量文案：去掉无意义的尾随 0（错误提示用）。"""
+    s = format(Decimal(str(v or 0)).quantize(Decimal("0.0001")), "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
 def _shipment_qty_columns(kind: str, fulfillment: Optional[str]) -> tuple[str, ...]:
     """供货单据数量累计/回退的**同一份口径**（H5，2026-11-08；v7 收口）。
 
@@ -266,12 +283,15 @@ async def _shipment_resolve_place(
     if kind == "order":
         # v4：目的仓必填（我方仓 = 采购供货入库后移交；客户仓 = 直供）。
         if payload.fulfillment == "stock":
-            if not payload.from_warehouse_id:
+            # 走查 M-12：多仓下单会先把首个源仓写进 data（见 _create_shipment_core），
+            # 历史单仓请求直接来自 payload.from_warehouse_id。
+            _src_id = data.get("from_warehouse_id") or payload.from_warehouse_id
+            if not _src_id:
                 raise HTTPException(status_code=400, detail="库存销售必须选择我方源仓")
-            src = await require_warehouse(db, payload.from_warehouse_id, field="源仓")
+            src = await require_warehouse(db, int(_src_id), field="源仓")
             if src.owner_type != models.OWNER_SELF:
                 raise HTTPException(status_code=400, detail="库存销售的源仓必须是我方仓")
-            data["from_warehouse_id"] = payload.from_warehouse_id
+            data["from_warehouse_id"] = int(_src_id)
             # 2026-11-28 自愈：库存销售的目的仓只能是客户仓，客户没有仓时在此补建虚拟仓。
             # 为什么不在前端让用户先去仓库管理建：下单者通常只有 supply:write、没有
             # warehouse:config，硬阻断等于流程走不下去；而"货权归本合同客户"是确定的，
@@ -329,12 +349,40 @@ async def _shipment_plan_purchase(
     必须在任何 ``db.add`` 之前完成；返回 ``(plan, po_mode)``。
     """
     # ---------- 联动前置校验（P3：多合同多明细；必须在任何 db.add 之前完成） ----------
-    # purchase_item_ids 与旧 purchase_item_id 互斥；单值入参内部按单元素列表处理。
+    # 走查 M-12：新增 purchase_allocations（逐条数量，合计必须=下单数量），与旧入参互斥。
+    if payload.purchase_allocations is not None and (payload.purchase_item_ids or payload.purchase_item_id):
+        raise HTTPException(
+            status_code=400,
+            detail="请勿同时提交采购分配明细（purchase_allocations）与 purchase_item_id / purchase_item_ids",
+        )
     if payload.purchase_item_ids and payload.purchase_item_id:
         raise HTTPException(status_code=400, detail="请勿同时提交 purchase_item_id 与 purchase_item_ids")
-    _pid_list = payload.purchase_item_ids or ([payload.purchase_item_id] if payload.purchase_item_id else [])
+    alloc_qty: Optional[dict[int, Decimal]] = None
+    if payload.purchase_allocations is not None:
+        allocs = payload.purchase_allocations
+        if not allocs:
+            raise HTTPException(status_code=400, detail="采购合同分配明细不能为空")
+        _raw_ids = [int(a.purchase_item_id) for a in allocs]
+        if len(set(_raw_ids)) != len(_raw_ids):
+            raise HTTPException(
+                status_code=400, detail="同一采购明细不能重复选择，请合并为一条并填写采购数量",
+            )
+        alloc_qty = {
+            int(a.purchase_item_id): Decimal(str(a.qty)).quantize(Decimal("0.0001"))
+            for a in allocs
+        }
+        _total = sum(alloc_qty.values(), Decimal(0)).quantize(Decimal("0.0001"))
+        _target = Decimal(str(payload.qty)).quantize(Decimal("0.0001"))
+        if _total != _target:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"采购合同分配数量合计为 {_qty_text(_total)}，"
+                    f"与本次下单数量 {_qty_text(_target)} 不一致，请调整各采购合同的下单数量"
+                ),
+            )
     # 去重 + 按 id 升序（加锁顺序硬规则，防交叉死锁）
-    _pids = sorted({int(x) for x in _pid_list})
+    _pids = sorted({int(x) for x in _payload_purchase_ids(payload)})
     plan: list[dict] = []
     po_mode: str = "whole"
     if _pids:
@@ -357,11 +405,12 @@ async def _shipment_plan_purchase(
                 )
             locked.append(pi)
         for pi in locked:
+            _q_for = alloc_qty[int(pi.id)] if alloc_qty is not None else Decimal(str(payload.qty))
             _pc_no = await _shipment_check_purchase_item(
-                db, pi, Decimal(str(payload.qty)), current_user, perms_map,
+                db, pi, _q_for, current_user, perms_map,
             )
             plan.append({
-                "p_item": pi, "qty": Decimal(str(payload.qty)),
+                "p_item": pi, "qty": _q_for,
                 "mode": "whole", "ratio": None, "pc_no": _pc_no,
             })
         po_mode = "whole"
@@ -385,20 +434,25 @@ async def _shipment_write_rows(
     contract: models.SupplyContract,
     place_wh_id: Optional[int],
     current_user: models.User,
+    *,
+    bump_supply_qty: bool = True,
 ) -> bool:
     """写②（供货明细累加）与③④⑤（联动采购下单/累加/回指）；返回「无采购来源」标记。
 
     ⚠️ 本函数**不 commit**：提交点唯一留在 :func:`create_shipment` 末尾。
+    ``bump_supply_qty=False`` 仅用于「待定下单后续定履约转采购同物料」：
+    该下单创建时已累加过 supply_items 的已下单一列，不能重复累加，只补建联动采购单。
     """
     # 按同一份口径累计数量列（写②；与作废/删除回退共用 _shipment_qty_columns）
     # v6：这里只服务「纯供货手工录入」（无关联 PO）。有采购来源的到货由
     #     `purchase.create_arrival → auto_reverse_supply_arrival` 独立累加，
     #     那条路径不经过本函数 ⇒ 两条写入路径互不重叠，不会双计。
-    for col in _shipment_qty_columns(kind, payload.fulfillment):
-        await db.execute(
-            text(f"UPDATE supply_items SET {col} = round(CAST({col} + :q AS NUMERIC), 4) WHERE id = :iid"),
-            {"q": payload.qty, "iid": item.id},
-        )
+    if bump_supply_qty:
+        for col in _shipment_qty_columns(kind, payload.fulfillment):
+            await db.execute(
+                text(f"UPDATE supply_items SET {col} = round(CAST({col} + :q AS NUMERIC), 4) WHERE id = :iid"),
+                {"q": payload.qty, "iid": item.id},
+            )
 
     if plan:
         # 来源采购合同号（多合同时逗号拼接，仅展示；采购单各自记自己的合同）
@@ -570,6 +624,7 @@ async def _shipment_read_after_commit(
 ) -> schemas.SupplyShipmentRead:
     """提交后读回填充（creator / 自动出库单 / unmatched）。"""
     ret = schemas.SupplyShipmentRead.model_validate(ship)
+    await order_sources.fill_stock_sources(db, [ret])
     if ship.created_by is not None:
         username = await db.scalar(
             select(models.User.username).where(models.User.id == ship.created_by)
@@ -601,6 +656,9 @@ async def _shipment_check_purchase_item(
     """单条采购明细的联动守卫：跨合同 ACL / 已匹配占用 / 未下单余量；返回采购合同号。"""
     # 逐条 ACL（跨合同）与占用守卫
     _ensure_purchase_write(current_user, perms_map, pi.contract_id)
+    # 2026-12-29（H-07 复核）：目标采购合同已关闭 ⇒ 拒绝联动采购下单（与 closed 完全冻结同口径）
+    await ensure_contract_open_by_id(
+        db, side="purchase", contract_id=int(pi.contract_id), action="新增联动采购下单")
     occupied = await db.scalar(
         select(models.PurchaseOrder.id)
         .where(
@@ -634,7 +692,7 @@ def _resolve_fulfillment_plan(payload: schemas.SupplyShipmentCreate, kind: str) 
     """
     if kind != "order":
         return None
-    pids = payload.purchase_item_ids or ([payload.purchase_item_id] if payload.purchase_item_id else [])
+    pids = _payload_purchase_ids(payload)
     fp: Optional[str] = payload.fulfillment_plan
     if fp is None:
         fp = FULFILLMENT_PURCHASE if pids else (
@@ -667,6 +725,12 @@ async def _create_shipment_core(
     plan, po_mode = await _shipment_plan_purchase(
         db, item, payload, kind, current_user, perms_map,
     )
+    # 走查 M-12：库存销售分仓计划校验（须在任何写之前完成）。
+    stock_plan: list[dict] = []
+    if payload.stock_sources is not None:
+        if kind != "order" or payload.fulfillment != FULFILLMENT_STOCK:
+            raise HTTPException(status_code=400, detail="只有「库存销售」下单可以提交分仓来源（stock_sources）")
+        stock_plan = await order_sources.plan_stock_sources(db, item=item, payload=payload)
     expected_date_guard(payload.shipment_date, payload.expected_date, "下单日期")
     # 单号：由系统按序号表顺序分配（kind=order -> SO- / kind=arrive -> SA-；供货物流前缀
     # 统一为 S*，与采购到货 AR- 区分）。批 2（Q7 选项甲）起弹窗不再预填/提交单号，
@@ -686,8 +750,13 @@ async def _create_shipment_core(
     #    故**不再** pop；联动时下方写③ 还会把它一并写入 PurchaseOrder.expected_date。
     data.pop("purchase_item_id", None)
     data.pop("purchase_item_ids", None)
+    data.pop("purchase_allocations", None)
+    data.pop("stock_sources", None)
     # ---------- v7：履约方式三态 ----------
     data["fulfillment_plan"] = _resolve_fulfillment_plan(payload, kind)
+    if stock_plan:
+        # 兼容旧字段：from_warehouse_id 记首个源仓（明细在 supply_shipment_stock_sources）
+        data["from_warehouse_id"] = int(stock_plan[0]["warehouse_id"])
     # ---------- 序列号校验（选填）----------
     data["serial_numbers"] = _shipment_check_serials(payload)
     # 用上方归一化后的 kind 覆盖原始值：全函数的分支判断都基于局部变量 kind
@@ -695,6 +764,13 @@ async def _create_shipment_core(
     # Optional[str]，就会出现「按 order 校验、却写入 NULL」的分裂，并撞 NOT NULL 约束。
     data["kind"] = kind
     await _shipment_resolve_place(db, contract, payload, data, kind, ord_rec)
+    # 兼容历史/单仓请求：未显式提交 stock_sources 的库存销售，按 from_warehouse_id 回填一行分仓记录
+    if (kind == "order" and data.get("fulfillment_plan") == FULFILLMENT_STOCK
+            and not stock_plan):
+        stock_plan = [{
+            "warehouse_id": int(data["from_warehouse_id"]),
+            "qty": Decimal(str(payload.qty)).quantize(Decimal("0.0001")),
+        }]
     data["shipment_no"] = no
     # 0108：联动的采购单据要写「实际到仓」。**到货行 from_warehouse_id 为空是设计**（继承下单），
     # 所以这里先解析出真实地点：下单行取自身，到货行取父单的仓。
@@ -713,6 +789,11 @@ async def _create_shipment_core(
     unmatched = await _shipment_write_rows(
         db, ship, item, payload, kind, plan, no, contract, place_wh_id, current_user,
     )
+    if stock_plan:
+        await db.flush()   # 取 ship.id（只 flush 不 commit，提交点仍唯一在末尾）
+        await order_sources.add_stock_source_rows(
+            db, shipment_id=int(ship.id), plan=stock_plan,
+        )
     # 全流程唯一提交点。allocate_no 在此之前抢到的「按前缀行锁」也在这一刻释放。
     # ⚠️ 严禁在此之前插入任何额外 commit()，否则会提前放锁、使 #1 的并发方案失效。
     return ship, unmatched
@@ -1011,6 +1092,77 @@ async def sync_shipment_attachments_to_purchase(
     return {"synced": copied}
 
 
+@router.post("/{cid}/shipments/{order_id}/convert-purchase", response_model=schemas.SupplyShipmentRead,
+             summary="待定供货下单 → 采购同物料（定履约，生成联动采购下单）")
+async def convert_pending_shipment_to_purchase(
+    cid: int,
+    order_id: int,
+    payload: schemas.FulfillmentPurchaseIn,
+    db: AsyncSession = Depends(get_db),
+    current_user: models.User = Depends(make_contract_dep("supply:write")),
+    perms_map: dict = Depends(get_user_contract_perms),
+):
+    """把「待定」的供货下单转为「采购同物料」：逐条选择采购合同与数量（合计=下单数量），
+    同事务生成联动采购下单（回链本供货下单）并累加采购明细 ordered_qty。
+
+    与下单页直接选「采购同物料」同口径：沿用 `_shipment_plan_purchase` 的跨合同 ACL /
+    占用 / 未下单余量校验与 `_shipment_write_rows` 的采购下单生成；
+    区别是**不再**累加 supply_items 的已下单一列（待定下单创建时已累加过）。"""
+    contract = await db.get(models.SupplyContract, cid)
+    if contract is None:
+        raise HTTPException(status_code=404, detail="供货合同不存在")
+    order = await db.scalar(
+        select(models.SupplyShipment).where(
+            models.SupplyShipment.id == int(order_id),
+            models.SupplyShipment.contract_id == cid,
+        ).with_for_update()
+    )
+    if order is None:
+        raise HTTPException(status_code=404, detail="供货下单不存在")
+    if (order.kind or "") != "order":
+        raise HTTPException(status_code=400, detail="只有供货下单可以定履约")
+    if order.voided_at is not None:
+        raise HTTPException(status_code=400, detail="该供货下单已作废，不能定履约")
+    if order.fulfillment_plan != FULFILLMENT_PENDING:
+        raise HTTPException(status_code=400, detail="只有「待定」的供货下单可以转为采购同物料")
+    item = await db.scalar(
+        select(models.SupplyItem).where(
+            models.SupplyItem.id == int(order.item_id),
+            models.SupplyItem.deleted_at.is_(None),   # 软删明细不得参与定履约（守卫：test_deleted_at_read_guard）
+        ).with_for_update()
+    )
+    if item is None or int(item.contract_id) != cid:
+        raise HTTPException(status_code=400, detail="供货明细不存在或不属于本合同")
+    arrived = await db.scalar(
+        select(func.coalesce(func.sum(models.SupplyShipment.qty), 0)).where(
+            models.SupplyShipment.parent_shipment_id == order.id,
+            models.SupplyShipment.kind == "arrive",
+            models.SupplyShipment.voided_at.is_(None),
+        )
+    )
+    if float(arrived or 0) > 1e-9:
+        raise HTTPException(status_code=400, detail="该下单已有到货记录，不能转为采购同物料")
+    if not payload.purchase_allocations:
+        raise HTTPException(status_code=400, detail="请选择采购合同并填写采购数量（合计须等于下单数量）")
+    shim = schemas.SupplyShipmentCreate(
+        item_id=int(order.item_id), qty=float(order.qty), shipment_date=order.shipment_date,
+        expected_date=order.expected_date, kind="order", fulfillment="purchase",
+        to_warehouse_id=order.to_warehouse_id,
+        purchase_allocations=payload.purchase_allocations,
+    )
+    plan, _po_mode = await _shipment_plan_purchase(db, item, shim, "order", current_user, perms_map)
+    if not plan:
+        raise HTTPException(status_code=400, detail="请选择采购合同并填写采购数量")
+    await _shipment_write_rows(
+        db, order, item, shim, "order", plan, order.shipment_no, contract,
+        order.to_warehouse_id, current_user, bump_supply_qty=False,
+    )
+    order.fulfillment_plan = FULFILLMENT_PURCHASE
+    order.fulfillment = "purchase"
+    await db.flush()
+    return await _shipment_commit_and_read(db, order, cid, unmatched=False)
+
+
 @router.get("/{cid}/stock-arrival-candidates", response_model=List[schemas.StockArrivalCandidate])
 async def list_stock_arrival_candidates(
     cid: int, order_id: int, db: AsyncSession = Depends(get_db),
@@ -1048,9 +1200,25 @@ async def list_stock_arrival_candidates(
     ) for a in rows]
 
 
+@router.get("/{cid}/stock-source-options", response_model=List[schemas.StockSourceWarehouseOption],
+            dependencies=[Depends(make_contract_dep("supply:read"))])
+async def list_stock_source_options(cid: int, item_id: int, db: AsyncSession = Depends(get_db)):
+    """库存销售下单页「我方源仓」候选（走查 M-12）。
+
+    只返回：启用、自有、非虚拟仓中，该物资**现有可用数量 > 0** 的仓；
+    数量物料可用量 = 余额 − 有效预留（不含待检量），一物一码 = 在库且未归属任何供货合同的件数。
+    """
+    item = await db.get(models.SupplyItem, int(item_id))
+    if item is None or int(item.contract_id) != int(cid) or item.deleted_at is not None:
+        raise HTTPException(status_code=404, detail="供货明细不存在或不属于本合同")
+    rows = await order_sources.stock_source_warehouses(db, item)
+    return [schemas.StockSourceWarehouseOption(**r) for r in rows]
+
+
 @router.get("/{cid}/stock-arrival-info", response_model=schemas.StockArrivalInfo,
             dependencies=[Depends(make_contract_dep("supply:read"))])
-async def stock_arrival_info(cid: int, order_id: int, db: AsyncSession = Depends(get_db)):
+async def stock_arrival_info(cid: int, order_id: int, db: AsyncSession = Depends(get_db),
+                             user: models.User = Depends(get_current_user)):
     """从库存到货信息：物料跟踪方式、剩余未到货量、各仓可用量（扣预留）。"""
     order = await db.get(models.SupplyShipment, int(order_id))
     if order is None or order.contract_id != cid or (order.kind or "") != "order":
@@ -1067,7 +1235,10 @@ async def stock_arrival_info(cid: int, order_id: int, db: AsyncSession = Depends
         )
     )
     remaining = max(0.0, float(order.qty or 0) - float(arrived or 0))
-    whs = (await db.execute(select(models.Warehouse).order_by(models.Warehouse.id))).scalars().all()
+    whs = (await db.execute(
+        select(models.Warehouse).where(models.Warehouse.is_active.is_(True)).order_by(models.Warehouse.id)
+    )).scalars().all()
+    show_cost = has_permission(user, "warehouse:read") or has_permission(user, ADMIN_CODE)
     opts = []
     if (mat.tracking_mode or "quantity") != "serial":
         for w in whs:
@@ -1077,9 +1248,20 @@ async def stock_arrival_info(cid: int, order_id: int, db: AsyncSession = Depends
             res = await stock_reservation.reserved_qty(db, int(mat.id), int(w.id))
             if bal <= 0:
                 continue
+            uc = None
+            if show_cost:
+                amt = await db.scalar(
+                    select(func.coalesce(func.sum(models.StockBalance.amount), 0)).where(
+                        models.StockBalance.material_id == int(mat.id),
+                        models.StockBalance.warehouse_id == int(w.id),
+                    )
+                )
+                if bal > 0:
+                    uc = float((Decimal(str(amt or 0)) / Decimal(str(bal))).quantize(Decimal("0.000001")))
             opts.append(schemas.StockArrivalWarehouseOption(
                 warehouse_id=int(w.id), warehouse_name=w.name,
                 qty=float(bal), reserved=float(res), available=float(bal - res),
+                unit_cost=uc,
             ))
     return schemas.StockArrivalInfo(
         material_id=int(mat.id), material_name=mat.name,
@@ -1274,6 +1456,7 @@ async def list_shipments(cid: int,
                 sr.linked_purchase_expected_date = ed
     # 0108：发货仓名（到货行 from_warehouse_id 为空 = 继承下单，前端显示「同下单」）
     await fill_warehouse_names(db, out, fields=(("from_warehouse_id", "from_warehouse_name"),))
+    await order_sources.fill_stock_sources(db, out)   # 走查 M-12：分仓来源明细
     for sr in out:
         if sr.kind == "arrive" and not sr.from_warehouse_name:
             parent = next((x for x in out if x.id == sr.parent_shipment_id), None)
@@ -1428,6 +1611,11 @@ async def delete_shipment(
     )
     if not ship:
         raise HTTPException(status_code=404, detail="记录不存在")
+    # 守卫 -1（2026-12-28 走查 H-02）：作废行不可再删除 —— 作废时已回退过累计量，
+    # 再删会二次扣减 delivered_qty / arrived_qty（并二次删联动采购单）。作废即终态。
+    if ship.voided_at is not None:
+        raise HTTPException(status_code=400,
+                            detail="该下单/到货已作废，不能再删除（作废时已回退累计量）")
     # 守卫 0（P0/R-0228）：已打印的单据不允许删除 —— 删了号会被重新分配，与纸面单据冲突。
     # ⚠️ 必须在任何写操作之前：下面的级联会真删行。
     await refuse_if_printed(db, label=f"单据 {ship.shipment_no}", record_no=ship.shipment_no)

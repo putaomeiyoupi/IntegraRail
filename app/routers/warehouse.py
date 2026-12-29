@@ -89,7 +89,7 @@ _OUTBOUND_LABELS = (("project_out", "项目领用"), ("sale_out", "销售出库�
 _DOC_STATUS_LABELS = (("draft", "草稿"), ("posted", "已过账"), ("void", "已作废"))
 _TRANSFER_STATUS_LABELS = (("draft", "草稿"), ("shipped", "在途"), ("received", "已接收"), ("void", "已作废"))
 _STOCKTAKE_STATUS_LABELS = (
-    ("draft", "草稿"), ("counting", "初盘中"), ("recheck", "待复盘"), ("posted", "已调账"), ("void", "已作废"),
+    ("draft", "草稿"), ("counting", "初盘中"), ("recheck", "待复盘"), ("posted", "已过账"), ("void", "已作废"),
 )
 _MOVE_BIZ_LABELS = {
     "init": "期初",
@@ -105,6 +105,8 @@ _MOVE_BIZ_LABELS = {
     # B5-35：退回类业务码（wh_return.py 写入）
     "out_purchase_return": "采购退货出库", "in_purchase_return": "采购退货入库",
     "out_return": "客户退回出库",
+    # 2026-12-28（走查 M-15）：待检台账 / 检验放行
+    "in_return_pending": "客户退回待检", "inspect_release": "检验放行",
 }
 
 

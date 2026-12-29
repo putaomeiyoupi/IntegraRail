@@ -312,6 +312,11 @@ async def delete_order(
     )
     if not order:
         raise HTTPException(status_code=404, detail="记录不存在")
+    # 守卫 -1（2026-12-28 走查 H-02）：作废行不可再删除 —— 作废已回退 ordered_qty 并作废联动供货单，
+    # 再删会二次扣减并二次删/解链联动单。作废即终态。
+    if order.voided_at is not None:
+        raise HTTPException(status_code=400,
+                            detail="该采购下单已作废，不能再删除（作废时已回退已下单数量）")
     # 守卫 0（P0/R-0228）：已打印的下单不允许删除（号会被重新分配，纸面重号）。
     await refuse_if_printed(db, label=f"采购下单 {order.order_no}", record_no=order.order_no)
 

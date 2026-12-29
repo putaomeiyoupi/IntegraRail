@@ -352,7 +352,7 @@ async def void_inbound(oid: int, payload: Optional[dict] = None,
 async def delete_inbound(oid: int, db: AsyncSession = Depends(get_db)):
     order = await _get_inbound(db, oid)
     if order.status != DOC_DRAFT:
-        raise HTTPException(400, "只有草稿状态的入库单可以删除；已过账请作废")
+        raise HTTPException(400, "只有草稿可以删除；已过账不能作废或删除，请用反向单据冲抵后重新录入")
     _assert_doc_follows_source(order, "入库单")
     await db.delete(order)
     await db.commit()

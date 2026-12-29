@@ -222,6 +222,8 @@ from . import wh_master  # noqa: E402
 router.include_router(wh_master.router)
 from . import wh_stock  # noqa: E402
 router.include_router(wh_stock.router)
+from . import wh_pending  # noqa: E402  —— 数量物料待检量台账/检验放行（2026-12-28 M-15）
+router.include_router(wh_pending.router)
 
 from . import wh_inbound  # noqa: E402
 router.include_router(wh_inbound.router)

@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import MAX_AMOUNT, MAX_QTY, ORMModel
 
@@ -111,6 +111,9 @@ class OutboundCreate(BaseModel):
 
 
 class OutboundUpdate(BaseModel):
+    # 2026-12-28（走查 H-06）：显式拒绝未知字段 —— 此前 biz_type 被静默忽略，
+    # 界面能改却从未生效；现编辑时业务类型禁用且不提交，若仍有客户端提交 biz_type 直接 422。
+    model_config = ConfigDict(extra="forbid")
     # 同 InboundUpdate：草稿可改仓（改到客户仓时 to_customer_id 必须为空，由端点校验）
     warehouse_id: Optional[int] = None
     recipient: Optional[str] = Field(default=None, max_length=120)

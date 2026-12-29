@@ -358,20 +358,38 @@ def make_contract_dep(code: str):
     合并逻辑仍只在 ``effective_contract_codes`` 一处。
     """
     ct = _contract_type_from_code(code)
-    dep = require_contract_permission(code, ct)
+    base = require_contract_permission(code, ct)
+
+    async def checker(
+        cid: int,
+        user: models.User = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
+        perms_map: dict = Depends(get_user_contract_perms),
+    ) -> models.User:
+        await base(cid, user, db, perms_map)
+        # 2026-12-28（H-07 口径 A）：合同级**写**依赖统一挡「已关闭」合同 ——
+        # closed 只读，恢复走管理员 reopen（POST /{side}-contracts/{cid}/reopen）。
+        # 单点收口：所有 downstream 写端点都挂本依赖，新增写端点自动受保护。
+        if code.endswith(":write"):
+            from .contract_rules import ensure_contract_open_by_id
+            await ensure_contract_open_by_id(
+                db, side=ct.value, contract_id=cid, action="执行该写操作"
+            )
+        return user
+
     # 给内部 closure 打标记（FastAPI 把 closure 存为 Depends.dependency 可反射），
     # A-AC8 路由扫描护栏据此识别「合同级依赖」。
     try:
-        setattr(dep, "acl_scope", "contract")
-        setattr(dep, "acl_code", code)
-        setattr(dep, "acl_contract_type", ct.value)
+        setattr(checker, "acl_scope", "contract")
+        setattr(checker, "acl_code", code)
+        setattr(checker, "acl_contract_type", ct.value)
     except Exception:  # noqa: BLE001 -- 极少数情况下闭包不可写属性时忽略，不影响鉴权
         pass
-    return dep
+    return checker
 
 
 # ------------------------- 明细级依赖工厂（路径为 /items/{item_id}/... 的子资源） -------------------------
-def make_contract_item_dep(code: str, *, item_model):
+def make_contract_item_dep(code: str, *, item_model, block_if_closed: bool = False):
     """返回 FastAPI 依赖：在某合同**明细**上校验 ``code``，ContractType 由 code 前缀自动推导。
 
     用于「明细级」路由（路径形如 ``/items/{item_id}/...`` 或 ``/items/{item_id}``，
@@ -420,6 +438,14 @@ def make_contract_item_dep(code: str, *, item_model):
             is_super_admin=is_super_admin,
         )
         if code in effective:
+            # 2026-12-28（H-07 口径 A）：删除/调整明细这类「纯写」端点由调用方置
+            # block_if_closed=True ⇒ 合同已关闭时 400；改备注（update 明细）刻意不加，
+            # 关闭后仍允许按编辑边界只改备注（已由 ensure_item_edit 限定）。
+            if block_if_closed:
+                from .contract_rules import ensure_contract_open_by_id
+                await ensure_contract_open_by_id(
+                    db, side=ct.value, contract_id=contract_id, action="修改或删除该明细"
+                )
             return user
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

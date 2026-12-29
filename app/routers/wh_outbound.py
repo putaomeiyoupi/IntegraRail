@@ -589,7 +589,7 @@ async def void_outbound(oid: int, payload: Optional[dict] = None,
 async def delete_outbound(oid: int, db: AsyncSession = Depends(get_db)):
     order = await _get_outbound(db, oid)
     if order.status != DOC_DRAFT:
-        raise HTTPException(400, "只有草稿状态的出库单可以删除；已过账请作废")
+        raise HTTPException(400, "只有草稿可以删除；已过账不能作废或删除，请用反向单据冲抵后重新录入")
     _assert_doc_follows_source(order, "出库单")
     # B5-32：多态关联无外键不级联 —— 删草稿单必须同步清 wh_doc_assets，否则留孤儿（资产详情多一条空单号）
     await db.execute(sa_delete(models.WhDocAsset).where(

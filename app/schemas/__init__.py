@@ -53,7 +53,7 @@ from .logistics import (
     ArrivalForSignoff, ArrivalForTransfer, PurchaseArrivalCreate, PurchaseArrivalRead, PurchaseCandidateItem,
     PurchaseOrderCreate, PurchaseOrderRead, PurchaseOrderUpdate, PurchaseSignoffCreate, PurchaseSignoffRead,
     SerialsUpdate, ShipmentUpdate, SupplyOrderOption,
-    SkuConversionCreate, SkuConversionPreview, SkuConversionRead, StockArrivalCandidate, StockArrivalCreate, StockArrivalInfo, StockArrivalWarehouseOption, SupplyShipmentCreate, SupplyShipmentRead, TransferRecordCreate, TransferRecordRead,
+    PurchaseAllocationIn, FulfillmentPurchaseIn, SkuConversionCreate, SkuConversionPreview, SkuConversionRead, StockArrivalCandidate, StockArrivalCreate, StockArrivalInfo, StockArrivalWarehouseOption, StockSourceIn, StockSourceWarehouseOption, SupplyShipmentCreate, SupplyShipmentRead, ShipmentStockSourceRead, TransferRecordCreate, TransferRecordRead,
     SupplyArrivalSourceRead,
 )
 from .finance import (
@@ -122,7 +122,7 @@ from .ingest import (
 from .warehouse import (  # noqa: F401
     InboundCreate, InboundItemIn, InboundItemRead, InboundRead, InboundUpdate,
     LocationCreate, LocationRead, LocationUpdate, OutboundCreate, OutboundItemIn, OutboundItemRead,
-    OutboundRead, OutboundUpdate, StockBalanceRead, StockMoveRead, StockReservationRead, StocktakeCountIn,
+    OutboundRead, OutboundUpdate, StockBalanceRead, StockMoveRead, StockPendingLogRead, PendingReleaseIn, PendingReleaseRead, StockReservationRead, StocktakeCountIn,
     InventoryAssetRead, AssetConfirmIn, AssetReprintIn, AssetReprintRead, PurchaseReturnCreate,
     ReturnCreate, ReturnItemIn,
     StocktakeScanIn, StocktakeScanRead, StocktakeIssueRead, StocktakeResolveIn,

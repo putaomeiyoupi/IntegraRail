@@ -28,6 +28,7 @@ from ..deps import get_current_user
 from ..cate_levels import MAX_CATE_LEVEL, CATE_LABELS  # 分类层级容量「单一真源」
 from .. import models, schemas
 
+from ..contract_rules import ensure_contract_open_by_id
 router = APIRouter(prefix="/categories", tags=["供货合同分类"])
 
 
@@ -45,6 +46,8 @@ async def _ensure_contract_scope(db: AsyncSession, request: Request, user: model
     need = "supply:write" if need_write else "supply:read"
     if need not in codes:
         raise HTTPException(status_code=403, detail=f"无权访问该供货合同的分类（缺 {need}）")
+    if need_write:
+        await ensure_contract_open_by_id(db, side="supply", contract_id=cid, action="维护合同分类")
 
 
 @router.get("", response_model=List[schemas.CategoryRead])

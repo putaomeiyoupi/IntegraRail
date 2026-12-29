@@ -55,6 +55,14 @@ async function renderAuditCenter(sel){
 }
 function setAuditTab(t){ _audit.tab=t; _audit.page=1; renderAuditCenter(); }
 
+/** 2026-12-28（走查 L-06）：跨模块引导 —— 打印管理页「打印记录」→ 用户管理 → 审计查询 → 打印日志。 */
+function openPrintLog(){
+  _audit.tab = "printlog"; _audit.page = 1;
+  if(global.App && global.App.showUserManage) global.App.showUserManage();
+  if(global.Users && global.Users.setSubTab) global.Users.setSubTab("audit");
+  else renderAuditCenter("#um_audit");
+}
+
 /* ① 权限变更（contract_permission_audit） */
 async function renderAuditPerm(){
   const box=$("#auditSub"); if(!box) return;
@@ -862,6 +870,7 @@ async function arcLoadRuns(){
     _auditEmpty,
     renderAuditCenter,
     setAuditTab,
+    openPrintLog,
     renderAuditPerm,
     renderAuditRounding,
     renderAuditPrintLog,

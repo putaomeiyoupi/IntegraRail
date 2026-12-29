@@ -17,6 +17,8 @@ const MAT_COLS=[
   {k:'name', t:'名称', ty:'text'},
   {k:'spec', t:'型号规格', ty:'text'},
   {k:'brand', t:'品牌', ty:'text'},
+  // 2026-12-28（走查 L-03/L-05）：版本标签（同名+同规格+同品牌的两代配比靠它共存），列表可筛。
+  {k:'version_tag', t:'版本', ty:'text'},
   {k:'unit', t:'单位', ty:'text'},
   {k:'category', t:'类别', ty:'text'},
   // v6：逐编码的整件计量标志（由散件反推整件时决定移交数量是否取整）
@@ -26,6 +28,8 @@ const MAT_COLS=[
   // R-0291：记账模式（serial=一物一码 / quantity=数量记账）。列表直接显示中文，
   //   避免出现 serial/quantity 这种只有开发看得懂的裸值。
   {k:'tracking_mode', t:'记账模式', ty:'text'},
+  // 2026-12-28（走查 L-05）：停用状态列（此前停用与在用只能靠整行灰字混排辨识，无法只看在用/已停用）。
+  {k:'is_active', t:'状态', ty:'text'},
 ];
 /** 参考价手动刷新（R-0326）：只读缓存，不影响库存金额与均价。
  *
@@ -86,6 +90,8 @@ function matFltPass(m){
       // bool 列按业务中文展示筛选，别让用户看到 "true"/"false"
       const v = col.k==='is_whole_unit'
         ? (m[col.k]===false ? '可分割' : '整件')
+        : col.k==='is_active'
+        ? (m[col.k]===false ? '已停用' : '在用')
         : (m[col.k]==null?'':String(m[col.k]));
       if(!flt.has(v)) return false;
     }
@@ -123,19 +129,24 @@ function renderMatTable(){
   head+='<th>参考价</th><th>附件</th><th>操作</th></tr>';
   let body='';
   if(!visible.length){
-    body=`<tr><td colspan="${MAT_COLS.length+2}" class="muted tac u-p18" >无匹配记录</td></tr>`;
+    body=`<tr><td colspan="${MAT_COLS.length+3}" class="muted tac u-p18" >无匹配记录</td></tr>`;
   }else{
     const canW = !global.canPerm || global.canPerm("material:write");
+    // 2026-12-28（走查 M-04）：被其它物资 supersedes_material_id 指向的旧码按规则不可再启用 —— 全集判定
+    const supersededIds = new Set((_matAll || []).map(x => Number(x.supersedes_material_id)).filter(Boolean));
     pageRows.forEach(m=>{
+      const _isSuperseded = supersededIds.has(Number(m.id));
       const writeBtns = canW
         ? `<button class="ghost sm" data-act="Materials.openMaterialForm" data-args="${escA(JSON.stringify([(m.id)]))}">编辑</button> <button class="ghost sm" data-act="Materials.materialBom" data-args="${escA(JSON.stringify([(m.id)]))}">套装组成</button> <button class="ghost sm" data-act="Materials.openCopyMaterialForm" data-args="${escA(JSON.stringify([(m.id)]))}" title="复制属性与直接子件，生成新编码（L2 下改配比的唯一出口）">复制为新编码</button> ${m.is_active===false
-        ? `<button class="ghost sm" data-act="Materials.activateMaterial" data-args="${escA(JSON.stringify([(m.id)]))}">启用</button>`
+        ? (_isSuperseded
+            ? `<button class="ghost sm" disabled title="该物资已被新编码替代，按规则不可再启用；如确需再用请新建物资">启用</button>`
+            : `<button class="ghost sm" data-act="Materials.activateMaterial" data-args="${escA(JSON.stringify([(m.id)]))}">启用</button>`)
         : `<button class="sm u-btn-bad" data-act="Materials.deleteMaterial" data-args="${escA(JSON.stringify([(m.id)]))}">停用</button>`}`
         : "";
       // R-0366：停用行加**整行** class（mat-off），不再只靠名称列一行灰色小字 ——
       //   长列表扫视时那行小字极易漏看。名称列标记保留（无障碍/复制文本时仍有字面说明）。
       const offCls = m.is_active===false ? ' class="mat-off"' : '';
-      body+=`<tr${offCls}><td>${esc(m.code)}</td><td>${esc(m.name)}${m.is_active===false?' <span class="muted u-fs12">（已停用）</span>':''}</td><td>${esc(m.spec)}</td><td>${esc(m.brand||'')}</td><td>${esc(m.unit)}</td><td>${esc(m.category)}</td><td>${m.has_bom?(m.is_whole_unit===false?'可拆':'整件'):'—'}</td><td>${m.tracking_mode==='serial'?'一物一码':'数量记账'}</td><td>${m.ref_price!=null?fmt(m.ref_price):'—'}</td><td>${matAttCell(m.attachments)}</td><td><button class="ghost sm" data-act="Materials.materialHistory" data-args="${escA(JSON.stringify([(m.id)]))}">过往统计</button> <button class="ghost sm" data-act="Materials.refreshRefPrice" data-args="${escA(JSON.stringify([(m.id)]))}" title="按近 90 天到货加权重算（只读，不影响记账）">刷参考价</button> ${writeBtns}</td></tr>`;
+      body+=`<tr${offCls}><td>${esc(m.code)}</td><td>${esc(m.name)}${m.is_active===false?' <span class="muted u-fs12">（已停用）</span>':''}</td><td>${esc(m.spec)}</td><td>${esc(m.brand||'')}</td><td>${esc(m.version_tag||'—')}</td><td>${esc(m.unit)}</td><td>${esc(m.category)}</td><td>${m.has_bom?(m.is_whole_unit===false?'可拆':'整件'):'—'}</td><td>${m.tracking_mode==='serial'?'一物一码':'数量记账'}</td><td>${m.is_active===false?'<span class="muted">已停用</span>':'在用'}</td><td>${m.ref_price!=null?fmt(m.ref_price):'—'}</td><td>${matAttCell(m.attachments)}</td><td><button class="ghost sm" data-act="Materials.materialHistory" data-args="${escA(JSON.stringify([(m.id)]))}">过往统计</button> ${canW?`<button class="ghost sm" data-act="Materials.refreshRefPrice" data-args="${escA(JSON.stringify([(m.id)]))}" title="按近 90 天到货加权重算并写回参考价缓存（不影响记账）">刷参考价</button> `:''}${writeBtns}</td></tr>`;
     });
   }
   const he=$("#matHead"), bo=$("#matBody");
@@ -181,7 +192,8 @@ const _cf = window.ColFilter.scaffold({
   rows:()=>_matAll,
   // v6/D3：列筛选的候选值与 `matFltPass` 必须同一口径（业务中文），
   // 否则浮层列 true/false、过滤集却按「整件 / 可分割」比对 ⇒ 一勾就空表。
-  rowFields:m=>({...m, is_whole_unit: m.is_whole_unit===false ? '可分割' : '整件'}),
+  rowFields:m=>({...m, is_whole_unit: m.is_whole_unit===false ? '可分割' : '整件',
+                 is_active: m.is_active===false ? '已停用' : '在用'}),
   filters:_matFilters, vals:_matFltVals,
   render:()=>{ renderMatTable(); renderMatActiveFilters(); },
   toggle:'toggleMatColFilter', clearOne:'clearMatColFilter', refresh:'refreshMatColFltList', all:'matColFltAll',
@@ -458,24 +470,20 @@ function openCopyMaterialForm(mid){
   const cur = m.version_tag ? ` · ${esc(m.version_tag)}` : "";
   openModal(`<div class="sec-title">复制为新编码（含套装组成）</div>
     <div class="muted u-fs12 u-mb10">源物资：<b>${esc(m.code)}</b> ${esc(m.name)}${cur}${m.is_active===false?'（已停用）':''}</div>
-    <label>新编码 <span class="u-cbad2">*</span></label>
-    <input id="cp_code" maxlength="40" placeholder="如 M010" autocomplete="off">
+    <div class="muted u-fs12 u-mb10">新编码由系统按编号规则自动分配（无需手填）。</div>
     <label>版本（可选；同名同规格的两代配比靠它区分）</label>
     <input id="cp_vtag" maxlength="20" placeholder="如 B" autocomplete="off">
     <label>名称（默认与源物资相同）</label>
     <input id="cp_name" value="${esc(m.name||'')}">
-    <label class="d-flex u-aic"><input type="checkbox" id="cp_deact" class="libtag-ck u-wauto" checked> 复制后停用源物资（旧码只退役、不回修）</label>
+    <label class="d-flex u-aic"><input type="checkbox" id="cp_deact" class="libtag-ck u-wauto"> 复制后停用源物资（旧码只退役、不回修；默认不停用）</label>
     <div id="cp_err" class="err"></div>
     <button class="u-mt14" data-act="Materials.saveCopyMaterial" data-args="${escA(JSON.stringify([mid]))}">复制</button>`);
 }
 async function saveCopyMaterial(mid){
   const err=$("#cp_err"); if(err) err.textContent="";
-  const code=($("#cp_code").value||"").trim();
-  if(!code){ err.textContent="新编码必填"; return; }
   const vtag=($("#cp_vtag").value||"").trim();
   const name=($("#cp_name").value||"").trim();
   const body={
-    code: code,
     version_tag: vtag || null,
     name: name || null,
     deactivate_source: !!($("#cp_deact") && $("#cp_deact").checked),
@@ -493,7 +501,7 @@ async function saveCopyMaterial(mid){
 /* ---------- 物资 Excel 导入 ---------- */
 function openImportMaterials(){
   openModal(`<div class="sec-title">导入物资（Excel）</div>
-    <div class="muted u-fs12 u-mv6-10" >支持列：<b>名称</b>、<b>型号规格</b>、<b>品牌</b>、<b>单位</b>、<b>类别</b>、<b>版本（可选）</b>、<b>整件计量（可选）</b>。<b>名称/型号规格/品牌/单位/类别为必填</b>（任一缺失该行记「失败」，其余行照常导入；模板须包含这五列，缺列则整批无法导入；版本列可留空）。<b>整件计量</b>填「是 / 否」（或 true / false、1 / 0），留空默认「是」＝由散件反推整件时数量只取整数；填「否」允许小数。系统按「<b>名称 + 型号规格 + 品牌 + 版本</b>」<b>四元组</b>去重（忽略大小写与空格），新增物资自动编码。<b>请勿填写编码列</b>——若检测到编码列会忽略其内容并给出提示。</div>
+    <div class="muted u-fs12 u-mv6-10" >支持列：<b>名称</b>、<b>型号规格</b>、<b>品牌</b>、<b>单位</b>、<b>类别</b>、<b>版本（可选）</b>、<b>成品交付（可选，原「整件计量」）</b>、<b>停用状态（可选）</b>、<b>记账模式（可选）</b>。<b>名称 / 单位 / 类别</b>为必需列（模板缺这三列任一则整批无法导入）；<b>型号规格 / 品牌</b>缺失则该行记「失败」、其余行照常导入。「成品交付」填「是 / 否」（或 true / false、1 / 0），留空默认「是」＝由散件反推整件时数量只取整数；「否」允许小数；「停用状态」填「已停用」的行跳过不导入；「记账模式」填「一物一码 / 数量记账」，留空默认「数量记账」（填了无法识别的值该行记「失败」）。系统按「<b>名称 + 型号规格 + 品牌 + 版本</b>」<b>四元组</b>去重（忽略大小写与空格），新增物资自动编码。<b>请勿填写编码列</b>——若检测到编码列会忽略其内容并给出提示。</div>
     <div class="d-flex u-row-mb u-mb10var" >
       <button class="sm" data-act="Common.exportXlsx" data-args="[&quot;/export/materials-template&quot;, &quot;物资导入模板.xlsx&quot;]">下载导入模板</button>
       <span class="muted u-fs12">（按模板填写后上传）</span>
@@ -555,6 +563,8 @@ async function openMaterialForm(id){
     <label>型号规格<span >*</span></label><input id="m_spec" value="${m?esc(m.spec):''}">
     <label>品牌（选择或输入新值）<span >*</span></label>
     <div class="combo"><input id="m_brand" class="combo-input" value="${m?esc(m.brand||''):''}" placeholder="选择或输入" autocomplete="off"><div id="m_brand_box" class="combo-list"></div></div>
+    <label>版本（选填）</label>
+    <input id="m_version" maxlength="20" value="${m?esc(m.version_tag||''):''}" placeholder="如 V1 / 2026 款；同名同规格同品牌的不同配比靠它区分">
     <label>单位（选择或输入新值）${id?"":"<span class=\"u-cbad2\">*</span>"}</label>
     <div class="combo"><input id="m_unit" class="combo-input" value="${m?esc(m.unit):''}" placeholder="选择或输入（必填）" autocomplete="off"><div id="m_unit_box" class="combo-list"></div></div>
     <label>类别（选择或输入新值）${id?"":"<span class=\"u-cbad2\">*</span>"}</label>
@@ -618,6 +628,8 @@ async function saveMaterial(id){
     name:$("#m_name").value.trim(),
     spec:$("#m_spec").value.trim()||null,
     brand:$("#m_brand").value.trim()||null,
+    // 2026-12-28（走查 L-03）：版本（查重第四维）——此前表单无入口，撞四元组只能改别的字段。
+    version_tag:($("#m_version")?$("#m_version").value:"").trim()||null,
     unit:$("#m_unit").value.trim()||null,
     category:$("#m_category").value.trim()||null,
     // v6：逐编码的整件计量标志（新增与编辑都要提交，默认勾选＝True）
@@ -639,6 +651,7 @@ async function saveMaterial(id){
       const patch={name:body.name};
       if(body.spec!==null) patch.spec=body.spec;
       if(body.brand!==null) patch.brand=body.brand;
+      patch.version_tag=body.version_tag;   // L-03：编辑也可补填/清空版本（传 null = 清空）
       if(body.unit!==null) patch.unit=body.unit;
       if(body.category!==null) patch.category=body.category;
       patch.is_whole_unit=body.is_whole_unit;   // v6：编辑时同样允许逐编码改标志
@@ -678,7 +691,8 @@ async function deleteMaterial(mid){
   const ok=await confirmOverlay(
     `停用物资「${label}」？\n` +
     `· 停用后从新增明细的物资下拉中消失（编码不复用）；\n` +
-    `· 历史合同明细与过往统计不受影响；可随时重新启用。`);
+    `· 已有库存的出入库/调拨会被拦（请先清零库存）；\n` +
+    `· 历史合同明细与过往统计不受影响；被新编码替代的旧码不可再启用，普通停用可再启用。`);
   if(!ok) return;
   try{
     await api("/materials/"+mid, {method:"DELETE"});

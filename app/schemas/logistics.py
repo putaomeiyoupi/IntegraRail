@@ -10,6 +10,22 @@ from datetime import date, datetime
 from pydantic import BaseModel, Field
 from typing import List, Literal, Optional
 
+class PurchaseAllocationIn(BaseModel):
+    """供货下单 → 采购合同分配（走查 M-12）：每条采购明细一个下单数量。
+
+    提交 ``purchase_allocations`` 时，各条 ``qty`` 合计必须等于供货下单数量 ``qty``；
+    与旧的 ``purchase_item_id`` / ``purchase_item_ids`` 互斥。
+    """
+    purchase_item_id: int
+    qty: float = Field(gt=0, le=MAX_QTY)
+
+
+class StockSourceIn(BaseModel):
+    """库存销售下单 → 我方源仓分配（走查 M-12）：每个仓库一个出库数量。"""
+    warehouse_id: int
+    qty: float = Field(gt=0, le=MAX_QTY)
+
+
 class SupplyShipmentCreate(BaseModel):
     item_id: int
     # 单号：不接收客户端提交（批 2，Q7 选项甲）——由后端按 SO/SA 模板在锁内分配，
@@ -46,7 +62,13 @@ class SupplyShipmentCreate(BaseModel):
     #     否则 SupplyShipment(**data) 会抛 TypeError: invalid keyword argument。
     purchase_item_id: Optional[int] = None  # 兼容旧单明细入参；非空则联动创建采购下单
     # P3：多合同多明细联动（与 purchase_item_id 互斥；两者都给 ⇒ 400）
+    # ⚠️ 旧入参语义：每条采购明细都按整单数量联动（历史行为，保留兼容）；
+    #    新页面改用 purchase_allocations（逐条分配数量、合计=下单数量）。
     purchase_item_ids: Optional[List[int]] = None
+    # 走查 M-12：采购合同分配（与 purchase_item_id / purchase_item_ids 互斥）
+    purchase_allocations: Optional[List[PurchaseAllocationIn]] = None
+    # 走查 M-12：库存销售的我方源仓分配（与 from_warehouse_id 二选一，优先分仓明细）
+    stock_sources: Optional[List[StockSourceIn]] = None
     # 预计到货日期（下单时手填）。2026-10-15 起为**真实列** supply_shipments.expected_date：
     # 不论是否联动采购，该值都落供货下单自身；若选了采购明细，还会一并写入联动生成的
     # 采购单 PurchaseOrder.expected_date（两侧同源同值，见 routers/supply.py::create_shipment）。
@@ -70,6 +92,9 @@ class StockArrivalWarehouseOption(BaseModel):
     qty: float = 0.0
     reserved: float = 0.0
     available: float = 0.0
+    # 2026-12-29：该仓该物资当前移动加权均价（仅持 warehouse:read / admin 返回；合同只读为 null）
+    # 同一物料不同仓可能有不同均价，选仓时需展示，避免误以为全库一个价。
+    unit_cost: Optional[float] = None
 
 
 class StockArrivalInfo(BaseModel):
@@ -79,6 +104,11 @@ class StockArrivalInfo(BaseModel):
     tracking_mode: Optional[str] = None
     remaining: float = 0.0
     warehouses: List[StockArrivalWarehouseOption] = []
+
+
+class FulfillmentPurchaseIn(BaseModel):
+    """待定供货下单 → 采购同物料（定履约）：逐条采购合同数量，合计必须等于待定下单数量。"""
+    purchase_allocations: List[PurchaseAllocationIn] = Field(default_factory=list)
 
 
 class StockArrivalCreate(BaseModel):
@@ -124,6 +154,24 @@ class SkuConversionRead(ORMModel):
     voided_at: Optional[datetime] = None
 
 
+class ShipmentStockSourceRead(ORMModel):
+    """库存销售下单的分仓来源明细（走查 M-12）。"""
+    warehouse_id: int
+    warehouse_code: Optional[str] = None
+    warehouse_name: Optional[str] = None
+    qty: float
+
+
+class StockSourceWarehouseOption(BaseModel):
+    """下单页「我方源仓」候选（走查 M-12）：自有仓 + 该物资现有可用数量。"""
+    warehouse_id: int
+    warehouse_code: Optional[str] = None
+    warehouse_name: Optional[str] = None
+    qty: float = 0.0  # 现有可用数量（数量物料扣预留；一物一码=在库未分配件数）
+    unit: Optional[str] = None
+    tracking_mode: str = "quantity"
+
+
 class SupplyShipmentRead(ORMModel):
     id: int
     contract_id: int
@@ -137,6 +185,8 @@ class SupplyShipmentRead(ORMModel):
     receiver: Optional[str] = None
     from_warehouse_id: Optional[int] = None
     from_warehouse_name: Optional[str] = None  # 派生：仓名（到货行留空时服务端回填下单仓名）
+    # 走查 M-12：库存销售下单的分仓来源明细（单仓/历史单也会回一行）
+    stock_sources: List[ShipmentStockSourceRead] = []
     to_warehouse_id: Optional[int] = None
     to_warehouse_name: Optional[str] = None  # 派生：目的仓名
     fulfillment: Optional[str] = None  # purchase / stock

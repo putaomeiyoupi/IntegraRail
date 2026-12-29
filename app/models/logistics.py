@@ -98,6 +98,35 @@ class SupplyShipment(Base):  # 供货下单 / 到货跟踪（我方 -> 甲方）
     )
 
 
+class SupplyShipmentStockSource(Base):
+    """库存销售下单的我方源仓分配（2026-12-28 走查 M-12 页面改造）。
+
+    库存销售单可以指定多个我方仓、每个仓出多少：本表记录该计划（`shipment_id` 仅指
+    ``kind='order'`` 行）；`qty` 合计 = 下单数量，且每行 ≤ 该仓当时可用数量。
+    兼容：历史单/单仓调用若未显式给分仓明细，仍以 ``supply_shipments.from_warehouse_id``
+    回填一行（qty = 下单数量）。真实出库仍在「从库存到货」时按仓确认。
+    """
+    __tablename__ = "supply_shipment_stock_sources"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    shipment_id: Mapped[int] = mapped_column(
+        ForeignKey("supply_shipments.id", name="fk_ssss_shipment", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    warehouse_id: Mapped[int] = mapped_column(
+        ForeignKey("warehouses.id", name="fk_ssss_warehouse", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
+    qty: Mapped[Decimal] = mapped_column(NUMERIC(14, 4), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("shipment_id", "warehouse_id", name="uq_ssss_ship_wh"),
+    )
+
+
 class TransferRecord(Base):  # 移交记录
     __tablename__ = "transfer_records"
     id: Mapped[int] = mapped_column(primary_key=True)

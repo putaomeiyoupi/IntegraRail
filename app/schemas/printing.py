@@ -34,6 +34,8 @@ class PrintTemplateUpdate(BaseModel):
     bg: Optional[str] = None
     clear_bg: bool = False
     is_default: Optional[bool] = None
+    # 2026-12-28（走查 M-18）：停用/启用切换（停用同时清默认；已停用不可设为默认）
+    is_active: Optional[bool] = None
 
 
 class PrintTemplateRead(ORMModel):
@@ -44,6 +46,7 @@ class PrintTemplateRead(ORMModel):
     config: dict = Field(default_factory=dict)
     bg_key: Optional[str] = None
     is_default: bool = False
+    is_active: bool = True
     created_by: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None

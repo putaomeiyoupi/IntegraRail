@@ -296,10 +296,15 @@ def build_materials_xlsx(materials):
     wb = Workbook()
     ws = wb.active
     ws.title = "物资库"
-    headers = ["编码", "名称", "型号规格", "品牌", "单位", "类别", "成品交付"]
+    # 2026-12-28（走查 M-05）：补「版本 / 记账模式 / 停用状态」三列 ——
+    #   此前导出缺列，带版本物资再导入会被当无版本新增（重复）；停用/记账模式也无法核对。
+    headers = ["编码", "名称", "型号规格", "品牌", "单位", "类别", "成品交付", "版本", "记账模式", "停用状态"]
     # v6 / D3：逐编码标志随导出回带（"是"/"否"），改完后可直接拿这份 Excel 走导入解析
     rows = [[m.code, m.name, m.spec, m.brand, m.unit, m.category,
-             "否" if m.is_whole_unit is False else "是"] for m in materials]
+             "否" if m.is_whole_unit is False else "是",
+             m.version_tag or "",
+             "一物一码" if (getattr(m, "tracking_mode", None) == "serial") else "数量记账",
+             "已停用" if getattr(m, "is_active", True) is False else "在用"] for m in materials]
     _write_sheet(ws, headers, rows)
     return _to_bytes(wb)
 
@@ -328,11 +333,13 @@ def build_materials_template_xlsx(brands=None, units=None, categories=None):
     「整件计量」（v6 / D3）同为**可选**列：填「是 / 否」，留空默认「是」＝
     由采购到货散件反推整件时派生数量只取整数；「否」允许小数。这是每个物资编码
     各自的属性，不是系统级开关。
+    「记账模式」（2026-12-29 走查 M-05 复核）同为**可选**末列（H）：填「一物一码 / 数量记账」，
+    留空默认「数量记账」；供跨库建档时直接导入一物一码物资（与导出列回灌同口径）。
     """
     wb = Workbook()
     ws = wb.active
     ws.title = "物资导入模板"
-    headers = ["名称", "型号规格", "品牌", "单位", "类别", "版本", "成品交付"]
+    headers = ["名称", "型号规格", "品牌", "单位", "类别", "版本", "成品交付", "记账模式"]
     _write_sheet(ws, headers, [])
 
     # 各列已有候选值（去重、去空）
@@ -363,7 +370,7 @@ def build_materials_template_xlsx(brands=None, units=None, categories=None):
             dv.prompt = "可从下拉选择已有内容，也可直接输入新值"
             ws.add_data_validation(dv)
             dv.add(f"{col_letter[key]}2:{col_letter[key]}1000")
-    # v6 / D3：「成品交付」列固定为第 7 列（G；原「整件计量」，按列位解析 ⇒ 旧模板仍可导入），提供 是/否 下拉并允许留空
+    # v6 / D3：「成品交付」列固定为第 7 列（G；原「整件计量」）；导入按**表头名**识别（别名同时认 成品交付/整件计量），提供 是/否 下拉并允许留空
     dv_whole = DataValidation(type="list", formula1='"是,否"', allow_blank=True)
     dv_whole.showErrorMessage = False
     dv_whole.showInputMessage = True
@@ -371,6 +378,14 @@ def build_materials_template_xlsx(brands=None, units=None, categories=None):
     dv_whole.prompt = "是＝散件反推整件时数量取整；否＝允许小数；留空默认「是」"
     ws.add_data_validation(dv_whole)
     dv_whole.add("G2:G1000")
+    # 2026-12-29（走查 M-05 复核）：末列 H「记账模式」可选下拉（放末列不移动既有列位）
+    dv_track = DataValidation(type="list", formula1='"一物一码,数量记账"', allow_blank=True)
+    dv_track.showErrorMessage = False
+    dv_track.showInputMessage = True
+    dv_track.promptTitle = "记账模式"
+    dv_track.prompt = "一物一码＝逐码台账；数量记账＝按数量；留空默认「数量记账」"
+    ws.add_data_validation(dv_track)
+    dv_track.add("H2:H1000")
     return _to_bytes(wb)
 
 
@@ -480,7 +495,7 @@ def build_stock_balances_xlsx(rows):
     ws = wb.active
     ws.title = "库存总览"
     headers = ["仓库编码", "仓库", "所有者类型", "库位", "物资编码", "设备名称", "型号规格",
-               "单位", "数量", "金额", "加权单价", "记账口径", "更新时间"]
+               "单位", "数量", "金额", "待检量", "待检金额", "加权单价", "记账口径", "更新时间"]
     # R-0327：口径列是**必需的**，不是装饰 —— serial 的金额是个别计价，quantity 是移动加权，
     #   两者放在同一张表里可以看，但**不能相加后当"库存金额"比较**（口径不同）。
     _mode_label = {"serial": "个别计价", "quantity": "移动加权"}
@@ -489,6 +504,8 @@ def build_stock_balances_xlsx(rows):
     for bal, wh_name, wh_code, loc_code, mat, owner_type, owner_name, _is_virtual in rows:
         qty = _num(bal.qty)
         amount = _num(bal.amount)
+        pending_qty = _num(getattr(bal, "pending_qty", 0) or 0)
+        pending_amount = _num(getattr(bal, "pending_amount", 0) or 0)
         # 供应商仓是「采购发出量」台账（余额为负）⇒ 导出取绝对值，与界面同口径
         if owner_type == "supplier":
             qty = abs(qty or 0)
@@ -498,7 +515,7 @@ def build_stock_balances_xlsx(rows):
             wh_code, wh_name,
             owner_label.get(owner_type or "self", owner_type or ""),
             loc_code or "", mat.code, mat.name, mat.spec or "", mat.unit or "",
-            qty, amount, avg,
+            qty, amount, pending_qty, pending_amount, avg,
             _mode_label.get((getattr(mat, "tracking_mode", None) or "quantity"), "移动加权"),
             bal.updated_at.strftime("%Y-%m-%d %H:%M") if bal.updated_at else "",
         ])
@@ -530,6 +547,7 @@ def build_stock_moves_xlsx(rows, op_names=None):
         "transfer_out": "调拨发出", "transfer_in": "调拨接收", "transfer_void": "调拨冲销",
         "inbound_void": "入库冲销", "outbound_void": "出库冲销", "stocktake_adjust": "盘点调整",
         "out_assemble": "组装耗用", "in_assemble": "组装产出",
+        "inspect_release": "检验放行",
     }
     doc_labels = {"inbound": "入库单", "outbound": "出库单", "transfer": "调拨单",
                   "movement": "移动单", "stocktake": "盘点单", "init_import": "期初导入"}

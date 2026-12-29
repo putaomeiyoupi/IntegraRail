@@ -590,8 +590,10 @@ async def create_movement_from_transfer(
     ship = await db.get(models.SupplyShipment, tr.shipment_id) if tr.shipment_id else None
     if ship is not None:
         if (ship.fulfillment or "purchase") == "stock":
-            # §3.3：库存销售的源仓就是下单时选的我方仓，移交不得改从别的仓出
-            if ship.from_warehouse_id and int(tr.from_warehouse_id) != int(ship.from_warehouse_id):
+            # §3.3：库存销售的源仓必须来自下单选择的我方仓（走查 M-12 支持多仓分配）
+            from . import supply_order_sources as _order_sources
+            _allowed = await _order_sources.allowed_stock_source_ids(db, ship)
+            if _allowed and int(tr.from_warehouse_id) not in _allowed:
                 raise InvalidError("库存销售移交的源仓必须等于下单的我方仓")
         else:
             dest = ship.to_warehouse_id

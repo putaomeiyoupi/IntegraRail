@@ -156,6 +156,10 @@ class StockBalanceRead(ORMModel):
     spec: Optional[str] = None
     qty: float
     amount: float
+    # 2026-12-28（走查 M-15）：余额分两栏 —— pending_* 是待检量（客户退回待检，
+    # 未检验放行，不计入可用 qty/amount，也不能被出库/调拨/组装/预留消耗）。
+    pending_qty: float = 0.0
+    pending_amount: float = 0.0
     avg_cost: float
     # R-0327：口径标注。serial = 个别计价（成本来自个体台账，余额是同口径汇总）；
     #   quantity = 移动加权平均。**两者不可相加后再当"库存金额"比较**，
@@ -166,6 +170,49 @@ class StockBalanceRead(ORMModel):
     owner_name: Optional[str] = None
     is_virtual: bool = False
     updated_at: Optional[datetime] = None
+
+
+class StockPendingLogRead(ORMModel):
+    """待检量台账流水一行（M-15）。"""
+    id: int
+    warehouse_id: int
+    material_id: int
+    biz_type: str
+    biz_label: str = ""
+    qty_delta: float
+    amount_delta: float
+    unit_cost: float = 0.0
+    balance_qty: float
+    balance_amount: float
+    doc_type: Optional[str] = None
+    doc_id: Optional[int] = None
+    doc_no: Optional[str] = None
+    doc_item_id: Optional[int] = None
+    remark: Optional[str] = None
+    operator_id: Optional[int] = None
+    operator_name: Optional[str] = None
+    occurred_at: Optional[datetime] = None
+
+
+class PendingReleaseIn(BaseModel):
+    """检验放行请求（M-15）：把待检量按数量转为可用库存。"""
+    warehouse_id: int
+    material_id: int
+    qty: float = Field(gt=0)
+    remark: Optional[str] = Field(default=None, max_length=200)
+
+
+class PendingReleaseRead(ORMModel):
+    """检验放行结果。"""
+    warehouse_id: int
+    material_id: int
+    released_qty: float
+    released_amount: float
+    unit_cost: float
+    pending_qty: float
+    pending_amount: float
+    available_qty: float
+    available_amount: float
 
 
 class StockMoveRead(ORMModel):

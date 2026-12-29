@@ -27,7 +27,8 @@ async function showTrace(){
       <div class="u-minw280"><label for="tn_item">物资明细</label>
         <select id="tn_item"><option value="">（请先选择合同）</option></select></div>
       <div class="d-flex u-fdc"><div class="field-label">&nbsp;</div>
-        <button id="tn_btn" class="sm primary" data-act="Trace.doTrace">物资追溯</button></div>
+        <div class="d-flex u-g8"><button id="tn_btn" class="sm primary" data-act="Trace.doTrace">物资追溯</button>
+        <button class="sm ghost" data-act="Trace.exportTrace">导出</button></div></div>
     </div>
     <div id="traceOutNew" class="u-mt16"></div></div>`;
   tnOnType();
@@ -80,8 +81,8 @@ async function tnOnType(){
   }
   _tnMountCombo(null, "（加载中…）");
   try{
-    // limit 必须显式给：后端列表默认 200 条，超出的合同搜不到（2026-10-27）
-    const list=await api((kind==="supply"? "/supply-contracts":"/purchase-contracts")+"?limit=1000&offset=0");
+    // 2026-12-29（走查 M-17⑤ 复核）：合同列表改 apiAll 翻页拉全 —— 原固定一千条上限在合同更多时会静默缺项
+    const list=await apiAll((kind==="supply"? "/supply-contracts":"/purchase-contracts"));
     if(seq!==_tnSeq) return;
     _tnContracts=Array.isArray(list)?list:[];
     const items=_tnContracts.map(c=>{
@@ -109,12 +110,14 @@ function tnOnContract(cid){
   if(!(c.items||[]).length) opts=`<option value="">（该合同暂无明细）</option>`;
   itemSel.innerHTML=opts;
 }
+let _lastTrace=null;   // 最近一次追溯结果（导出用；2026-12-28 走查 M-17 ④）
 async function doTrace(){
   const kind=$("#tn_type").value;
   const id=+$("#tn_item").value;
   if(!id){ toast("请选择物资明细"); return; }
   try{
     const d=await api(`/traceability/${kind}-item/${id}`);
+    _lastTrace={kind, id, data:d};
     $("#traceOutNew").innerHTML = kind==="supply"? _traceSupplyView(d):_tracePurchaseView(d);
   }catch(e){
     toast("追溯失败："+(e.message||e));
@@ -187,6 +190,12 @@ function _traceSupplyView(d){
     esc(t.handler||"—")
   ]), ["单号","源仓→目的仓","数量","日期","经手人"]) : `<div class="muted">无</div>`;
   h+=`</div>`;
+  // ⑤ 收款记录（资金段 —— 2026-12-28 走查 M-17 ③）：本合同未作废收款 + 本明细按分摊已收
+  const cols=d.collections||[];
+  h+=`<div class="card"><div class="sec-title">⑤ 收款记录（${cols.length}）</div>`+
+    `<div class="muted u-mb6">本明细分摊已收（按收款分摊明细）：<b>${fmtMoney(d.item_received_amount||0)}</b></div>`;
+  h+= cols.length? _traceTable(cols.map(c=>[esc(c.collection_no||"—"),fmtMoney(c.amount),esc((c.collect_date||"").slice(0,10)),esc(c.payer||"—"),esc(c.creator||"—")]), ["收款单号","金额","收款日期","付款方","操作账号"]) : `<div class="muted">无</div>`;
+  h+=`</div>`;
   return h;
 }
 function _tracePurchaseView(d){
@@ -243,10 +252,60 @@ function _tracePurchaseView(d){
   h+=`</div>`;
   // ⑤ 付款记录
   const pays=d.payments||[];
-  h+=`<div class="card"><div class="sec-title">⑤ 付款记录（${pays.length}）</div>`;
+  h+=`<div class="card"><div class="sec-title">⑤ 付款记录（${pays.length}）</div>`+
+    `<div class="muted u-mb6">本明细分摊已付（按付款分摊明细）：<b>${fmtMoney(d.item_paid_amount||0)}</b></div>`;
   h+= pays.length? _traceTable(pays.map(p=>[esc(p.payment_no||"—"),fmtMoney(p.amount),esc((p.pay_date||"").slice(0,10)),esc(p.creator||"—")]), ["付款单号","金额","付款日期","操作账号"]) : `<div class="muted">无</div>`;
   h+=`</div>`;
   return h;
+}
+
+/** 导出当前追溯结果为 CSV（UTF-8 BOM，Excel 可直接打开）—— 2026-12-28 走查 M-17 ④。 */
+function exportTrace(){
+  if(!_lastTrace){ toast("请先点「物资追溯」生成结果再导出"); return; }
+  const {kind,id,data:d}=_lastTrace;
+  const rows=[];
+  const q=v=>`"${String(v==null?"":v).replace(/"/g,"\"\"")}"`;
+  const line=arr=>rows.push(arr.map(q).join(","));
+  if(kind==="supply"){
+    const si=d.supply_item||{};
+    line(["物资追溯（供货）",`明细#${si.id}`,`合同 ${d.supply_contract_no||""}`,d.customer_name||""]);
+    line(["字段","值"]);
+    [["物资编码",si.material_code],["名称",si.name],["规格",si.spec],["品牌",si.material_brand],["单位",si.unit],
+     ["计划量",si.planned_qty],["单价",si.unit_price],["含税金额",si.line_amount],["已发运",si.delivered_qty],
+     ["已到货",si.arrived_qty],["已移交",si.transferred_qty],["本明细分摊已收",d.item_received_amount]].forEach(x=>line(x));
+    line([]); line(["② 匹配采购明细"]);
+    line(["采购合同号","供应商","物资","匹配量","数量","单价"]);
+    (d.matched_purchases||[]).forEach(m=>{const pi=m.purchase_item||{};line([m.purchase_contract_no,m.supplier_name,`${pi.material_code||""} ${pi.name||""}`,m.match_qty,pi.planned_qty,pi.unit_price]);});
+    line([]); line(["③ 发运记录","单号","类型","数量","日期","收货人"]);
+    (d.shipments||[]).forEach(s=>line([(global.SHIP_KIND&&global.SHIP_KIND[s.kind])||s.kind,s.shipment_no,s.qty,s.shipment_date,s.receiver]));
+    line([]); line(["④ 移交记录","单号","源仓","目的仓","数量","日期","经手人"]);
+    (d.transfers||[]).forEach(t=>line([t.transfer_no,t.from_warehouse_name||t.from_warehouse_id,t.to_warehouse_name||t.to_warehouse_id,t.qty,t.transfer_date,t.handler]));
+    line([]); line(["⑤ 收款记录","收款单号","金额","日期","付款方","操作账号"]);
+    (d.collections||[]).forEach(c=>line([c.collection_no,c.amount,c.collect_date,c.payer,c.creator]));
+  }else{
+    const pi=d.purchase_item||{};
+    line(["物资追溯（采购）",`明细#${pi.id}`,`合同 ${d.purchase_contract_no||""}`,d.supplier_name||""]);
+    line(["字段","值"]);
+    [["物资编码",pi.material_code],["名称",pi.name],["规格",pi.spec],["品牌",pi.material_brand],["单位",pi.unit],
+     ["计划量",pi.planned_qty],["单价",pi.unit_price],["金额",pi.line_amount],["已下单",pi.ordered_qty],
+     ["已到货",pi.arrived_qty],["已付款",pi.paid_amount],["本明细分摊已付",d.item_paid_amount]].forEach(x=>line(x));
+    line([]); line(["② 匹配供货明细","供货合同号","客户","物资","匹配量"]);
+    (d.matched_supplies||[]).forEach(m=>{const sm=m.supply_item||{};line(["",m.supply_contract_no,m.customer_name,`${sm.material_code||""} ${sm.name||""}`,m.match_qty]);});
+    line([]); line(["③ 采购下单","单号","数量","下单日期"]);
+    (d.orders||[]).forEach(o=>line([o.order_no,o.qty,o.order_date]));
+    line([]); line(["④ 采购到货","单号","数量","到货日期"]);
+    (d.arrivals||[]).forEach(a=>line([a.arrival_no,a.qty,a.arrival_date]));
+    line([]); line(["⑤ 付款记录","付款单号","金额","付款日期","操作账号"]);
+    (d.payments||[]).forEach(p=>line([p.payment_no,p.amount,p.pay_date,p.creator]));
+  }
+  const csv="\ufeff"+rows.join("\r\n");
+  const blob=new Blob([csv],{type:"text/csv;charset=utf-8"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);
+  a.download=`物资追溯_${kind==="supply"?"供货":"采购"}_${id}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
+  toast("追溯结果已导出", true);
 }
 
 /* ==================== 用户与权限（去角色化：权限直接挂在用户上） ====================
@@ -266,6 +325,7 @@ function _tracePurchaseView(d){
     tnOnType,
     tnOnContract,
     doTrace,
+    exportTrace,
     _traceSupplyView,
     _tracePurchaseView
   };

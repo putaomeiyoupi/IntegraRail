@@ -65,6 +65,8 @@ class StocktakeRead(ORMModel):
     order_no: str
     warehouse_id: int
     warehouse_name: Optional[str] = None
+    # 2026-12-28（走查 H-10）：库位管理开关（工作台据此渲染库位下拉；此前缺该字段导致下拉永不出现）
+    location_enabled: bool = False
     status: str
     scope_type: str
     total_items: int

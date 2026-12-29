@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
-"""v7 P2a：从库存确认供货到货（一物一码）。
+"""v7：从库存确认供货到货（一物一码选码 / 数量记账按量占用预留）。
 
 供货到货不产生库存移动 —— 货已经在仓库里（纯采购入库 / 组装产出 / 拆分产出），
 本服务只做三件事：
-  1. 选中的实物码绑定到本合同/客户；
+  1. 一物一码：选中的实物码绑定到本合同/客户；数量记账物料：占用可用量（库存预留）；
   2. 生成一张供货到货单（挂供货下单）；
   3. 把码挂到到货单上（供“绑必有到货”不变量与追溯查询）。
 
-⚠️ 只支持一物一码；数量记账物料的库存预留留给 P3。
+2026-12-29（定履约复核）：待定单经「从库存到货」转为库存销售时，同时写
+`fulfillment_plan='stock'` 与 `fulfillment='stock'`，并把目的仓收敛为该合同客户的仓
+（库存销售只能是「我方仓 → 客户仓」；否则后续移交会按采购供货规则误判）。
 """
 from __future__ import annotations
 
@@ -20,9 +22,9 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import models, stock_reservation
+from . import warehouse_service as wh_service
 from .constants import (
-    ASSET_IN_STOCK, DOC_ASSET_DELIVER, FULFILLMENT_PENDING, FULFILLMENT_PURCHASE,
-    FULFILLMENT_STOCK,
+    ASSET_IN_STOCK, DOC_ASSET_DELIVER, FULFILLMENT_PURCHASE, FULFILLMENT_STOCK,
 )
 from .number_checks import supply_arrive_guard
 from .numbering_alloc import allocate_no
@@ -102,9 +104,26 @@ async def create_stock_arrival(
         if a.warehouse_id is None or int(a.warehouse_id) != int(warehouse_id):
             raise HTTPException(400, f"实物码 {a.asset_code} 不在所选仓库")
 
+    # 2026-12-29（定履约复核）：所选仓库必须是我方启用仓（API 直连也兜底）
+    wh = await db.get(models.Warehouse, int(warehouse_id))
+    if wh is None or not wh.is_active:
+        raise HTTPException(status_code=400, detail="所选仓库不存在或已停用，不能从库存到货")
+    if (wh.owner_type or "") != models.OWNER_SELF:
+        raise HTTPException(status_code=400, detail="从库存到货必须选择我方仓")
     # 待定的单在这里定成「从库存到货」；stock 保持；历史 NULL 也按 stock 处理。
-    if plan == FULFILLMENT_PENDING:
+    # 同时补 fulfillment='stock'（移交/仓库侧读该字段判定走库存销售规则），并把目的仓
+    # 收敛为该客户的仓（库存销售只允许 我方仓 → 客户仓）。
+    if plan != FULFILLMENT_PURCHASE:
         order.fulfillment_plan = FULFILLMENT_STOCK
+        order.fulfillment = FULFILLMENT_STOCK
+        tw = await db.get(models.Warehouse, int(order.to_warehouse_id)) if order.to_warehouse_id else None
+        if (tw is None or (tw.owner_type or "") != "customer" or tw.owner_customer_id is None
+                or int(tw.owner_customer_id) != int(contract.customer_id)):
+            cust_wh = await wh_service.ensure_party_warehouse(
+                db, owner_type="customer", owner_id=int(contract.customer_id))
+            if cust_wh is None:
+                raise HTTPException(400, "该客户没有可用仓：请到客户档案重新保存一次以生成虚拟仓")
+            order.to_warehouse_id = int(cust_wh.id)
 
     no = await allocate_no(db, "SA", contract_no=contract.contract_no)
     ship = models.SupplyShipment(

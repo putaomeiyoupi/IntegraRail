@@ -7,7 +7,7 @@ from .master import (  # noqa: F401
     WarehouseCreate, WarehouseUpdate, WarehouseOptionRead, WarehouseRead,
     ProjectNodeOptionRead,
     LocationCreate, LocationUpdate, LocationRead, StockBalanceRead, StockReservationRead,
-    StockMoveRead,
+    StockMoveRead, StockPendingLogRead, PendingReleaseIn, PendingReleaseRead,
 )
 
 from .movement import (  # noqa: F401
@@ -60,6 +60,9 @@ __all__ = [
     "StockReservationRead",
     "StockReservationRead",
     "StockMoveRead",
+    "StockPendingLogRead",
+    "PendingReleaseIn",
+    "PendingReleaseRead",
     "InboundItemIn",
     "InboundCreate",
     "InboundUpdate",

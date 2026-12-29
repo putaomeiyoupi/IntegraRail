@@ -143,21 +143,21 @@ const PRINT_DEFS = {
   supply: {
     order: { label:"下单", title:"供货下单单", nok:"shipment_no", shared:["contract_no","customer_name"],
       fields:[["shipment_no","单号"],["contract_no","合同号"],["customer_name","客户/甲方"],["material_code","物资编码"],["name","设备名称"],["material_brand","品牌"],["spec","规格"],["qty","数量"],["shipment_date","下单日期"],["expected_date","预计到货日期"],["receiver","收货方"],["remark","备注"],["creator","下单账号"],["created_at","下单时间"]],
-      list: cid=>api(`/supply-contracts/${cid}/shipments`).then(l=>(l||[]).filter(s=>s.kind!=="arrive")) },
+      list: cid=>apiAll(`/supply-contracts/${cid}/shipments`).then(l=>(l||[]).filter(s=>s.kind!=="arrive")) },
     arrival: { label:"到货", title:"供货到货单", nok:"shipment_no", shared:["contract_no","customer_name"],
       fields:[["shipment_no","到货单号"],["order_no","对应下单单号"],["contract_no","合同号"],["customer_name","客户/甲方"],["material_code","物资编码"],["name","设备名称"],["spec","规格"],["qty","数量"],["shipment_date","到货日期"],["receiver","收货方"],["serial_numbers","序列号"],["creator","操作账号"],["created_at","操作时间"]],
-      list: cid=>api(`/supply-contracts/${cid}/shipments`).then(l=>(l||[]).filter(s=>s.kind==="arrive")) },
+      list: cid=>apiAll(`/supply-contracts/${cid}/shipments`).then(l=>(l||[]).filter(s=>s.kind==="arrive")) },
     // ⚠️ shared = **合同级**字段（一张单只写一次，来源是合同本身）；其余字段一律「每条记录独有」
     //    （分组依据 R-0168 · 2026-09-28 拍板：from/to/date/handler 等**不共享** —— 要打就指明从哪条记录取）。
     transfer: { label:"移交", title:"供货移交单", nok:"transfer_no", shared:["contract_no","customer_name"],
       fields:[["transfer_no","移交单号"],["contract_no","合同号"],["customer_name","客户/甲方"],["material_code","物资编码"],["name","设备名称"],["spec","规格"],["qty","数量"],["transfer_date","移交日期"],["from_warehouse_name","源仓"],["to_warehouse_name","目标"],["handler","经手人"],["remark","备注"],["serial_numbers","所选序列号"],["creator","操作账号"],["created_at","操作时间"]],
-      list: cid=>api(`/supply-contracts/${cid}/transfers`) },
+      list: cid=>apiAll(`/supply-contracts/${cid}/transfers`) },
     pricing_log: { label:"计价申请记录", title:"供货计价申请单", nok:"period", shared:[],
       fields:[["period","计价期数"],["apply_date","计价日期"],["count","项目数"],["amount_no_tax","申请金额(不含税)"],["amount_with_tax","含税申请金额"],["creator","提交人"],["created_at","提交时间"]],
-      list: cid=>api(`/supply-contracts/${cid}/pricing-applies`) },
+      list: cid=>apiAll(`/supply-contracts/${cid}/pricing-applies`) },
     collection: { label:"收款", title:"甲方收款单", nok:"collection_no", shared:["contract_no","customer_name"],
       fields:[["collection_no","收款单号"],["contract_no","合同号"],["customer_name","客户/甲方"],["amount","金额"],["collect_date","收款日期"],["payer","付款方"],["method","方式"],["remark","备注"],["creator","操作账号"],["created_at","操作时间"]],
-      list: cid=>api(`/supply-contracts/${cid}/collections`) },
+      list: cid=>apiAll(`/supply-contracts/${cid}/collections`) },
     qty_adjust: { label:"数量调整日志", title:"供货数量调整单", nok:"label", shared:["contract_no"],
       fields:[["contract_no","合同号"],["name","设备名称"],["spec","规格"],["old_qty","原数量"],["new_qty","新数量"],["reason","原因"],["adjusted_by","调整人"],["created_at","调整时间"]],
       list: cid=>_loadQtyAdjustList(cid,"supply") },
@@ -165,20 +165,20 @@ const PRINT_DEFS = {
   purchase: {
     order: { label:"下单", title:"采购下单单", nok:"order_no", shared:["contract_no","supplier_name","supply_contract_no"],
       fields:[["order_no","下单编号"],["contract_no","合同号"],["supplier_name","供应商"],["material_code","物资编码"],["name","设备名称"],["spec","规格"],["qty","数量"],["order_date","下单日期"],["expected_date","预计到货日期"],["supply_contract_no","供货合同编号"],["creator","下单账号"],["created_at","下单时间"]],
-      list: cid=>api(`/purchase-contracts/${cid}/orders`) },
+      list: cid=>apiAll(`/purchase-contracts/${cid}/orders`) },
     arrival: { label:"到货", title:"采购到货单", nok:"arrival_no", shared:["contract_no","supplier_name","supply_contract_no"],
       fields:[["arrival_no","到货单号"],["order_no","对应下单单号"],["contract_no","合同号"],["supplier_name","供应商"],["material_code","物资编码"],["name","设备名称"],["spec","规格"],["qty","数量"],["arrival_date","到货日期"],["supply_contract_no","供货合同编号"],["warehouse_name","仓库"],["serial_numbers","序列号"],["creator","操作账号"],["created_at","操作时间"]],
-      list: cid=>api(`/purchase-contracts/${cid}/arrivals`) },
+      list: cid=>apiAll(`/purchase-contracts/${cid}/arrivals`) },
     // 采购签收（镜像供货 transfer）：shared = 合同级字段（来源合同本身）；其余每条记录独有（R-0168）
     signoff: { label:"签收", title:"采购签收单", nok:"signoff_no", shared:["contract_no","supplier_name"],
       fields:[["signoff_no","签收单号"],["contract_no","合同号"],["supplier_name","供应商"],["material_code","物资编码"],["name","设备名称"],["spec","规格"],["qty","数量"],["signoff_date","签收日期"],["warehouse_name","签收仓"],["handler","经手人"],["remark","备注"],["serial_numbers","所选序列号"],["creator","操作账号"],["created_at","操作时间"]],
-      list: cid=>api(`/purchase-contracts/${cid}/signoffs`) },
+      list: cid=>apiAll(`/purchase-contracts/${cid}/signoffs`) },
     payment: { label:"付款", title:"供应商付款单", nok:"payment_no", shared:["contract_no","supplier_name"],
       fields:[["payment_no","付款单号"],["contract_no","合同号"],["supplier_name","供应商"],["amount","金额"],["pay_date","付款日期"],["payee","收款方"],["method","方式"],["remark","备注"],["creator","操作账号"],["created_at","操作时间"]],
-      list: cid=>api(`/purchase-contracts/${cid}/payments`) },
+      list: cid=>apiAll(`/purchase-contracts/${cid}/payments`) },
     pricing_log: { label:"计价申请记录", title:"采购计价申请单", nok:"period", shared:[],
       fields:[["period","计价期数"],["apply_date","计价日期"],["count","项目数"],["amount_no_tax","申请金额(不含税)"],["amount_with_tax","含税申请金额"],["creator","提交人"],["created_at","提交时间"]],
-      list: cid=>api(`/purchase-contracts/${cid}/pricing-applies`) },
+      list: cid=>apiAll(`/purchase-contracts/${cid}/pricing-applies`) },
     qty_adjust: { label:"数量调整日志", title:"采购数量调整单", nok:"label", shared:["contract_no"],
       fields:[["contract_no","合同号"],["name","设备名称"],["spec","规格"],["old_qty","原数量"],["new_qty","新数量"],["reason","原因"],["adjusted_by","调整人"],["created_at","调整时间"]],
       list: cid=>_loadQtyAdjustList(cid,"purchase") },
@@ -189,7 +189,7 @@ async function _loadQtyAdjustList(cid, form){
   const c = await api(`/${form}-contracts/${cid}`);
   const out = [];
   for(const it of (c.items||[])){
-    const logs = await api(`/${form}-contracts/items/${it.id}/adjustments`).catch(()=>[]);
+    const logs = await apiAll(`/${form}-contracts/items/${it.id}/adjustments`).catch(()=>[]);
     logs.forEach((l, i)=>{
       // 2026-10-17：一行调整可只含税率维度（old_qty 为 null）⇒ 不属于「数量调整单」打印面，跳过
       if(l.old_qty == null) return;
@@ -206,7 +206,7 @@ async function _loadTaxAdjustList(cid, form){
   const c = await api(`/${form}-contracts/${cid}`);
   const out = [];
   for(const it of (c.items||[])){
-    const logs = await api(`/${form}-contracts/items/${it.id}/adjustments`).catch(()=>[]);
+    const logs = await apiAll(`/${form}-contracts/items/${it.id}/adjustments`).catch(()=>[]);
     logs.forEach((l, i)=>{
       if(l.old_tax_rate == null) return;
       out.push({ id:`${it.id}_${i}`, label:(it.name||"")+" · "+global.fmtDt(l.created_at),
@@ -288,6 +288,7 @@ async function renderPrintManage(){
         <span class="pm-tab ${sub==="print"?"on":""}" data-act="Print.setPrintTab" data-args="[&quot;print&quot;]">打印</span>
         ${canEdit?`<span class="pm-tab ${sub==="edit"?"on":""}" data-act="Print.setPrintTab" data-args="[&quot;edit&quot;]">模板编辑</span>`:""}
       </span>
+      ${(myPerms()||[]).includes("user:manage") ? `<button class="ghost sm" data-act="Print.openPrintLogs" title="查看打印批次与打印记录（位于「用户管理 → 审计查询 → 打印日志」）">打印记录</button>` : ""}
       <button class="pm-tab ok" data-act="Print.doPrintCurrent"${sub === "print" ? "" : " disabled"} title="${sub === "print" ? "生成带二维码的打印件并打开打印窗口" : "切到「打印」页签后可生成打印件"}">生成打印件</button>
     </div>
     <div id="printSub"></div>
@@ -295,6 +296,18 @@ async function renderPrintManage(){
   if(sub === "edit"){ renderPrintTemplateEdit(); } else { renderPrintSub(); }
 }
 function setPrintTab(t){ _printTab = t; renderPrintManage(); syncTabCurrent(); }
+
+/** 2026-12-28（走查 L-06）：打印管理 →「打印记录」跳转。
+ *  打印批次/记录页实际挂在「用户管理 → 审计查询 → 打印日志」（仅 user:manage 可见）；
+ *  此前打印管理页没有任何入口，用户找不到自己的打印记录。 */
+function openPrintLogs(){
+  if(global.Audit && global.Audit.openPrintLog){
+    if(global.App && global.App.closeAllColFilterPops) global.App.closeAllColFilterPops();
+    global.Audit.openPrintLog();
+    return;
+  }
+  toast("打印记录位于「用户管理 → 审计查询 → 打印日志」（需管理员权限）");
+}
 
 /* ---------- 审计查询中心（仅管理员可见，2026-09-01） ---------- */
 /* 二级菜单按审计表分列：权限变更/舍入补差为 /audits/* 新 API；
@@ -634,6 +647,7 @@ async function renderPrintPreview(){
     _pr.page = 1; _pr.pageTotal = 1; _pr.data = {};
     box.innerHTML = `<div class="muted u-tac u-py60">请选择合同编号、打印内容与单号（单号可多选）</div>`;
     _pfRecMeta();
+    _pfSyncPrintBtn();
     return;
   }
   const contract = _pr.contract || _pr.contracts.find(c=>c.id === _pr.cid) || {};
@@ -652,6 +666,7 @@ async function renderPrintPreview(){
   } else {
     box.innerHTML = defaultHtml(def, data);
   }
+  _pfSyncPrintBtn();
 }
 /** 把每个填写区的**位置/字号/对齐**落到 DOM（CSSOM；`data-z` = 该区在 zones 里的下标）。
 
@@ -712,7 +727,20 @@ function _grpSeqOf(z, seq){
 }
 function defaultHtml(def, data){
   const rows = def.fields.map(([k,l])=>`<tr><th>${esc(l)}</th><td>${esc(data[k]!==undefined?data[k]:"")}</td></tr>`).join("");
-  return `<div class="ov-page"><div class="ov-title">${esc(def.title)}</div><div class="ov-sub">${esc(data.contract_no||"")}</div><table class="ov-tbl"><tbody>${rows}</tbody></table></div>`;
+  // 2026-12-28（走查 M-18）：系统默认模板内置二维码区（.qr-ph）——此前默认模板没有二维码区，
+  // 「生成带二维码的打印件」用默认模板时其实什么都不生成、也不落打印批次。
+  return `<div class="ov-page"><div class="ov-title">${esc(def.title)}</div><div class="ov-sub">${esc(data.contract_no||"")}</div><table class="ov-tbl"><tbody>${rows}</tbody></table><span class="qr-ph ov-def-qr"></span></div>`;
+}
+
+/** 2026-12-28（走查 M-18）：按当前模板是否含二维码区，更新「生成打印件」按钮 title（文案按能力显示）。 */
+function _pfSyncPrintBtn(){
+  const btn = document.querySelector('button[data-act="Print.doPrintCurrent"]');
+  if(!btn) return;
+  if(_printTab !== "print"){ btn.title = "切到「打印」页签后可生成打印件"; return; }
+  const tpl = (_pr.templates||[]).find(t=>String(t.id)===String(_pr.tplId)) || null;
+  const hasQr = !tpl || ((tpl.config||{}).zones||[]).some(z=>z && z.field==="_qr");
+  btn.title = hasQr ? "生成带二维码的打印件并打开打印窗口"
+    : "生成打印件并打开打印窗口（当前模板未配置二维码区：不生成二维码，仍记录打印批次）";
 }
 async function doPrintCurrent(){
   const prev = $("#printPreview");
@@ -746,20 +774,23 @@ async function doPrintCurrent(){
   // 逐区样式：每页的 zones 相同、`data-z` 也都是 0..n-1 ⇒ **一次调用即可覆盖所有页**
   if(useTpl) applyZoneStyles(area, tpl.config.zones);
   const qrSpans = area.querySelectorAll(".qr-ph");
+  // 2026-12-28（走查 M-18）：**无论模板有无二维码区**都调 /print/qr-code 落批次+打印记录；
+  // 有二维码区才回填二维码图（此前模板无 .qr-ph 时接口都不调 ⇒ 打印记录丢失）。
+  let qrText = null, batchNo = "";
+  try{
+    const r = await api("/print/qr-code", { method:"POST", body: JSON.stringify({
+      form: _pr.form, contract_id: _pr.cid, print_content: _pr.content,
+      record_no: nos[0] || "",   // 兼容字段（服务端优先用 record_nos）
+      record_nos: nos,           // 多条合并套打：按勾选顺序（第 k 条 ↔ 模板第 k 组）
+      template_id: tpl ? tpl.id : null }) });
+    qrText = r.qr_text; batchNo = r.batch_no || "";
+  }catch(e){ toast("打印批次生成失败：" + (e.message||e)); return; }
   if(qrSpans.length){
-    // 服务端生成签名二维码（合同号|单号|账号|时间到秒|4位随机数）+ 同事务落打印日志
-    let qrText = null;
-    try{
-      const r = await api("/print/qr-code", { method:"POST", body: JSON.stringify({
-        form: _pr.form, contract_id: _pr.cid, print_content: _pr.content,
-        record_no: nos[0] || "",   // 兼容字段（服务端优先用 record_nos）
-        record_nos: nos,           // 多条合并套打：按勾选顺序（第 k 条 ↔ 模板第 k 组）
-        template_id: tpl ? tpl.id : null }) });
-      qrText = r.qr_text;
-      toast("已生成二维码：批次 " + (r.batch_no || "—") + "，共 " + (r.record_count || nos.length) + " 条", true);
-    }catch(e){ toast("二维码生成失败：" + (e.message||e)); return; }
     const qrUrl = up("/api/qr?text=" + encodeURIComponent(qrText) + "&size=4");
     qrSpans.forEach(sp=>{ sp.innerHTML = `<img src="${qrUrl}" class="w100 u-h100p u-ofc" alt="二维码">`; });
+    toast("已生成二维码：批次 " + (batchNo || "—") + "，共 " + nos.length + " 条", true);
+  } else {
+    toast("已记录打印批次 " + (batchNo || "—") + "（当前模板未配置二维码区，未生成二维码）", true);
   }
   $("#printModal").classList.add("show");
 }
@@ -836,7 +867,7 @@ async function renderPrintTemplateEdit(){
       <button class="sm ghost" data-act="Print.ptNew">新建</button>
       <button class="sm primary" data-act="Print.ptSave">保存</button>
       <button class="sm ghost" data-act="Print.ptPreview">预览</button>
-      <button class="sm ghost" data-act="Print.ptDelete">删除</button>
+      <button class="sm ghost" id="pt_toggle" data-act="Print.ptToggleActive">停用</button>
       <label class="u-fs12 c-muted u-row-center u-gap4"><input type="checkbox" id="pt_default" class="pt-ck14"> 设为默认</label>
     </div>
     <div class="d-flex u-row-mb u-fww u-gap10 u-mb10var">
@@ -892,33 +923,42 @@ async function renderPrintTemplateEdit(){
 async function ptRefreshTpls(force){
   const key = `${_pt.form}|${_pt.content}`;
   if(force || _pt.tplKey !== key){
-    _pt.tpls = await api(`/print-templates?form=${_pt.form}&print_content=${_pt.content}`);
+    // 2026-12-28（走查 M-18）：编辑器要看到停用项（以便重新启用）⇒ include_inactive=1
+    _pt.tpls = await api(`/print-templates?form=${_pt.form}&print_content=${_pt.content}&include_inactive=1`);
     _pt.tplKey = key;
   }
   const sel = document.getElementById("pt_tpl");
   if(sel){
     const cur = _pt.id ? String(_pt.id) : "";
-    sel.innerHTML = '<option value="">— 选择已有模板 —</option>' + _pt.tpls.map(t=>`<option value="${t.id}" ${String(t.id)===cur?"selected":""}>${esc(t.name)}${t.is_default?"（默认）":""}</option>`).join("");
+    sel.innerHTML = '<option value="">— 选择已有模板 —</option>' + _pt.tpls.map(t=>`<option value="${t.id}" ${String(t.id)===cur?"selected":""}>${esc(t.name)}${t.is_default?"（默认）":""}${t.is_active===false?"（已停用）":""}</option>`).join("");
   }
+  _ptSyncToggleBtn();
+}
+/** 2026-12-28（走查 M-18）：模板「停用/启用」按钮文案随当前所选模板状态切换。 */
+function _ptSyncToggleBtn(){
+  const b = document.getElementById("pt_toggle");
+  if(!b) return;
+  b.disabled = !_pt.id;
+  b.textContent = (_pt.id && _pt.is_active === false) ? "启用" : "停用";
 }
 function ptTplLoad(v){
   const t = _pt.tpls.find(x=>String(x.id)===String(v));
   if(!t) return;
   const cfg = t.config || {};
-  _pt.id = t.id; _pt.name = t.name; _pt.is_default = !!t.is_default;
+  _pt.id = t.id; _pt.name = t.name; _pt.is_default = !!t.is_default; _pt.is_active = t.is_active !== false;
   _pt.orientation = (cfg.paper||{}).orientation === "landscape" ? "landscape" : "portrait";
   _pt.printBg = !!cfg.printBg;
   _pt.zones = Array.isArray(cfg.zones) ? cfg.zones.map(z=>Object.assign({ text:"", qrFroms:Array.isArray(z.qrFroms)?z.qrFroms:null, fontSize:z.fontSize||12, align:z.align||"left" }, z, { grp:Number(z.grp) || 0 })) : [];
   _pt.bg = t.bg_url || null; _pt.bgChanged = false; _pt.bgClear = false;
   _pt.sel = null; _pt.multi = [];
   const d = document.getElementById("pt_default"); if(d) d.checked = _pt.is_default;
-  ptSegSync(); renderPtStage(); renderPtList(); renderPtProps();
-  toast("已加载模板：" + t.name);
+  ptSegSync(); renderPtStage(); renderPtList(); renderPtProps(); _ptSyncToggleBtn();
+  toast("已加载模板：" + t.name + (t.is_active === false ? "（已停用）" : ""));
 }
 async function ptNew(){
   // 审计 P6 D-1：原生 confirm() → confirmDialog（全项目标准，10+ 处调用点）。
   if(_pt.zones.length && !(await confirmDialog("新建将清空当前编辑内容（未保存改动会丢失），继续？"))) return;
-  _pt.id = null; _pt.name = ""; _pt.is_default = false; _pt.bg = null; _pt.bgChanged = false; _pt.bgClear = false;
+  _pt.id = null; _pt.name = ""; _pt.is_default = false; _pt.is_active = true; _pt.bg = null; _pt.bgChanged = false; _pt.bgClear = false;
   _pt.zones = []; _pt.sel = null; _pt.multi = []; _pt.orientation = "portrait"; _pt.printBg = false;
   ptClearDraft();  // 新建即弃旧草稿
   const s = document.getElementById("pt_tpl"); if(s) s.value = "";
@@ -940,7 +980,7 @@ async function ptSave(){
       if(_pt.bgClear) body.clear_bg = true;
       else if(_pt.bgChanged && _pt.bg) body.bg = _pt.bg;
       const r = await api(`/print-templates/${_pt.id}`, { method:"PUT", body:JSON.stringify(body) });
-      _pt.id = r.id; _pt.name = r.name; _pt.is_default = !!r.is_default; _pt.bgChanged = false; _pt.bgClear = false;
+      _pt.id = r.id; _pt.name = r.name; _pt.is_default = !!r.is_default; _pt.is_active = r.is_active !== false; _pt.bgChanged = false; _pt.bgClear = false;
       if(r.bg_url && !_pt.bgClear) _pt.bg = r.bg_url;  // 编辑器切换到已存文件（带 token 渲染）
     }else{
       body.form = _pt.form; body.print_content = _pt.content;
@@ -956,15 +996,29 @@ async function ptSave(){
   }catch(e){ toast(e.message); }
 }
 async function ptDelete(){
+  // 兼容保留（UI 已改用「停用/启用」）：后端 DELETE 已改软停用，此处仍做错误提示不做静默
   if(!_pt.id){ toast("请先选择或保存一个模板"); return; }
-  // 审计 P6 D-1：原生 confirm() → confirmDialog（全项目标准，10+ 处调用点）。
-  if(!(await confirmDialog(`确认删除模板「${_pt.name}」？`))) return;   // F6-12：勿对已转义串再传 confirmDialog
-  await api(`/print-templates/${_pt.id}`, { method:"DELETE" });
-  toast("已删除", true);
-  _pt.id = null; _pt.name = ""; _pt.zones = []; _pt.bg = null; _pt.sel = null; _pt.multi = [];
+  if(!(await confirmDialog(`确认停用模板「${_pt.name || ""}」？`))) return;
+  try{
+    await api(`/print-templates/${_pt.id}`, { method:"DELETE" });
+    toast("已停用", true);
+  }catch(e){ toast("停用失败：" + ((e && e.message) || e)); }
+  _pt.is_active = false; _pt.is_default = false;
   await ptRefreshTpls(true);
-  const s = document.getElementById("pt_tpl"); if(s) s.value = "";
-  renderPtStage(); renderPtList(); renderPtProps();
+  _ptSyncToggleBtn();
+}
+/** 2026-12-28（走查 M-18）：停用/启用当前模板（软停用，保留历史打印引用）。 */
+async function ptToggleActive(){
+  if(!_pt.id){ toast("请先选择或保存一个模板"); return; }
+  const target = _pt.is_active === false;   // 当前停用 ⇒ 启用；否则停用
+  if(!target && !(await confirmDialog(`确认停用模板「${_pt.name || ""}」？停用后打印页不再可选它（历史打印记录保留），可随时重新启用。`))) return;
+  try{
+    const r = await api(`/print-templates/${_pt.id}`, { method:"PUT", body: JSON.stringify({ is_active: target }) });
+    _pt.is_active = r.is_active !== false; _pt.is_default = !!r.is_default;
+    toast(target ? "模板已启用" : "模板已停用（打印页不再可选）", true);
+    await ptRefreshTpls(true);
+    _ptSyncToggleBtn();
+  }catch(e){ toast("操作失败：" + ((e && e.message) || e)); }
 }
 /** 切换合同类型：**先丢掉旧草稿** —— 它属于旧内容，留着会在 renderPrintTemplateEdit 里被恢复、
  *  把刚做的切换覆盖回去（2026-09-28 实测的「切内容没反应」）。
@@ -1923,6 +1977,7 @@ async function printWarehouseDoc(kind, id){
     _printDataMulti,
     PRINT_DEFS,           // 打印内容定义表（字段/标题/单号键/shared 清单）—— 供 e2e 断言取用
     renderPrintManage,
+    openPrintLogs,
     setPrintTab,
     renderPrintSub,
     pfFormChange,
@@ -1945,6 +2000,8 @@ async function printWarehouseDoc(kind, id){
     ptNew,
     ptSave,
     ptDelete,
+    ptToggleActive,
+    _pfSyncPrintBtn,
     ptFormChange,
     ptContentChange,
     ptLoadBg,

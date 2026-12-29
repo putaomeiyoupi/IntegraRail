@@ -67,9 +67,10 @@ async def _material_has_assets(db: AsyncSession, mid: int, *, unclosed_only: boo
 
 
 async def _material_has_stock(db: AsyncSession, mid: int) -> bool:
-    """是否存在非零库存（任意仓）。用于禁止「有库存的物料切成 serial」。"""
+    """是否存在非零库存（任意仓；可用或待检任一非零）。用于禁止「有库存的物料切成 serial」。"""
     return bool(await db.scalar(text(
-        "SELECT 1 FROM stock_balances WHERE material_id = :m AND qty <> 0 LIMIT 1"
+        "SELECT 1 FROM stock_balances WHERE material_id = :m "
+        "AND (qty <> 0 OR pending_qty <> 0) LIMIT 1"
     ), {"m": mid}))
 
 
@@ -365,7 +366,10 @@ async def create_material(payload: schemas.MaterialCreate, db: AsyncSession = De
     if dup:
         raise HTTPException(
             status_code=400,
-            detail=f"物资重复：名称+型号规格+品牌+版本与编码「{dup.code}」的物资一致（忽略大小写与空格），请勿重复新建",
+            detail=(
+                f"物资重复：名称+型号规格+品牌+版本与编码「{dup.code}」的物资一致（忽略大小写与空格），"
+                "请勿重复新建；如为不同批次/版本，请在「版本」填写区分，或用「复制为新编码」"
+            ),
         )
     m = models.Material(code=await allocate_no(db, "MATERIAL"), **payload.model_dump())
     db.add(m)
@@ -426,7 +430,10 @@ async def update_material(mid: int, payload: schemas.MaterialUpdate, db: AsyncSe
     if dup:
         raise HTTPException(
             status_code=400,
-            detail=f"物资重复：修改后名称+型号规格+品牌+版本与编码「{dup.code}」的物资一致（忽略大小写与空格）",
+            detail=(
+                f"物资重复：修改后名称+型号规格+品牌+版本与编码「{dup.code}」的物资一致（忽略大小写与空格）；"
+                "如为不同批次/版本，请在「版本」填写区分"
+            ),
         )
     # D-19 物资树同步需类别旧值：setattr 前捕获
     old_cat = (m.category or "").strip()
@@ -483,7 +490,10 @@ async def activate_material(mid: int, db: AsyncSession = Depends(get_db)):
     if repl:
         raise HTTPException(
             status_code=400,
-            detail=f"该物资已被「{repl.name}（{repl.code}）」替代，不可启用；如需恢复请先解除替代关系",
+            detail=(
+                f"该物资已被「{repl.name}（{repl.code}）」替代，按规则不可再启用（旧码只退役、不回修）；"
+                "如需继续该配比请直接使用新编码，或另建新编码"
+            ),
         )
     m.is_active = True
     await db.commit()
@@ -494,7 +504,7 @@ async def activate_material(mid: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/materials/{mid}/refresh-ref-price", response_model=schemas.MaterialRefPriceOut,
-             dependencies=[Depends(require_permission("material:read"))])
+             dependencies=[Depends(require_permission("material:write"))])
 async def refresh_material_ref_price(
     mid: int, db: AsyncSession = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -528,13 +538,12 @@ async def copy_material(mid: int, payload: schemas.MaterialCopyIn,
       2. 源物资的**直接子件** BOM 行（`product_material_id = 源 id`）原样复制到新物资，
          `qty_per` 照抄、**`is_active` 照抄**（源里刻意停用的子件不复活）；
       3. 每复制一条 BOM 行写一条 `material_bom_changes(action='add', reason='复制自 {源编码}')`；
-      4. `deactivate_source=True`（默认）时停用源物资 —— 旧码只退役、不回修；
+      4. `deactivate_source=True` 时停用源物资（**默认不停用**，2026-12-28 走查 M-03 ②）—— 旧码只退役、不回修；
       5. 全程**单事务**、末尾一次 commit。
 
     ⚠️ 不调用 `bom_edit_state` 守卫：新物资是全新编码（必然 L0），配比复制本来就该放行。
-    ⚠️ 源物资**可以是已停用的旧码**：AAA 退役后要派生第三个变体 CCC，最合理的起点就是
-    AAA 的 BOM。复制对源是**只读**（不改源数据），没有理由拦它；`deactivate_source=True`
-    对已停用的源是 no-op。只有「行不存在」才 404。
+    ⚠️ 源物资**可以是已停用的旧码**（AAA 退役后派生第三个变体 CCC，起点就是 AAA 的 BOM）；
+    `deactivate_source=True` 对已停用的源是 no-op。只有「行不存在」才 404。
     """
     src = await db.get(models.Material, mid)
     if src is None:
@@ -542,16 +551,19 @@ async def copy_material(mid: int, payload: schemas.MaterialCopyIn,
 
     # R-0291 P1：编码归一化 + 字符集校验（此前只 strip ⇒ 小写/空格能绕过 36 字符集护栏，
     #   建出 `pmp-001` 这种码，实物码前缀会跟着歪）。口径与 PATCH 完全一致。
-    code = normalize_material_code(payload.code or "")
-    if not code:
-        raise HTTPException(status_code=400, detail="新编码不能为空")
-    if not is_valid_material_code(code):
-        raise HTTPException(
-            status_code=400,
-            detail="物资编码只允许 0-9 / A-Z / 短横线，最长 12 位（保存时已统一大写、去空格）",
-        )
-    if await db.scalar(select(models.Material.id).where(models.Material.code == code)):
-        raise HTTPException(status_code=400, detail=f"编码「{code}」已存在，请换一个")
+    # 2026-12-28（走查 M-03 ①）：新编码改为**系统自动分配**（与新建物资同源 `allocate_no`）；
+    #   旧客户端显式传入 code 时仍按原规则校验（兼容，不破坏既有脚本/用例）。
+    if payload.code and payload.code.strip():
+        code = normalize_material_code(payload.code)
+        if not is_valid_material_code(code):
+            raise HTTPException(
+                status_code=400,
+                detail="物资编码只允许 0-9 / A-Z / 短横线，最长 12 位（保存时已统一大写、去空格）",
+            )
+        if await db.scalar(select(models.Material.id).where(models.Material.code == code)):
+            raise HTTPException(status_code=400, detail=f"编码「{code}」已存在，请换一个")
+    else:
+        code = await allocate_no(db, "MATERIAL")
 
     new_name = payload.name if payload.name is not None else src.name
     new_spec = payload.spec if payload.spec is not None else src.spec

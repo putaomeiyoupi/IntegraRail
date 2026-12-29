@@ -12,7 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..database import begin_snapshot_read, get_db
 from ..capacity import note as capacity_note  # B3：列表全表装载容量红线告警
 from .. import models, schemas
-from ..helpers import fill_creator, fill_warehouse_names, paginate_rows, purchase_item_read
+from ..constants import CONTRACT_DRAFT
+from ..helpers import (
+    fill_creator, fill_material_code_brand, fill_warehouse_names, paginate_rows, purchase_item_read,
+)
 from ..money import r2
 from ..deps import get_current_user
 from ..permissions import require_permission, has_permission, ADMIN_CODE
@@ -345,9 +348,12 @@ async def auto_payment_match(
     #    必须在取锁**之后**才读 existing，否则读到的仍是陈旧快照。
     #    ⚠️ 不锁 PaymentMatch 行本身：delete_payment_match 不取行锁，但删除只会**降低**占用，
     #       至多让自动匹配少配一点（保守方向，重跑自愈），不会造成超额 —— 不必也不应据此给 delete 加锁。
+    # 2026-12-28（走查 H-03）：只取**未作废**的收付款。作废单的占位已在作废时回退，
+    # 若不排除会被自动匹配重新配上（绕过 create_payment_match 的作废校验）。
     collections = (
         await db.execute(
             select(models.SupplyCollection)
+            .where(models.SupplyCollection.voided_at.is_(None))
             .order_by(models.SupplyCollection.id)
             .with_for_update()
         )
@@ -355,6 +361,7 @@ async def auto_payment_match(
     payments = (
         await db.execute(
             select(models.PurchasePayment)
+            .where(models.PurchasePayment.voided_at.is_(None))
             .order_by(models.PurchasePayment.id)
             .with_for_update()
         )
@@ -492,9 +499,36 @@ async def trace_supply_item(
     shipments = (
         await db.execute(select(models.SupplyShipment).where(models.SupplyShipment.item_id == item_id))
     ).scalars().all()
+    # 2026-12-28（走查 M-17 ①）：移交记录按「本明细的发运单」过滤（此前按 contract_id 取全合同，
+    # 同合同其它明细的移交也会串进来）。TransferRecord.shipment_id → SupplyShipment.item_id。
     transfers = (
-        await db.execute(select(models.TransferRecord).where(models.TransferRecord.contract_id == s_item.contract_id))
+        await db.execute(
+            select(models.TransferRecord).where(
+                models.TransferRecord.shipment_id.in_(
+                    select(models.SupplyShipment.id).where(models.SupplyShipment.item_id == item_id)
+                )
+            ).order_by(models.TransferRecord.id)
+        )
     ).scalars().all()
+    # 2026-12-28（走查 M-17 ③）：资金段 —— 本合同未作废收款（合同级）+ 本明细按分摊明细已收
+    collections = (
+        await db.execute(
+            select(models.SupplyCollection).where(
+                models.SupplyCollection.contract_id == s_item.contract_id,
+                models.SupplyCollection.voided_at.is_(None),
+            ).order_by(models.SupplyCollection.id)
+        )
+    ).scalars().all()
+    collection_reads = [schemas.SupplyCollectionRead.model_validate(c) for c in collections]
+    await fill_creator(db, collection_reads)
+    _item_received = await db.scalar(
+        select(func.coalesce(func.sum(models.SupplyCollectionShare.share_amount), 0))
+        .join(models.SupplyCollection, models.SupplyCollection.id == models.SupplyCollectionShare.collection_id)
+        .where(
+            models.SupplyCollectionShare.supply_item_id == item_id,
+            models.SupplyCollection.voided_at.is_(None),
+        )
+    )
 
     supply_item_read = schemas.SupplyItemRead.model_validate(s_item)
     # 编辑边界（P3/R-0231）：追溯页只读，但读模型必须与详情页同一口径
@@ -511,6 +545,10 @@ async def trace_supply_item(
         ("from_warehouse_id", "from_warehouse_name"),
         ("to_warehouse_id", "to_warehouse_name"),
     ))
+    # 2026-12-28（走查 L-08）：概览「物资编码/品牌」与联动采购明细同合同读模型口径补齐
+    await fill_material_code_brand(
+        db, [supply_item_read] + [m["purchase_item"] for m in matched],
+    )
     return {
         "supply_item": supply_item_read,
         "supply_contract_no": contract.contract_no if contract else None,
@@ -518,7 +556,50 @@ async def trace_supply_item(
         "matched_purchases": matched,
         "shipments": [schemas.SupplyShipmentRead.model_validate(s) for s in shipments],
         "transfers": transfer_reads,
+        "collections": collection_reads,
+        "item_received_amount": float(_item_received or 0),
     }
+
+
+async def _trace_purchase_orders_arrivals(db: AsyncSession, item_id: int):
+    """M-17 ②：本明细**未作废**的采购下单与到货。"""
+    orders = (await db.execute(
+        select(models.PurchaseOrder).where(
+            models.PurchaseOrder.item_id == item_id,
+            models.PurchaseOrder.voided_at.is_(None),
+        ).order_by(models.PurchaseOrder.id)
+    )).scalars().all()
+    arrivals = (await db.execute(
+        select(models.PurchaseArrival).where(
+            models.PurchaseArrival.item_id == item_id,
+            models.PurchaseArrival.voided_at.is_(None),
+        ).order_by(models.PurchaseArrival.id)
+    )).scalars().all()
+    return orders, arrivals
+
+
+async def _trace_purchase_payments(db: AsyncSession, *, contract_id: int, item_id: int):
+    """M-17：本明细的付款（按付款分摊收窄、排除作废）与分摊已付合计。"""
+    rows = (await db.execute(
+        select(models.PurchasePayment).where(
+            models.PurchasePayment.contract_id == contract_id,
+            models.PurchasePayment.voided_at.is_(None),
+            models.PurchasePayment.id.in_(
+                select(models.PurchasePaymentShare.payment_id).where(
+                    models.PurchasePaymentShare.purchase_item_id == item_id
+                )
+            ),
+        ).order_by(models.PurchasePayment.id)
+    )).scalars().all()
+    item_paid = await db.scalar(
+        select(func.coalesce(func.sum(models.PurchasePaymentShare.share_amount), 0))
+        .join(models.PurchasePayment, models.PurchasePayment.id == models.PurchasePaymentShare.payment_id)
+        .where(
+            models.PurchasePaymentShare.purchase_item_id == item_id,
+            models.PurchasePayment.voided_at.is_(None),
+        )
+    )
+    return [schemas.PurchasePaymentRead.model_validate(p) for p in rows], float(item_paid or 0)
 
 
 @router.get("/traceability/purchase-item/{item_id}", summary="采购明细的物资与资金追溯（合同级 purchase:read 校验）")
@@ -600,16 +681,18 @@ async def trace_purchase_item(
         })
     await fill_creator(db, [r for row in matched for r in row["shipments"]])
 
-    orders = (await db.execute(select(models.PurchaseOrder).where(models.PurchaseOrder.item_id == item_id))).scalars().all()
-    arrivals = (await db.execute(select(models.PurchaseArrival).where(models.PurchaseArrival.item_id == item_id))).scalars().all()
-    payments = (await db.execute(select(models.PurchasePayment).where(models.PurchasePayment.contract_id == p_item.contract_id))).scalars().all()
+    # 2026-12-28（走查 M-17 ②）：下单/到货/付款只取**未作废**；付款按本明细的付款分摊收窄
+    # （此前取全合同付款且含作废单，同合同其它明细的付款也会串进来）。
+    orders, arrivals = await _trace_purchase_orders_arrivals(db, item_id)
+    payment_reads, _item_paid = await _trace_purchase_payments(
+        db, contract_id=p_item.contract_id, item_id=item_id
+    )
     order_reads = [schemas.PurchaseOrderRead.model_validate(o) for o in orders]
     arrival_reads = [schemas.PurchaseArrivalRead.model_validate(a) for a in arrivals]
-    payment_reads = [schemas.PurchasePaymentRead.model_validate(p) for p in payments]
     await fill_creator(db, order_reads + arrival_reads + payment_reads)  # 回填下单/操作账号（username）
     p_item_read = purchase_item_read(p_item)
     await fill_creator(db, [p_item_read])  # 回填创建人（username）
-
+    await fill_material_code_brand(db, [p_item_read] + [m["supply_item"] for m in matched])  # L-08
     return {
         "purchase_item": p_item_read,
         "purchase_contract_no": contract.contract_no if contract else None,
@@ -618,6 +701,7 @@ async def trace_purchase_item(
         "orders": order_reads,
         "arrivals": arrival_reads,
         "payments": payment_reads,
+        "item_paid_amount": float(_item_paid or 0),
     }
 
 
@@ -684,7 +768,9 @@ async def dashboard(
     - 可见合同 = effective 含 ``{type}:read`` 的合同（super-admin 全部可见；被 DENY 的合同不计入）。
     - 合同绑定指标（合同数、匹配数、收付款金额）仅统计可见合同；
       匹配/资金匹配在「供货侧或采购侧可见」时计入（与列表端点同口径）。
-    - 客户/供应商/物料按可见合同关联统计。
+    - 客户/供应商/物料按可见合同关联统计（「已挂合同」口径：未挂合同的客户/供应商/物资不计数）。
+    - 2026-12-28 走查 M-20 用户拍板：**排除草稿、不排除已关闭**（active/completed/closed 计入）；
+      总额为明细含税合计；毛利=供货含税−采购含税（仍含税口径）。
     - P1-5：结果按「数据指纹 + 用户 + 权限」缓存（见上方 _DASH_CACHE 注释），
       业务写自动失效；指纹查询失败时 fail-open 直算不缓存。
     """
@@ -706,9 +792,13 @@ async def dashboard(
         if hit is not None and (time.monotonic() - hit[0]) < _DASH_CACHE_TTL:
             return hit[1]
 
-    # 可见合同集合
-    supply_ids = [r[0] for r in (await db.execute(select(models.SupplyContract.id))).all()]
-    purchase_ids = [r[0] for r in (await db.execute(select(models.PurchaseContract.id))).all()]
+    # 可见合同集合（2026-12-28 走查 M-20：排除草稿、不排除已关闭 —— 所有看板指标统一此口径）
+    supply_ids = [r[0] for r in (await db.execute(
+        select(models.SupplyContract.id).where(models.SupplyContract.status != CONTRACT_DRAFT)
+    )).all()]
+    purchase_ids = [r[0] for r in (await db.execute(
+        select(models.PurchaseContract.id).where(models.PurchaseContract.status != CONTRACT_DRAFT)
+    )).all()]
     visible_supply = {
         cid for cid in supply_ids
         if contract_is_visible(user.permissions or [], perms_map, ContractType.SUPPLY, cid, is_super_admin=is_super)

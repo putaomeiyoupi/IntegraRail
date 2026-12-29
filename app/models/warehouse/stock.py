@@ -51,6 +51,8 @@ MOVE_BIZ_TYPES: tuple = (
     # 套装（BOM）组装：移交时递归耗用组件 / 产出成品（仅出现在移交事务内）。
     # `stock_moves.biz_type` 是 String(30) 且无 CHECK，故只需登记常量。
     "out_assemble", "in_assemble",
+    # 2026-12-28（走查 M-15）：数量物料「待检量」检验放行 → 可用库存（stock_moves 行）。
+    "inspect_release",
 )
 
 
@@ -84,6 +86,16 @@ class StockBalance(Base):
     # ⚠️ **没有 avg_cost 列**：均价 = amount / qty，纯派生（§3.8 B1）。
     #    存一份就得在 8 处赋值点同步，任何一处漏写就会出现「均价与金额不符」；
     #    而且「先 round(…, 6) 再乘数量」本身就是尾差来源。读取一律走 router 的 `_avg_cost()`。
+    # 2026-12-28（走查 M-15）：数量物料「待检量」两栏（与可用 qty/amount 分开记账）。
+    #   qty/amount = **可用量**（可出库/调拨/组装/预留）；pending_* = 客户退回选「待检」的
+    #   实物（已在我方仓、但未检验放行，不能被消耗）。检验放行时 pending → qty。
+    #   ⚠️ 这两个字段只允许在 `app/inventory_actions.py` 的 pending_in / pending_release 写。
+    pending_qty: Mapped[Decimal] = mapped_column(
+        NUMERIC(18, 4), nullable=False, default=Decimal("0"), server_default=text("0")
+    )
+    pending_amount: Mapped[Decimal] = mapped_column(
+        NUMERIC(18, 2), nullable=False, default=Decimal("0"), server_default=text("0")
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=lambda: datetime.now(timezone.utc)
     )
@@ -163,6 +175,51 @@ class StockMove(Base):
             "entry_origin IN ('auto','manual','system')",
             name="ck_sm_entry_origin",
         ),
+    )
+
+
+class StockPendingLog(Base):
+    """数量物料「待检量」台账流水（append-only；2026-12-28 走查 M-15）。
+
+    待检货 = 客户退回处置选「待检」的数量记账物料：已回到我方仓、但未检验放行，
+    不能出库/调拨/组装/预留（不计入 `stock_balances.qty` 可用量，另记 `pending_qty`）。
+    每次待检量增减写一行：
+      - `in_return_pending`：客户退回待检（待检量 +）；
+      - `inspect_release`：检验放行（待检量 −，同时 `stock_in` 增加可用量并写 stock_moves）。
+    与 `stock_moves` 同为本项目「台账流水」风格：只增不改；`balance_*` 是变动后的待检结存。
+    """
+    __tablename__ = "stock_pending_logs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    warehouse_id: Mapped[int] = mapped_column(
+        ForeignKey("warehouses.id", name="fk_spl_warehouse", ondelete="RESTRICT"), nullable=False
+    )
+    material_id: Mapped[int] = mapped_column(
+        ForeignKey("materials.id", name="fk_spl_material", ondelete="RESTRICT"), nullable=False
+    )
+    biz_type: Mapped[str] = mapped_column(String(30), nullable=False)
+    qty_delta: Mapped[Decimal] = mapped_column(NUMERIC(18, 4), nullable=False)
+    amount_delta: Mapped[Decimal] = mapped_column(NUMERIC(18, 2), nullable=False)
+    unit_cost: Mapped[Decimal] = mapped_column(
+        NUMERIC(18, 6), nullable=False, default=Decimal("0"), server_default=text("0")
+    )
+    balance_qty: Mapped[Decimal] = mapped_column(NUMERIC(18, 4), nullable=False)
+    balance_amount: Mapped[Decimal] = mapped_column(NUMERIC(18, 2), nullable=False)
+    doc_type: Mapped[Optional[str]] = mapped_column(String(20), default=None)
+    doc_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
+    doc_no: Mapped[Optional[str]] = mapped_column(String(60), default=None)
+    doc_item_id: Mapped[Optional[int]] = mapped_column(Integer, default=None)
+    operator_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("users.id", name="fk_spl_operator", ondelete="SET NULL"), default=None
+    )
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    remark: Mapped[Optional[str]] = mapped_column(Text, default=None)
+
+    __table_args__ = (
+        Index("ix_spl_wh_mat_time", "warehouse_id", "material_id", "occurred_at"),
+        Index("ix_spl_doc", "doc_type", "doc_id"),
     )
 
 

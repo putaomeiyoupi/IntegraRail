@@ -609,7 +609,9 @@ async def availability(db: AsyncSession, *, warehouse_id: int) -> dict:
         worst: Optional[dict] = None
         for cid, qp in kids:
             per = qp if qp and qp > 0 else Decimal("1")   # 防御 BOM 里的 0 用量（除零）
-            have = stock.get(int(cid), Decimal("0"))
+            # 2026-12-28（走查 H-01）：与 assemble() 的组件校验同源 —— 用「扣掉 active 预留后的可用量」，
+            # 不能拿在库余额当可组装量（否则弹窗说「可组装 N 台」，提交却被 assemble 400 可用库存不足）。
+            have = await stock_reservation.available_qty(db, int(cid), int(warehouse_id))
             ratio = have / per
             if worst_ratio is None or ratio < worst_ratio:
                 worst_ratio = ratio

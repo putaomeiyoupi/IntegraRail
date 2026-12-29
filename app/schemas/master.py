@@ -173,7 +173,8 @@ class MaterialCopyIn(BaseModel):
     查重口径与新建一致（名称+型号规格+品牌+版本），故通常要同时给新的 `version_tag`，
     否则会与源物资撞四元组 → 400（文案会提示改版本或名称，而不是静默复制出重复物资）。
     """
-    code: str = Field(max_length=40)
+    # 2026-12-28（走查 M-03 ①）：可省略 —— 不传=系统按编号规则自动分配；传了仍兼容（校验+去重）
+    code: Optional[str] = Field(default=None, max_length=40)
     version_tag: Optional[str] = Field(default=None, max_length=20)
     name: Optional[str] = Field(default=None, max_length=150)
     spec: Optional[str] = Field(default=None, max_length=150)
@@ -182,7 +183,9 @@ class MaterialCopyIn(BaseModel):
     is_whole_unit: Optional[bool] = None
     tracking_mode: Optional[Literal["serial", "quantity"]] = None
     # 默认把源物资停用：复制新码的本意就是「旧码退役、新码接管」（方案 §1.3 L2）。
-    deactivate_source: bool = True
+    # 2026-12-28（走查 M-03 ②）：默认**不停用**源物资（仍可由调用方显式传 true）；此前默认 True 会让
+    # 复制新码顺手把源码停用 —— 而停用物资在仓库作业里会被拦（入库/出库/调拨候选或过账）。
+    deactivate_source: bool = False
 
     @field_validator("version_tag", mode="before")
     @classmethod

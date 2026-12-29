@@ -317,8 +317,7 @@ async def update_warehouse(wid: int, payload: schemas.WarehouseUpdate, db: Async
     # B5-27：所有者三元组变化必须有守卫 —— 有业务数据（余额/流水/资产/单据）的仓不允许改归属；
     #   改走后还要保证原所有者名下仍有仓（不得把往来单位的唯一仓「改」成别人的）。
     orig_owner = (wh.owner_type, wh.owner_customer_id, wh.owner_supplier_id, wh.owner_name)
-    new_owner = (merged["owner_type"], merged["owner_customer_id"],
-                 merged["owner_supplier_id"], merged["owner_name"])
+    new_owner = (merged["owner_type"], merged["owner_customer_id"], merged["owner_supplier_id"], merged["owner_name"])
     if new_owner != orig_owner:
         owner_refs = [
             (models.StockBalance, models.StockBalance.warehouse_id == wid, "库存"),
@@ -339,6 +338,8 @@ async def update_warehouse(wid: int, payload: schemas.WarehouseUpdate, db: Async
             (models.PurchaseOrder, or_(models.PurchaseOrder.deliver_to_warehouse_id == wid,
                                        models.PurchaseOrder.from_warehouse_id == wid), "采购下单"),
             (models.StockReservation, models.StockReservation.warehouse_id == wid, "库存预留"),
+            (models.StockPendingLog, models.StockPendingLog.warehouse_id == wid, "待检量台账"),
+            (models.SupplyShipmentStockSource, models.SupplyShipmentStockSource.warehouse_id == wid, "源仓分配"),
             (models.AssemblyOrder, models.AssemblyOrder.warehouse_id == wid, "组装单"),
         ]
         for model, cond, label in owner_refs:
@@ -401,6 +402,7 @@ async def delete_warehouse(wid: int, db: AsyncSession = Depends(get_db)):
         # B5-30：补齐所有指向 warehouses.id 的外键引用（否则撞 FK → 500）
         (models.InventoryAsset, models.InventoryAsset.warehouse_id == wid, "一物一码资产"),
         (models.StockReservation, models.StockReservation.warehouse_id == wid, "库存预留"),
+        (models.StockPendingLog, models.StockPendingLog.warehouse_id == wid, "待检量台账"),
         (models.AssemblyOrder, models.AssemblyOrder.warehouse_id == wid, "组装单"),
         (models.SupplyShipment, or_(models.SupplyShipment.from_warehouse_id == wid,
                                     models.SupplyShipment.to_warehouse_id == wid), "供货单"),

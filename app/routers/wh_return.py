@@ -15,7 +15,7 @@ from ..constants import (
 )
 from ..numbering_alloc import allocate_no
 from ..inventory_actions import (
-    lock_balances_sorted as _lock_balances_sorted, stock_in, stock_out,
+    lock_balances_sorted as _lock_balances_sorted, pending_in, stock_in, stock_out,
 )
 from ..deps import get_current_user
 from .warehouse import (
@@ -144,12 +144,13 @@ async def create_return(
 
     权限 = `warehouse:write`（建单）+ `warehouse:post`（一步过账）；缺任一码 403。
 
-    两种处置（用户 2026-12-03 定调）：
-    - `usable`  → 资产回 `in_stock`，可直接再发；
-    - `inspect` → 资产进 `pending_inspection`，**不可被出库/调拨选中**，
-      必须先检验放行（否则 FIFO 会把待检件当好的发出去）。
+    两种处置（用户 2026-12-03 定调；2026-12-28 走查 M-15 扩展到数量记账物料）：
+    - `usable`  → 一物一码资产回 `in_stock` / 数量物料入可用库存，可直接再发；
+    - `inspect` → 一物一码资产进 `pending_inspection`（不可被出库/调拨选中）；
+      数量记账物料进入「待检量」台账（`pending_qty/pending_amount`，同样不可被消耗，
+      须在仓库库存总览「检验放行」后才转入可用库存）。
 
-    必须逐件指定资产：退回是售后行为，要能回答「退回来的是哪一台」。
+    一物一码必须逐件指定资产：退回是售后行为，要能回答「退回来的是哪一台」。
     """
     tw = await _get_warehouse(db, payload.to_warehouse_id, must_active=True)
     _assert_self_warehouse(tw, "客户退回")
@@ -213,14 +214,9 @@ async def create_return(
                 raise HTTPException(
                     400, f"「{mat.name}」是数量记账（不建个体码），退回请按数量登记，不要指定实物码",
                 )
-            if row.disposition == "inspect":
-                # 「待检」靠资产状态表达（pending_inspection），数量物料没有个体行，
-                #   静默当可用会把待检货混进可用库存 —— 宁可拒绝并指路。
-                raise HTTPException(
-                    400,
-                    f"「{mat.name}」没有个体码，无法标记「待检退回」；"
-                    "请按「可用退回」登记，或该物料改为一物一码后再退",
-                )
+            # 2026-12-28（走查 M-15）：数量记账物料也可选「待检」—— 不再拒绝，
+            # 退回到「待检量」台账（pending_qty），检验放行后才转入可用库存。
+            # 见下方 pending_in 分支；待检量不计入可用，不会被出库/调拨/组装消耗。
 
         target_status = ASSET_IN_STOCK if row.disposition == "usable" else ASSET_PENDING_INSPECTION
         # 客户仓出库（统一出库动作；一物一码真源是资产台账 → 只写事件流水 + 改件归属）
@@ -237,13 +233,31 @@ async def create_return(
         )
         # 金额口径：一物一码用资产账面成本；数量记账用客户仓当前均价（货在那儿，账也在那儿）
         it.amount, it.unit_cost = res_out.amount, res_out.unit_cost
-        # 自有仓入库（统一入库动作；一物一码按抵达状态回库/待检）
-        await stock_in(
-            db, warehouse=tw, location_id=None, material_id=int(row.material_id), qty=qty,
-            amount=res_out.amount, unit_cost=res_out.unit_cost, biz_type="in_return",
-            doc_type="transfer", doc_id=order.id, doc_no=order.order_no, doc_item_id=it.id,
-            user_id=user.id, remark=f"客户退回 {order.order_no}（入库）",
-        )
+        if serial:
+            # 自有仓入库（统一入库动作；一物一码按抵达状态回库/待检）
+            await stock_in(
+                db, warehouse=tw, location_id=None, material_id=int(row.material_id), qty=qty,
+                amount=res_out.amount, unit_cost=res_out.unit_cost, biz_type="in_return",
+                doc_type="transfer", doc_id=order.id, doc_no=order.order_no, doc_item_id=it.id,
+                user_id=user.id, remark=f"客户退回 {order.order_no}（入库）",
+            )
+        elif row.disposition == "inspect":
+            # 数量物料待检退回：进待检量台账（不计入可用库存，不可出库/调拨/组装/预留）
+            await pending_in(
+                db, warehouse=tw, material_id=int(row.material_id), qty=qty,
+                amount=res_out.amount, unit_cost=res_out.unit_cost,
+                biz_type="in_return_pending", doc_type="transfer", doc_id=order.id,
+                doc_no=order.order_no, doc_item_id=it.id, user_id=user.id,
+                remark=f"客户退回 {order.order_no}（待检）",
+            )
+        else:
+            # 自有仓入库（可用）
+            await stock_in(
+                db, warehouse=tw, location_id=None, material_id=int(row.material_id), qty=qty,
+                amount=res_out.amount, unit_cost=res_out.unit_cost, biz_type="in_return",
+                doc_type="transfer", doc_id=order.id, doc_no=order.order_no, doc_item_id=it.id,
+                user_id=user.id, remark=f"客户退回 {order.order_no}（入库）",
+            )
         total_amount += res_out.amount
 
     order.status = TRANSFER_POSTED

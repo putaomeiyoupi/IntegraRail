@@ -66,7 +66,10 @@ def _stock_stmt(
     if location_id:
         stmt = stmt.where(models.StockBalance.location_id == location_id)
     if only_nonzero:
-        stmt = stmt.where(models.StockBalance.qty != 0)
+        # 2026-12-28（走查 M-15）：待检量也是实物库存（只是不可用）——「仅看有库存」要带上它
+        stmt = stmt.where(or_(
+            models.StockBalance.qty != 0, models.StockBalance.pending_qty != 0,
+        ))
     if q and q.strip():
         kw = f"%{escape_like(q.strip())}%"
         stmt = stmt.where(or_(
@@ -152,6 +155,8 @@ async def list_stock(
             unit=mat.unit, spec=mat.spec,
             tracking_mode=(getattr(mat, "tracking_mode", None) or "quantity"),
             qty=float(_d(bal.qty)), amount=float(_d(bal.amount)), avg_cost=float(_avg_cost(bal)),
+            pending_qty=float(_d(getattr(bal, "pending_qty", 0) or 0)),
+            pending_amount=float(_d(getattr(bal, "pending_amount", 0) or 0)),
             owner_type=owner_type, owner_name=owner_name, is_virtual=bool(is_virtual),
             updated_at=bal.updated_at,
         ))
@@ -686,6 +691,8 @@ async def stock_material_options(
         select(models.StockBalance, models.Material)
         .join(models.Material, models.Material.id == models.StockBalance.material_id)
         .where(models.StockBalance.warehouse_id == warehouse_id)
+        # 2026-12-28（走查 M-03 A）：停用物资不再出现在出入库/调拨候选（只能选在用的/新编码）
+        .where(models.Material.is_active.is_(True))
         # B5-24：一物一码不进数量余额（其可用量下面由资产台账派生）
         .where(or_(models.Material.tracking_mode.is_(None),
                    models.Material.tracking_mode != "serial"))
@@ -718,6 +725,8 @@ async def stock_material_options(
     for r in await ledger.serial_stock_rows(db, warehouse_id=warehouse_id, q=q):
         m = r["material"]
         if int(m.id) in seen:
+            continue
+        if getattr(m, "is_active", True) is False:   # 停用物资不进候选（同数量物料口径）
             continue
         if exclude_kits and m.id in kit_ids:
             continue

@@ -73,6 +73,8 @@ from .routers import (
     sup_pricing,
     # 采购明细（R-0341）：从 pur_contract.py 拆出
     pur_contract_item,
+    # 合同重新打开（2026-12-28 走查 H-07）：closed → active（仅管理员）
+    contract_reopen,
 )
 from .routers.attachments import _ensure_attachment_access
 from .static_ui import _render_index_html
@@ -112,7 +114,7 @@ app = FastAPI(
     title="项目助手",
     description="项目助手 —— 面向系统集成商的合同与物资管理平台（C/S 架构，RESTful API，预留微信小程序对接）。"
     "管理供货合同与采购合同，并提供供需匹配与资金流向追溯。",
-    version="1.23.2",
+    version="1.24.0",
     lifespan=lifespan,
     docs_url="/docs" if DOCS_ENABLED else None,
     redoc_url="/redoc" if DOCS_ENABLED else None,
@@ -153,6 +155,7 @@ app.include_router(att_edit.router)
 app.include_router(supply.router)
 # 供货域子路由（原 supply.py 底部聚合，顺序保持）
 app.include_router(sup_contract.router)
+app.include_router(contract_reopen.supply_router)  # H-07：供货合同「重新打开」（仅管理员）
 app.include_router(sup_shipment.router)
 app.include_router(sup_transfer.router)
 app.include_router(sup_collection.router)
@@ -163,6 +166,7 @@ app.include_router(sup_arrival.router)
 app.include_router(purchase.router)
 # 采购域子路由（原 purchase.py 底部聚合，顺序保持）
 app.include_router(pur_contract.router)
+app.include_router(contract_reopen.purchase_router)  # H-07：采购合同「重新打开」（仅管理员）
 # 采购明细子路由（R-0341）：合同头在前、明细在后（保持原注册顺序）
 app.include_router(pur_contract_item.router)
 app.include_router(pur_shipment.router)
@@ -296,7 +300,7 @@ async def healthz():
             "worker_in_process": health["in_process"],
         },
         "system": "项目助手",
-        "version": "1.23.2",
+        "version": "1.24.0",
     }
 
 

@@ -169,7 +169,10 @@ async def add_material_bom(mid: int, payload: schemas.BomRowCreate,
         models.MaterialBom.component_material_id == int(comp.id),
     ))
     if dup:
-        raise HTTPException(status_code=400, detail="该子件已在套装组成中，请直接修改用量或先删除")
+        raise HTTPException(
+            status_code=400,
+            detail="该子件已在套装组成中（可能是已停用的原行）：请直接修改用量、启用原行，或先删除原行后再新增",
+        )
 
     edges = await _bom_edges_with(db, extra=models.MaterialBom(
         product_material_id=int(mid), component_material_id=int(comp.id),

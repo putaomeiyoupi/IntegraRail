@@ -581,20 +581,38 @@
     //   不再拉全仓 limit=1000（超 1000 件时勾选靠后的件会取不到）。
     const byId = new Map((S.rows || []).map(a => [Number(a.id), a]));
     const rows = [];
+    const bad = [];   // 2026-12-29（走查 H-04 加固）：取不到 / 信息不完整的行记下，不再静默跳过或画空标签
     for (const id of ids) {
-      if (byId.has(Number(id))) { rows.push(byId.get(Number(id))); continue; }
-      try { rows.push(await api('/warehouse/assets/' + id)); } catch (e) { /* 单件取不到则跳过 */ }
+      let a = byId.get(Number(id)) || null;
+      if (!a) {
+        try {
+          // 2026-12-28（走查 H-04）：详情端点回 `{asset, docs, ...}` 包裹，必须解包成扁平行；
+          // 此前直接 push 包裹 ⇒ asset_code/material_name/label_status 全 undefined（空白标签 + UNDEFINED 条码）。
+          const d = await api('/warehouse/assets/' + id);
+          const raw = (d && d.asset) || d;
+          if (raw && typeof raw === 'object') a = raw;
+        } catch (e) { /* 记入 bad，下方统一提示，不再静默吞掉 */ }
+      }
+      // 缺 id 或缺 asset_code（结构异常/数据损坏）⇒ 不渲染这张，否则又会画出空白标签
+      if (!a || !a.id || !String(a.asset_code || '').trim()) { bad.push('#' + id); continue; }
+      rows.push(a);
     }
-    if (!rows.length) return toast('取不到实物数据');
+    if (!rows.length) {
+      return toast('取不到实物数据' + (bad.length ? '：' + bad.join('、') : '') + '，未生成标签');
+    }
+    if (bad.length) {
+      toast('以下实物码取不到或信息不完整，未生成对应标签：' + bad.join('、'), false);
+    }
     if (!skipAsk) {
       const labelErrs = [];   // F4-10：首次打印的状态更新失败不得静默（此前 .catch(()=>null) 吞掉）
       for (const a of rows) {
         // 判据用镜像常量而不是 "pending" 字面量：标签状态族有 3 个值，散写必然漂
         if (a.label_status === global.STATUS.LABEL.PENDING) {
-          // 首次打印：把状态推到 printed（后端在补打接口做，这里走同一接口保持一致）
+          // 首次打印（2026-12-28 走查 L-07）：走独立首打端点 —— 只推标签状态，
+          // 不写补打记录、不计补打次数（补打留痕只用于异常高频审计）。
           try {
-            await api('/warehouse/assets/' + a.id + '/reprint', {
-              method: 'POST', body: JSON.stringify({ note: '首次打印' }),
+            await api('/warehouse/assets/' + a.id + '/label-first-print', {
+              method: 'POST',
             });
           } catch (e) {
             labelErrs.push(a.asset_code + '：' + ((e && e.message) || '状态更新失败'));

@@ -42,12 +42,36 @@ _COL_ALIASES = {
     # P1 / B3a：版本列**可选**（旧模板没有这一列 ⇒ 缺省按 NULL 处理，不报错）
     "version": ["版本", "版本号", "version", "version_tag"],
     # v6 / D3：整件计量列**可选**（旧模板没有 ⇒ 缺省按 True 处理，与 DB server_default 一致）
-    "whole": ["整件计量", "是否整件", "整件", "is_whole_unit", "whole_unit"],
+    # 2026-12-28（走查 H-12）：导出模板的列名是「成品交付」而别名表只认「整件计量」⇒
+    # 用户按模板第 7 列填「否」会被静默丢弃。模板列名（成品交付）与旧名（整件计量）都要认。
+    "whole": ["成品交付", "成品交付取整", "整件计量", "是否整件", "整件", "is_whole_unit", "whole_unit"],
+    # 2026-12-28（走查 M-05）：导出新增的「停用状态」列 —— 标「已停用」的行跳过不建
+    "status": ["停用状态", "启用状态"],
+    # 2026-12-29（走查 M-05 复核）：导出「记账模式」列此前只登记了别名从未读取 ⇒
+    #   跨库/清库重导会把一物一码物资建成默认数量记账。现按列值落 tracking_mode。
+    "tracking": ["记账模式", "计量模式"],
 }
 
 #: v6 逐编码「整件计量」的 Excel 取值口径（留空 = True，与列默认值一致）
 _WHOLE_TRUE = {"是", "true", "1", "yes", "y", "整件", "whole"}
 _WHOLE_FALSE = {"否", "false", "0", "no", "n", "可分割", "小数", "非整件"}
+
+
+#: 记账模式列的取值口径（留空 = quantity，与模型默认 server_default 一致）
+_TRACK_SERIAL = {"一物一码", "一物一码管理", "逐码", "逐码管理", "串号", "串号管理", "serial", "serial_no", "sn"}
+_TRACK_QUANTITY = {"数量记账", "数量", "按数量", "数量管理", "quantity", "qty"}
+
+
+def _parse_tracking_cell(v) -> tuple[str, bool]:
+    """返回 ``(tracking_mode, 取值是否可识别)``；空值/无列按 quantity（与模型默认一致）。"""
+    if v is None or str(v).strip() == "":
+        return "quantity", True
+    s = str(v).strip().lower()
+    if s in _TRACK_SERIAL:
+        return "serial", True
+    if s in _TRACK_QUANTITY:
+        return "quantity", True
+    return "quantity", False
 
 
 def _parse_whole_cell(v) -> tuple[bool, bool]:
@@ -153,6 +177,8 @@ async def import_materials(file_obj: UploadFile = File(..., alias="file"), db: A
     i_ver = _col_index(header, _COL_ALIASES["version"])
     # v6 / D3：整件计量列同样可选（旧模板没有 ⇒ i_whole = -1，全按 True）
     i_whole = _col_index(header, _COL_ALIASES["whole"])
+    i_status = _col_index(header, _COL_ALIASES["status"])      # 可选：各状态（已停用行跳过）
+    i_mode = _col_index(header, _COL_ALIASES["tracking"])      # 可选：记账模式（留空/无列 ⇒ quantity）
     if i_name < 0:
         raise HTTPException(status_code=400, detail="缺少「名称」列，无法导入")
     if i_unit < 0:
@@ -192,11 +218,34 @@ async def import_materials(file_obj: UploadFile = File(..., alias="file"), db: A
         # 版本列可选：trim 后限长 20（与版本列 VARCHAR(20) 对齐），空 → NULL
         ver_raw = _cell(row, i_ver) if i_ver >= 0 else None
         ver = (ver_raw or "").strip()[:20]
-        # v6：逐编码整件计量（留空/无该列 ⇒ True）；无法识别的值按 True 但显式记 warning，不静默
+        # v6：逐编码整件计量（留空/无该列 ⇒ True）；填了但无法识别的值 ⇒ 该行 failed（不再按 True 静默创建）
+        status_raw = _cell(row, i_status) if i_status >= 0 else None
+        if status_raw is not None and str(status_raw).strip() in ("已停用", "停用", "inactive"):
+            duplicates += 1
+            log.append(schemas.MaterialImportLogItem(
+                row=ri, name=name, spec=spec_raw, brand=brand_raw, action="duplicate",
+                reason="该行「停用状态」为已停用：跳过不导入（停用物资不通过导入新建/恢复）"))
+            continue
+        track_raw = _cell(row, i_mode) if i_mode >= 0 else None
+        tracking, track_ok = _parse_tracking_cell(track_raw)
+        if not track_ok:
+            # 2026-12-29（走查 M-05 复核 / 沿用 H-12 口径 A）：列存在但值不可识别 ⇒ 本行 failed
+            failed += 1
+            log.append(schemas.MaterialImportLogItem(
+                row=ri, name=name, spec=spec_raw, brand=brand_raw, action="failed",
+                reason=(f"「记账模式」值「{str(track_raw).strip()}」无法识别，"
+                        "请填 一物一码/数量记账 或留空（留空按数量记账）")))
+            continue
         whole_raw = _cell(row, i_whole) if i_whole >= 0 else None
         whole, whole_ok = _parse_whole_cell(whole_raw)
         if not whole_ok:
-            warnings.append(f"第 {ri} 行「整件计量」值「{str(whole_raw).strip()}」无法识别，已按整件（是）处理")
+            # 2026-12-29（走查 H-12 口径 A）：列存在但值不可识别 ⇒ 本行 failed，不按默认值静默创建
+            failed += 1
+            log.append(schemas.MaterialImportLogItem(
+                row=ri, name=name, spec=spec_raw, brand=brand_raw, action="failed",
+                reason=(f"「整件计量/成品交付」值「{str(whole_raw).strip()}」无法识别，"
+                        "请填 是/否/1/0 或留空（留空按整件）")))
+            continue
         nk, sk, bk = _norm_key(name), _norm_key(spec_raw), _norm_key(brand_raw)
         uk = "" if (unit or "").strip() == "" else unit.strip()
         ck = "" if (category or "").strip() == "" else category.strip()
@@ -234,6 +283,7 @@ async def import_materials(file_obj: UploadFile = File(..., alias="file"), db: A
             category=ck,
             version_tag=ver or None,
             is_whole_unit=whole,
+            tracking_mode=tracking,
         ))
         # D-19 物资树同步：导入产生的新类别同批暂存建叶（幂等；随导入最终 commit 提交）
         if ck:

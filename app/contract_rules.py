@@ -121,12 +121,54 @@ def ensure_contract_write(
         )
 
 
+async def ensure_contract_open_by_id(
+    db: Any, *, side: str, contract_id: int, action: str
+) -> None:
+    """下游写操作的前置守卫：合同已关闭（终态）⇒ 400（2026-12-28 用户拍板「A 完全冻结」）。
+
+    口径（`docs/review_ui_walkthrough_2026-12-28.md` H-07 拍板结论）：
+      - 已关闭（closed）的合同**只读**：查看 / 打印 / 导出 / 追溯照常；
+        合同头仅允许改备注、外部编号、日期（`ensure_contract_edit` 既有口径）；
+        其余一切下游写入（明细、导入、调整、下单、到货、移交、计价申请、收付款、签收、
+        SKU 转换、分类维护、各类作废）一律 400，**不再放行空操作**。
+      - 恢复路径：管理员在合同详情点「重新打开」
+        （`POST /{side}-contracts/{cid}/reopen`）把状态退回「执行中」后再操作。
+        该接口只认 `ADMIN_CODE`（管理员），且前置条件必须是 closed。
+      - 读侧/日志无需改：状态变更自带审计（通用触发器写 `change_log`，含操作人）。
+
+    为什么单独一个函数而不是在各端点手写 if：写入口有 30+ 个（供货 19 / 采购 16），
+    手写必然漏一处 —— 漏掉的那处就是「关了还能写」的洞。调用点统一
+    `await ensure_contract_open_by_id(db, side=..., contract_id=..., action="...")`。
+
+    Args:
+        db: AsyncSession（只读一次 status，不取行锁 —— 调用方后续自会加锁）。
+        side: ``"supply"`` / ``"purchase"``。
+        contract_id: 合同主键。
+        action: 中文动作名，拼进报错文案「不能{action}」，如「新增物资明细」。
+    """
+    model = models.SupplyContract if side == "supply" else models.PurchaseContract
+    status = await db.scalar(select(model.status).where(model.id == contract_id))
+    if status is None:
+        raise HTTPException(status_code=404, detail=f"{_OWNER_LABEL.get(side, side)}合同不存在")
+    if status in TERMINAL_STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{_OWNER_LABEL.get(side, side)}合同已关闭（closed），不能{action}。"
+                f"合同关闭后为只读：如需继续该笔业务，请由管理员在合同详情点「重新打开」"
+                f"（恢复为执行中），或新建合同。"
+            ),
+        )
+
+
 # ============================ P3 · 编辑边界（R-0231） ============================
 #
 # 允许表（**唯一真源**；改这里 = 改全站口径，前端只读 ``edit_state`` 不重算）：
 #
 # 合同头：
 #   remark / external_no / dates ...... 全程可改（closed 也放行）
+#     ⚠️ 2026-12-29 H-07 复核：前端已关闭合同仅开放「备注」入口；
+#        external_no / 三个日期 后端仍允许改（本表未收紧），但前端未放开。
 #   tax_rate .......................... draft 恒可改；active/completed 仅当**无下游单据**；
 #                                       closed 一律不可改
 #   subject（customer_id/supplier_id）.. 仅 draft **且**无下游单据

@@ -29,6 +29,11 @@ async function loadDashboard(){
       {l:"累计付款",n:"¥"+fmt(a.payments_total),m:1},
     ];
     box.innerHTML=cards.map(x=>`<div class="stat ${x.m?"money":""}"><div class="n">${x.n}</div><div class="l">${x.l}</div></div>`).join("");
+    // 2026-12-28（走查 M-20 拍板）：口径说明 —— 不含草稿、含已关闭；总额=明细含税合计；毛利含税；主数据按已挂合同去重
+    let _dn=document.getElementById("dash_caliber");
+    if(!_dn){ _dn=document.createElement("div"); _dn.id="dash_caliber"; _dn.className="muted u-fs12 u-mt6";
+      box.insertAdjacentElement("afterend", _dn); }
+    _dn.textContent="口径：合同数与金额不含草稿、含已关闭；合同总额＝明细含税合计；毛利＝供货含税−采购含税；客户/供应商/物资按「已挂合同」关联去重（未挂合同的主数据不计数）。";
   }catch(e){
     box.innerHTML = (e && e.status === 403)
       ? `<div class="muted u-p12">你没有「查看看板/统计」的权限，因此这里不显示统计数据。`

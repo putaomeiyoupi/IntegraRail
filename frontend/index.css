@@ -521,6 +521,8 @@
   .pf-rectag{flex:0 0 auto;font-size:11px;color:var(--muted-2);white-space:nowrap}
   .ov-page{position:relative;background:var(--paper);border:1px solid var(--line);width:100%;max-width:620px;aspect-ratio:210/297;margin:0 auto;overflow:hidden}
   .ov-page.landscape{aspect-ratio:297/210;max-width:880px}
+  /* 2026-12-28（走查 M-18）：系统默认模板内置二维码区（defaultHtml 输出 .qr-ph） */
+  .ov-def-qr{position:absolute;right:18px;bottom:18px;width:74px;height:74px}
   .ov-bg{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
   .ov-z{position:absolute;color:var(--print-ink);overflow:hidden;white-space:pre-wrap}
   .ov-title{text-align:center;font-size:18px;font-weight:500;padding:14px 0 4px}
@@ -611,7 +613,13 @@
         （横向仍是 padding-right 变小 → 右移 6px ⇒ translateX(-6px)）。 */
   #modal .box{padding:14px}
   #modal #modalBody{padding:6px}
-  #modal .close{transform:translate(-6px,6px)}
+  /* 2026-12-29（用户反馈：长弹窗的 × 与 #modalBody 纵向滚动条重合）：
+     `.close` 是 float，`#modalBody` 作为 BFC 的右边缘会避开 float 盒子的**未变换**位置；
+     原来用 translateX(-6px) 把 × 往回拉，结果 × 左移 6px **压进 #modalBody 右边缘**
+     （滚动条就在该边缘内侧）⇒ 长弹窗里 × 与滚动条重叠。
+     改为只用 margin-left 留 6px 间距（纳入 float 占位，BFC 右边缘同步左移 6px），
+     不再做负向 X 位移：× 始终在滚动区域右侧之外，滚动条出现时也不会相撞。 */
+  #modal .close{transform:translateY(6px);margin-left:6px}
   /* 明细「调整」弹窗的两行网格（2026-10-17）：数量行 + 税率行**共享同一套列宽**。
      ⚠️ 踩坑背景：两行各自 flex 流式排列时，「80.00」与「13.00%」宽度不同会把后续
         「调整后数量/税率」「调整量」顶到不同的 x 位置 ⇒ 上下两行文字对不齐

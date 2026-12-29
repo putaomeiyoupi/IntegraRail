@@ -78,6 +78,36 @@ def _doc_ref(doc_type: Optional[str], doc_id: Optional[int], no_map: dict,
     )
 
 
+@router.post("/assets/{aid}/label-first-print", response_model=schemas.AssetReprintRead,
+             dependencies=[Depends(_WRITE)])
+async def mark_asset_label_first_printed(
+    aid: int,
+    db: AsyncSession = Depends(get_db),
+):
+    """首次打印实物标签（走查 L-07）：只推进标签状态，**不写补打记录、不计补打次数**。
+
+    与补打（``/reprint``）的区别：补打的留痕是给「异常高频补打」做审计线索的，
+    首打只是正常流程节点；此前首打也走 ``/reprint``，历史里多出一条「首次打印」，
+    补打次数从 1 起跑（第 1 次补打显示成第 2 次）。
+    确认贴标仍只靠扫码（本接口只把 pending → printed）。
+    """
+    a = await db.get(models.InventoryAsset, aid)
+    if a is None:
+        raise HTTPException(404, "实物不存在")
+    if a.label_status == LABEL_PENDING:
+        a.label_status = "printed"
+        await db.commit()
+        await db.refresh(a)
+    cnt = await db.scalar(
+        select(func.count()).select_from(models.AssetLabelReprint)
+        .where(models.AssetLabelReprint.asset_id == a.id)
+    )
+    return schemas.AssetReprintRead(
+        asset_id=int(a.id), asset_code=a.asset_code, label_status=a.label_status,
+        reprint_count=int(cnt or 0), reprinted_at=_now(),
+    )
+
+
 @router.post("/assets/{aid}/reprint", response_model=schemas.AssetReprintRead,
              dependencies=[Depends(_WRITE)])
 async def reprint_asset_label(

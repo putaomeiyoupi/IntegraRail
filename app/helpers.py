@@ -222,6 +222,33 @@ def purchase_item_read(p_item) -> Optional["schemas.PurchaseItemRead"]:
     return ir
 
 
+async def fill_material_code_brand(db, reads) -> None:
+    """批量回填明细读模型的 ``material_code`` / ``material_brand``（走查 L-08）。
+
+    合同读模型（``supply.build_supply_contract_read`` / ``purchase.build_purchase_contract_read``）
+    一直有回填这两列；追溯等直接 ``model_validate`` 的端点漏了 ⇒ 概览显示「物资编码/品牌 = —」。
+    一次 IN 查询按 ``material_id`` 回填；入参为 None 的元素跳过。
+    """
+    from sqlalchemy import select
+
+    from . import models
+
+    rows = [r for r in reads if r is not None and getattr(r, "material_id", None)]
+    if not rows:
+        return
+    mats = {
+        int(mid): (code, brand)
+        for mid, code, brand in (await db.execute(
+            select(models.Material.id, models.Material.code, models.Material.brand)
+            .where(models.Material.id.in_({int(r.material_id) for r in rows}))
+        )).all()
+    }
+    for r in rows:
+        code, brand = mats.get(int(r.material_id), (None, None))
+        r.material_code = code
+        r.material_brand = brand
+
+
 def with_adjuster_name(schema_cls: Type[TSchema], adjustment) -> TSchema:
     """数量调整日志 ORM → Read schema，并回填「调整人」账号名。
 

@@ -33,6 +33,7 @@ async def _stocktake_read(db: AsyncSession, o: models.WhStocktakeOrder, *, with_
     item = schemas.StocktakeRead.model_validate(o)
     wh = await db.get(models.Warehouse, o.warehouse_id)
     item.warehouse_name = wh.name if wh else None
+    item.location_enabled = bool(getattr(wh, "location_enabled", False))
     if with_items:
         rows = (await db.execute(
             select(models.WhStocktakeItem).where(models.WhStocktakeItem.order_id == o.id)
@@ -83,10 +84,12 @@ async def list_stocktakes(
         stmt = stmt.where(models.WhStocktakeOrder.status == status)
     rows = await paginate(db, stmt, response=response, limit=limit, offset=offset, capacity_name="wh_stocktake")
     wh = await _name_map(db, models.Warehouse, (o.warehouse_id for o in rows))
+    wh_loc = await _name_map(db, models.Warehouse, (o.warehouse_id for o in rows), attr="location_enabled")
     out = []
     for o in rows:
         it = schemas.StocktakeRead.model_validate(o)
         it.warehouse_name = wh.get(int(o.warehouse_id))
+        it.location_enabled = bool(wh_loc.get(int(o.warehouse_id)))
         out.append(it)
     return out
 
@@ -317,7 +320,7 @@ async def recheck_stocktake(sid: int, payload: schemas.StocktakeRecheckIn, db: A
 
 @router.post("/stocktakes/{sid}/post", response_model=schemas.StocktakeRead, dependencies=[Depends(_ADJUST)])
 async def post_stocktake(sid: int, allow_unlisted: bool = Query(
-        False, description="未录入实盘数的行按账面数处理；默认拒绝，需显式确认"),
+        False, description="未录入复盘数的行按账面数处理；默认拒绝，需显式确认"),
     db: AsyncSession = Depends(get_db), user: models.User = Depends(get_current_user)):
     """审核调账（高风险，需 warehouse:adjust）。
 
@@ -348,7 +351,7 @@ async def post_stocktake(sid: int, allow_unlisted: bool = Query(
     if missing and not allow_unlisted:
         raise HTTPException(
             400,
-            f"还有 {len(missing)} 项未录入实盘数；请补录，或确认按账面数处理后重试（allow_unlisted=true）",
+            f"还有 {len(missing)} 项未录入复盘数；请补录，或确认按账面数处理后重试（allow_unlisted=true）",
         )
 
     # 先做一致性预检（全部通过才动账），避免"改了一半再报错"
@@ -363,7 +366,7 @@ async def post_stocktake(sid: int, allow_unlisted: bool = Query(
             raise HTTPException(
                 409,
                 f"物料「{m.name if m else it.material_id}」当前库存 {bal.qty} 与盘点账面 {it.book_qty} 不一致："
-                f"盘点期间发生了出入库或另一张单据已调账。请重新启动盘点后再提交。",
+                f"盘点期间发生了出入库或另一张单据已过账。请重新启动盘点后再提交。",
             )
 
     wh = await db.get(models.Warehouse, int(order.warehouse_id))
@@ -409,7 +412,7 @@ async def void_stocktake(sid: int, payload: Optional[dict] = None, db: AsyncSess
     if order.status == STOCKTAKE_VOID:
         raise HTTPException(400, "该单已作废")
     if order.status == STOCKTAKE_POSTED:
-        raise HTTPException(400, "已调账的盘点单不能作废；请新建盘点反向调整")
+        raise HTTPException(400, "已过账的盘点单不能作废；请新建盘点反向调整")
     order.status = STOCKTAKE_VOID
     order.voided_at = _now()
     order.void_reason = (payload or {}).get("reason")

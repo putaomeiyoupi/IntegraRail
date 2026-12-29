@@ -392,13 +392,16 @@ async def fill_payment_shares(db, reads) -> None:
         }
         for r in rows:
             n, s = names.get(r.purchase_item_id, (None, None))
-            by_rec.setdefault(r.payment_id, []).append({
-                "purchase_item_id": r.purchase_item_id,
-                "item_name": n,
-                "item_spec": s,
-                "weight": float(r.weight) if r.weight is not None else None,
-                "share_amount": float(r.share_amount),
-            })
+            # 2026-12-28（走查 L-09）：与收款侧同口径 —— 构造 Read 实例而非 dict。
+            by_rec.setdefault(r.payment_id, []).append(
+                schemas.PurchasePaymentShareRead(
+                    purchase_item_id=r.purchase_item_id,
+                    item_name=n,
+                    item_spec=s,
+                    weight=float(r.weight) if r.weight is not None else None,
+                    share_amount=float(r.share_amount),
+                )
+            )
     for r in reads:
         r.shares = by_rec.get(r.id, [])
 

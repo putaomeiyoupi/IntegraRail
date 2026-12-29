@@ -98,8 +98,12 @@ async def create_transfer(
     if tw.owner_customer_id != contract.customer_id:
         raise HTTPException(status_code=400, detail="目的仓不属于该合同的客户")
     if (ship.fulfillment or "purchase") == "stock":
-        if ship.from_warehouse_id and payload.from_warehouse_id != ship.from_warehouse_id:
-            raise HTTPException(status_code=400, detail="库存销售移交的源仓必须等于下单的我方仓")
+        if ship.from_warehouse_id or ship.kind == "order":
+            # 走查 M-12：库存销售下单可分配多个我方源仓 —— 允许的源仓集合 = 分仓明细 ∪ from_warehouse_id
+            from .. import supply_order_sources as _order_sources
+            _allowed = await _order_sources.allowed_stock_source_ids(db, ship)
+            if _allowed and int(payload.from_warehouse_id) not in _allowed:
+                raise HTTPException(status_code=400, detail="库存销售移交的源仓必须等于下单的我方仓")
         if ship.to_warehouse_id and int(to_id) != int(ship.to_warehouse_id):
             raise HTTPException(status_code=400, detail="库存销售移交的目的仓必须等于下单的客户仓")
     t = models.TransferRecord(**data)

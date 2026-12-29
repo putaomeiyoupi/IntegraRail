@@ -29,6 +29,8 @@ class PrintTemplate(Base):  # 打印模板（打印管理-模板编辑，2026-08
     config: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))
     bg_key: Mapped[Optional[str]] = mapped_column(String(255), default=None)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
+    # 2026-12-28（走查 M-18 / 迁移 0046）：软停用 —— 停用后打印页不再可选（历史 print_logs 引用仍可追溯）
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
     created_by: Mapped[Optional[int]] = mapped_column(Integer, default=None, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

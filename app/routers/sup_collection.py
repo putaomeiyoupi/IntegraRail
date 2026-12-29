@@ -234,13 +234,17 @@ async def fill_collection_shares(db, reads) -> None:
         }
         for r in rows:
             n, s = names.get(r.supply_item_id, (None, None))
-            by_rec.setdefault(r.collection_id, []).append({
-                "supply_item_id": r.supply_item_id,
-                "item_name": n,
-                "item_spec": s,
-                "weight": float(r.weight) if r.weight is not None else None,
-                "share_amount": float(r.share_amount),
-            })
+            # 2026-12-28（走查 L-09）：必须构造 Read 实例，不能塞 dict
+            # （dict 塞进 typed 字段会触发 Pydantic 序列化告警，且下游属性访问口径不一）。
+            by_rec.setdefault(r.collection_id, []).append(
+                schemas.SupplyCollectionShareRead(
+                    supply_item_id=r.supply_item_id,
+                    item_name=n,
+                    item_spec=s,
+                    weight=float(r.weight) if r.weight is not None else None,
+                    share_amount=float(r.share_amount),
+                )
+            )
     for r in reads:
         r.shares = by_rec.get(r.id, [])
 

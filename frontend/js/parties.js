@@ -11,6 +11,14 @@ let _ptPsSup = (global.Pager ? global.Pager.size("parties_supplier", 50) : 50);
 // 的写端点统一要求该码）。只读角色（sales/purchase/viewer 均只有 party:read）只看不改。
 // 前端只做入口显隐，硬拦截仍在后端。
 function _ptCanWrite(){ return !global.canPerm || global.canPerm("party:write"); }
+// 2026-12-28（走查 L-01）：同名提示。往来单位名称**不做硬唯一**（同名主体可能确为不同公司），
+// 但同名极易混淆 ⇒ 新建/改名撞上已有同名（含已停用行）时先二次确认。
+function _sameNameOther(list, name, selfId){
+  const key = String(name || "").trim().toLowerCase();
+  if(!key) return null;
+  return (list || []).find(x => Number(x.id) !== Number(selfId || 0)
+    && String(x.name || "").trim().toLowerCase() === key) || null;
+}
 function _ptQStr(o){
   return [o.code, o.name, o.contact, o.phone, o.address]
     .map(v => String(v == null ? "" : v)).join(" ").toLowerCase();
@@ -173,6 +181,13 @@ async function submitCustomer(id){
     address:$("#cu_address").value.trim()||null,
   };
   if(!body.name){$("#cu_err").textContent="名称必填";return;}
+  const dupCus = _sameNameOther(_ptCusAll, body.name, id);
+  if(dupCus){
+    const ok = await confirmOverlay(
+      `已存在同名客户「${dupCus.name}」（编码 ${dupCus.code}${dupCus.is_active===false?'，已停用':''}）。\n` +
+      `同名会造成记录混淆；若确为不同主体，建议在名称中加以区分。仍要保存吗？`);
+    if(!ok) return;
+  }
   try{
     if(id){await api(`/customers/${id}`,{method:"PATCH",body:JSON.stringify(body)});}
     else{await api("/customers",{method:"POST",body:JSON.stringify(body)});}
@@ -200,6 +215,13 @@ async function submitSupplier(id){
     address:$("#su_address").value.trim()||null,
   };
   if(!body.name){$("#su_err").textContent="名称必填";return;}
+  const dupSup = _sameNameOther(_ptSupAll, body.name, id);
+  if(dupSup){
+    const ok = await confirmOverlay(
+      `已存在同名供应商「${dupSup.name}」（编码 ${dupSup.code}${dupSup.is_active===false?'，已停用':''}）。\n` +
+      `同名会造成记录混淆；若确为不同主体，建议在名称中加以区分。仍要保存吗？`);
+    if(!ok) return;
+  }
   try{
     if(id){await api(`/suppliers/${id}`,{method:"PATCH",body:JSON.stringify(body)});}
     else{await api("/suppliers",{method:"POST",body:JSON.stringify(body)});}
@@ -246,7 +268,7 @@ async function submitSupplier(id){
         + `<td>${esc(a.contact || "—")}</td><td>${esc(a.phone || "—")}</td><td class="wsnp">${ops}</td></tr>`;
     }).join('') : `<tr><td colspan="5" class="muted u-tac u-p18">${_ptCanWrite() ? "还没有地址，先新增一条（首条会自动成为默认）" : "还没有地址"}</td></tr>`;
     openModal(`<div class="sec-title">地址簿 · ${esc(_paParty.name)}</div>
-      <div class="muted u-fs12 u-mb10">下单时从这里选「收货地址」；单据会另存一份地址快照，之后改地址不影响历史单据。</div>
+      <div class="muted u-fs12 u-mb10">地址簿用于记录往来单位的联系/收货地址，供对照查询；下单与移交不再引用地址簿，单据上的收货信息请在制单时直接填写。</div>
       <table><thead><tr><th>标签</th><th>地址</th><th>联系人</th><th>电话</th><th>操作</th></tr></thead><tbody>${body}</tbody></table>
       <div class="d-flex u-g8 u-mt12">
         ${_ptCanWrite()?`<button class="sm" data-act="Parties.openAddressForm" data-args="${escA(JSON.stringify([0]))}">+ 新增地址</button>`:""}
@@ -267,6 +289,7 @@ async function submitSupplier(id){
         <label class="d-flex u-g6 u-aic fx1">地址 <input id="pa_addr" class="w100" maxlength="255" value="${escA(a.address || "")}" placeholder="省 / 市 / 区 / 街道门牌"></label>
       </div>
       <label class="d-flex u-g6 u-aic u-mt10 wsnp"><input type="checkbox" class="libtag-ck u-wauto" id="pa_default"${a.is_default ? " checked" : ""}> 设为该${_paParty.type === "customer" ? "客户" : "供应商"}的默认地址</label>
+      <div class="muted u-fs12 u-mt6">每个往来单位需保留一个默认地址：当前默认地址不能直接取消勾选；要更换请到地址簿把另一条设为默认。停用默认地址时系统会自动把另一条启用地址升为默认。</div>
       <div class="u-mt12 d-flex u-g8">
         <button class="sm" data-act="Parties.submitAddress" data-args="${escA(JSON.stringify([(aid || 0)]))}">保存</button>
         <button class="ghost sm" data-act="Parties.openAddressBookBack">返回</button>

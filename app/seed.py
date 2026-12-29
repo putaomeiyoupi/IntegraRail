@@ -183,6 +183,8 @@ _RESET_TABLES: tuple = (
     # 供货侧流水
     "transfer_records",
     # v6：认领两表已随迁移 0012 删除，来源表登记见上方 "supply_arrival_sources"
+    # 2026-12-28（走查 M-12）：库存销售下单的我方源仓分配（FK→supply_shipments/warehouses，子先父）
+    "supply_shipment_stock_sources",
     "supply_shipments",
     # 0108：地址簿被上面两张引用（RESTRICT）⇒ 必须排在它们之后、customers / suppliers 之前
     "party_addresses",
@@ -222,6 +224,8 @@ _RESET_TABLES: tuple = (
     "stock_overlap_reviews",
     "supply_sku_conversions",
     "stock_reservations",
+    # 2026-12-28（走查 M-15）：待检量台账流水（FK→warehouses/materials/users），须先于父表清
+    "stock_pending_logs",
     "stock_moves",
     "stock_balances",
     "warehouse_locations",

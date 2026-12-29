@@ -353,7 +353,12 @@ def _pid_alive(pid: int) -> bool:
 
         _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         _STILL_ACTIVE = 259
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        # `ctypes.WinDLL` 仅 Windows 存在（typeshed 按 sys.platform 分叉）：直接写会让
+        # Linux（CI）的 mypy 报 attr-defined。用 getattr 取 —— 跨平台类型检查都能过；
+        # 运行时本分支只在 os.name == "nt" 进入，Windows 上同样拿到 WinDLL。
+        k32 = getattr(ctypes, "WinDLL")(  # noqa: B009 -- 见上注：Linux typeshed 无 WinDLL
+            "kernel32", use_last_error=True
+        )
         handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not handle:
             return False                    # 打不开 ⇒ 进程不存在（或无权限，按不存在处理）

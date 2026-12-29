@@ -647,7 +647,7 @@ function _purRowsHtml(list){
   list.forEach(c=>{
     const canW = (typeof c.can_write === "boolean") ? c.can_write : gw;
     const writeBtns = canW
-      ? `${c.status==="draft"?`<button class="ghost sm" data-act="ContractPurchase.editPurchaseContract" data-write data-args="${escA(JSON.stringify([(c.id)]))}">编辑</button> `:""}<button class="ghost sm" data-act="ContractPurchase.adjustPurchaseStatus" data-write data-args="${escA(JSON.stringify([(c.id), ('' + (c.status))]))}">改状态</button> <button class="sm u-btn-bad" data-act="ContractPurchase.delPurchase" data-write data-args="${escA(JSON.stringify([(c.id)]))}">删除</button>`
+      ? `${c.status==="draft"?`<button class="ghost sm" data-act="ContractPurchase.editPurchaseContract" data-write data-args="${escA(JSON.stringify([(c.id)]))}">编辑</button> `:""}<button class="ghost sm" data-act="ContractPurchase.adjustPurchaseStatus" data-write data-args="${escA(JSON.stringify([(c.id), ('' + (c.status))]))}">改状态</button> ${(c.status==="draft"||c.status==="closed")?`<button class="sm u-btn-bad" data-act="ContractPurchase.delPurchase" data-write data-args="${escA(JSON.stringify([(c.id)]))}">删除</button>`:""}`
       : "";
     h+=`<tr><td>${esc(c.contract_no)}</td><td>${esc(c.external_no)||"—"}</td><td>${esc(c.supplier_name)}</td><td>${esc(c.sign_date)}</td>
     <td>${statusPill(c.status)}</td><td>${fmtMoney(c.total_amount)}</td>
@@ -737,7 +737,7 @@ function adjustPurchaseStatus(cid, cur){
   if(cur==="closed"){
     openModal(`<div class="sec-title">修改采购合同状态</div>
       <div class="muted u-fs12 u-mv6-10" >当前状态：${statusPill(cur)}</div>
-      <div class="muted u-fs13 u-lh16">合同已关闭，状态不可再变更。关闭是终态 —— 如需继续该笔业务，请新建合同。</div>
+      <div class="muted u-fs13 u-lh16">合同已关闭，状态不可再变更。关闭是终态 —— 如需继续该笔业务，请由管理员在合同详情点「重新打开」（恢复为执行中），或新建合同。</div>
       <div class="u-mt14 u-row u-df" >
         <button class="ghost sm" data-act="closeModal">知道了</button>
       </div>`);
@@ -825,6 +825,33 @@ async function savePurchaseContract(cid){
   }catch(e){ err.textContent=e.message; }
 }
 
+/* 已关闭合同「编辑基本信息」（2026-12-29 复核 H-07）：**仅开放备注**。
+   后端 contract_rules 允许表对 closed 仍放行 备注 / 外部编号 / 三个日期，
+   前端暂只放开备注（外部编号与日期不提供入口，避免关闭后合同关键信息被改）。 */
+async function editClosedInfo(cid){
+  let c=null;
+  try{ c=await api("/purchase-contracts/"+cid); }catch(e){ toast("加载合同失败："+((e&&e.message)||e)); return; }
+  if(c.status!=="closed"){ toast("合同状态已变化，请刷新后再试"); return; }
+  openModal(`<div class="sec-title">编辑基本信息 ${esc(c.contract_no)}</div>
+    <div class="muted u-fs12 u-mv6-10">已关闭合同仅可更正备注；供应商、状态、明细等保持只读。</div>
+    <label>备注</label><textarea id="eci_remark" rows="3" maxlength="2000">${esc(c.remark||"")}</textarea>
+    <div id="eci_err" class="err"></div>
+    <div class="u-mt14 u-row u-g8">
+      <button class="sm" data-act="ContractPurchase.saveClosedInfo" data-args="${escA(JSON.stringify([(cid)]))}">保存</button>
+      <button class="ghost sm" data-act="closeModal">取消</button>
+    </div>`);
+}
+async function saveClosedInfo(cid){
+  const el=$("#eci_remark"), err=$("#eci_err");
+  if(!el||!err){ toast("页面已刷新，请重新打开"); return; }
+  const remark=(el.value||"").trim()||null;
+  err.textContent="保存中…";
+  try{
+    await api("/purchase-contracts/"+cid,{method:"PATCH",body:JSON.stringify({remark})});
+    closeModal(); toast("已保存",true); purchaseDetail(cid);
+  }catch(e){ err.textContent=e.message; }
+}
+
 /* ⚠️ 明细编辑**不另写弹窗**：复用 addPurchaseItem(cid, taxRate, itemId)。 */
 function editPurItem(itemId){
   const c=_curPurData;
@@ -837,7 +864,7 @@ function editPurItem(itemId){
 async function delPurchase(id){
   // R-0364：收敛到统一确认入口（不再手写 openModal）。文案与原弹窗逐字一致。
   const ok = await confirmOverlay(
-    "确定删除该采购合同吗？若合同已有关联的下单/到货/签收/付款/匹配记录，将被拒绝。此操作不可撤销。",
+    "确定删除该采购合同吗？仅「草稿 / 已关闭」且未打印、无关联下单/到货/签收/付款/计价记录的合同可删，否则将被拒绝。此操作不可撤销。",
     { okText: "删除", danger: true });
   if(!ok) return;
   await doDelPurchase(id);
@@ -879,9 +906,17 @@ async function purchaseDetail(id){
   const c=await api("/purchase-contracts/"+id);
   // 本合同是否可写（后端 purchase:write 的合同级判定）—— 用法与供货侧同构。
   _purCanWrite = (typeof c.can_write === "boolean") ? c.can_write : (!global.canPerm || global.canPerm("purchase:write"));
+  // 2026-12-28（H-07 口径 A：关闭 = 完全冻结，仅管理员可重新打开）：同供货侧。
+  const _purClosed = c.status === "closed";
+  const _purAdmin = !!(global.isAdminUser && global.isAdminUser());
+  // 2026-12-29（H-07 复核）：已关闭合同补「编辑基本信息」入口（仅备注；无 data-write ⇒ 不被 ro-contract 隐藏）
+  const _purCanEditHead = _purCanWrite && _purClosed;
+  _purCanWrite = _purCanWrite && !_purClosed;
   document.body.classList.toggle("ro-contract", !_purCanWrite);
   let h=`<div class="card"><div class="d-flex u-jcsb" ><b>采购合同 ${esc(c.contract_no)}</b>
-    <button class="ghost sm" data-act="ContractPurchase.listPurchase">返回列表</button></div>
+    <span class="d-flex u-g8">${_purCanEditHead ? `<button class="sm" data-act="ContractPurchase.editClosedInfo" data-args="${escA(JSON.stringify([(id)]))}">编辑基本信息</button>` : ""}${_purClosed && _purAdmin ? `<button class="sm" data-act="ContractPurchase.reopenPurchase" data-args="${escA(JSON.stringify([(id)]))}">重新打开</button>` : ""}
+    <button class="ghost sm" data-act="ContractPurchase.listPurchase">返回列表</button></span></div>
+    ${_purClosed ? `<div class="u-fs13 u-mt8"><span class="pill warn">已关闭</span> 合同已关闭：只读（仍可查看、打印、导出与追溯）。${_purAdmin ? "管理员可点「重新打开」恢复为执行中。" : "如需继续该笔业务，请联系管理员重新打开，或新建合同。"}</div>` : ""}
     <div class="kv-cols u-mt8"><b>合同外部编号</b><span>${esc(c.external_no)||"—"}</span>
       <b>供应商</b><span>${esc(c.supplier_name)}</span>
       <b>签约日期</b><span>${esc(c.sign_date)}</span><b>状态</b><span>${statusPill(c.status)}</span>
@@ -991,7 +1026,7 @@ async function purSub(kind,id){
       const linked = o.supply_contract_no
         ? ' <span class="d-ib sup-linked" title="联动下单：由该供货合同的下单自动生成，删除会一并清除该供货下单与联动关系">🔒 联动</span>'
         : '';
-      h+=`<tr><td>${esc(o.order_no)}${voidTag(o)}</td><td>${esc(o.material_code||'')}</td><td>${esc((pim[o.item_id]||{}).name||'')}</td><td>${esc((pim[o.item_id]||{}).material_brand||'')}</td><td>${esc((pim[o.item_id]||{}).spec||'')}</td><td>${fmt(o.qty)}</td><td>${esc(o.order_date)}</td><td>${esc(o.expected_date||'—')}${forked}</td><td>${esc(o.supply_contract_no||'')}${linked}</td><td>${o.voided_at?'':'<button class="ghost sm" data-act="ContractPurchase.voidOrder" data-write data-args="'+escA(JSON.stringify([(id), (o.id)]))+'">作废</button> '}<button class="ghost sm" data-act="ContractPurchase.editOrder" data-write data-args="${escA(JSON.stringify([(id), (o.id)]))}">编辑</button><button class="ghost sm" data-act="ContractSupply.deletePurchaseOrder" data-args="${escA(JSON.stringify([(id), (o.id)]))}">删除</button></td></tr>`;
+      h+=`<tr><td>${esc(o.order_no)}${voidTag(o)}</td><td>${esc(o.material_code||'')}</td><td>${esc((pim[o.item_id]||{}).name||'')}</td><td>${esc((pim[o.item_id]||{}).material_brand||'')}</td><td>${esc((pim[o.item_id]||{}).spec||'')}</td><td>${fmt(o.qty)}</td><td>${esc(o.order_date)}</td><td>${esc(o.expected_date||'—')}${forked}</td><td>${esc(o.supply_contract_no||'')}${linked}</td><td>${o.voided_at?'':'<button class="ghost sm" data-act="ContractPurchase.voidOrder" data-write data-args="'+escA(JSON.stringify([(id), (o.id)]))+'">作废</button> '}${o.voided_at?'':`<button class="ghost sm" data-act="ContractPurchase.editOrder" data-write data-args="${escA(JSON.stringify([(id), (o.id)]))}">编辑</button><button class="ghost sm" data-act="ContractSupply.deletePurchaseOrder" data-write data-args="${escA(JSON.stringify([(id), (o.id)]))}">删除</button>`}</td></tr>`;
     });
     box.innerHTML=h+`</tbody></table><div id="pur_pg_orders"></div>`;
     _purPgRender("orders", id, list.length);
@@ -1128,10 +1163,11 @@ async function newPurchase(){
   <label>签约日期</label>${dateInputHtml({id:"p_sign_date", value:today})}
   <label>状态</label><select id="p_status"><option value="draft">草稿</option><option value="active">执行中</option><option value="completed">已完成</option></select>
   <button class="u-mt14" data-act="ContractPurchase.submitPurchase" data-write>保存</button><div id="p_err" class="err"></div>`);
-  bindEntityCombo("p_supplier_id","p_supplier_box",list,"输入供应商编码或名称搜索…");
-  if(list.length){ const f=list[0]; const el=$("#p_supplier_id"); el.value=`${f.code} | ${f.name}`; el.setAttribute("data-sel", f.id); }
-  else if(loadErr){ $("#p_supplier_id").placeholder="供应商候选加载失败，请重试"; }
-  else { $("#p_supplier_id").placeholder="（暂无供应商，请先在往来单位中新增供应商）"; }
+  bindEntityCombo("p_supplier_id","p_supplier_box",list,"输入供应商编码或名称搜索…（必选）");
+  // 2026-12-28（走查 M-08）：不再默认预选第一个供应商
+  if(loadErr){ $("#p_supplier_id").placeholder="供应商候选加载失败，请重试"; }
+  else if(!list.length){ $("#p_supplier_id").placeholder="（暂无供应商，请先在往来单位中新增供应商）"; }
+  else { $("#p_supplier_id").placeholder="输入供应商编码或名称搜索…（必选）"; }
   // 批 2（Q7 选项甲）：合同号预览端点已下线——合同编号由后端在保存时分配（A2 契约：编号不进请求体）。
   // 2026-10-14：弹窗内只读「合同编号」展示栏一并移除（编号不可编辑，无需在新建弹窗占位；保存成功 toast 已显示实际编号）。
 }
@@ -1431,7 +1467,7 @@ async function submitArrival(id){const orderNo=$("#ar_order_no")?$("#ar_order_no
     }
     window.__arrPendingAdd=[];
     window.__arrCreated=null;
-    toast(`已到货${(r&&r.arrival_no)?("，单号 "+r.arrival_no):""}，已按业务单据自动过账库存`,true);closeModal();purSub("arrivals",id); Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));
+    toast(`已到货${(r&&r.arrival_no)?("，单号 "+r.arrival_no):""}；已生成仓库入库草稿单，请到「仓库管理」核对并过账`,true);closeModal();purSub("arrivals",id); Kanban.loadDashboard().catch(e=>console.warn("看板刷新失败",e));
   }catch(e){
     $("#ar_err").textContent = window.__arrCreated
       ? `到货单已创建，但保存未完成：${e.message}。请再次点「保存」继续（不会重复建单）。`
@@ -1648,12 +1684,25 @@ function donePurItems(){ closeModal(); renderPurItemsTable(_curPurData); }
  *  （与 contracts_supply.js 的 doneOrders / doneArrivals 同构）。 */
 function donePurSub(kind, cid){ closeModal(); purSub(kind, cid); }
 
+    /** 重新打开已关闭的采购合同（仅管理员；2026-12-28 H-07 口径 A）。成功后重渲染详情。 */
+    async function reopenPurchase(cid){
+      const ok = await confirmOverlay("合同已关闭。重新打开后状态回到「执行中」，可继续下单/到货/付款等操作；本次操作会记入审计。", {okText:"重新打开"});
+      if(!ok) return;
+      try{
+        await api(`/purchase-contracts/${cid}/reopen`, {method:"POST"});
+        toast("已重新打开（执行中）", true);
+        purchaseDetail(cid);
+      }catch(e){ toast(e.message, false); }
+    }
     global.ContractPurchase = {
+    reopenPurchase,
     voidOrder,
     voidArrival,
     voidPayment,
     editPurchaseContract,
     savePurchaseContract,
+    editClosedInfo,
+    saveClosedInfo,
     editPurItem,
     piRowFields,
     setPurPricing,

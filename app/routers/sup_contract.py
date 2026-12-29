@@ -643,7 +643,7 @@ async def update_supply_item(
     return ret
 
 
-@router.delete("/items/{item_id}", dependencies=[Depends(make_contract_item_dep("supply:write", item_model=models.SupplyItem))])
+@router.delete("/items/{item_id}", dependencies=[Depends(make_contract_item_dep("supply:write", item_model=models.SupplyItem, block_if_closed=True))])
 async def delete_supply_item(item_id: int, db: AsyncSession = Depends(get_db)):
     """软删供货明细（0097 / R-0232 P2：主语义=软删，不物理删）。
 
@@ -719,7 +719,7 @@ async def adjust_supply_qty(
     item_id: int,
     payload: schemas.SupplyQtyAdjustmentCreate,
     db: AsyncSession = Depends(get_db),
-    current: models.User = Depends(make_contract_item_dep("supply:write", item_model=models.SupplyItem)),
+    current: models.User = Depends(make_contract_item_dep("supply:write", item_model=models.SupplyItem, block_if_closed=True)),
 ):
     item = await db.get(models.SupplyItem, item_id)
     if not item or item.deleted_at is not None:

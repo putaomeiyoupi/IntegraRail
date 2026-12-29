@@ -94,10 +94,12 @@
     const w = S.whs.find(x => Number(x.id) === Number(id));
     return w ? w.name : ('#' + id);
   }
-  function whOpts(sel, onlyActive, selfOnly, excludeId) {
+  // excludeLoc（2026-12-28 走查 H-09）：排除启用库位管理的仓（退回后端硬拒该仓）
+  function whOpts(sel, onlyActive, selfOnly, excludeId, excludeLoc) {
     const list = (S.whs || []).filter(w => (!onlyActive || w.is_active)
       && (!selfOnly || (w.owner_type || 'self') === 'self')
-      && (!excludeId || Number(w.id) !== Number(excludeId)));
+      && (!excludeId || Number(w.id) !== Number(excludeId))
+      && (!excludeLoc || !w.location_enabled));
     let html = list.map(w => '<option value="' + w.id + '"' + (String(sel) === String(w.id) ? ' selected' : '') + '>' +
       esc(w.code + ' · ' + w.name) + (w.is_active ? '' : '（停用）') + '</option>').join('');
     // 当前值被过滤掉时（例如历史草稿挂在客户仓/供应商仓，而手工单只允许自有仓）：
@@ -262,12 +264,18 @@
       const tag = (x.is_virtual ? ' <span class="pill">虚拟仓</span>' : '') +
         (isCust ? ' <span class="pill">客户库存</span>' : '') +
         (isSup ? ' <span class="pill">采购发出量</span>' : '');
+      // 2026-12-28（走查 M-15）：数量物料余额分「可用 / 待检」两栏（待检不计入可用、不可消耗）
+      const pend = Number(x.pending_qty) || 0;
+      const canRelease = x.tracking_mode !== 'serial' && pend > 0;
+      const canRel = canWrite() && canPost();
       return '<tr>' +
       '<td>' + esc(x.warehouse_name) + tag + '</td>' +
       '<td>' + esc(x.location_code || '—') + '</td>' +
       '<td>' + esc(x.material_code) + '</td>' +
       '<td>' + esc(x.material_name) + (x.spec ? '<div class="muted u-fs11">' + esc(x.spec) + '</div>' : '') + '</td>' +
       '<td class="u-tar">' + qn(qty) + '</td>' +
+      '<td class="u-tar">' + (x.tracking_mode === 'serial' ? '<span class="muted">—</span>'
+        : (pend > 0 ? '<b class="u-cbad" title="' + escAttr('待检金额 ' + qm(Number(x.pending_amount) || 0)) + '">' + qn(pend) + '</b>' : '<span class="muted">0</span>')) + '</td>' +
       '<td class="u-tar">' + esc(x.unit || '') + '</td>' +
       '<td class="u-tar">' + qm(Math.abs(Number(x.avg_cost) || 0)) + '</td>' +
       '<td class="u-tar">' + qm(amount) + '</td>' +
@@ -277,6 +285,12 @@
         (x.tracking_mode === 'serial' ? '个别计价' : '移动加权') + '</td>' +
       '<td class="muted u-fs11">' + dts(x.updated_at) + '</td>' +
       '<td class="u-nowrap">' +
+        (canRelease
+          ? '<button class="sm ' + (canRel ? 'primary' : 'ghost') + '" data-act="Warehouse.openPendingRelease" data-args="' +
+            escAttr(JSON.stringify([x.warehouse_id, x.material_id])) + '" title="' +
+            escAttr(canRel ? '待检量检验放行（转可用库存）' : '查看待检台账流水') + '">' +
+            (canRel ? '检验放行' : '待检台账') + '</button> '
+          : '') +
         (x.tracking_mode === 'serial'
           // 🔴 2026-12-10（使用者：实物码应该有一个能直接看的地方，不是打印时才看到）：
           //   库存总览本来就是「这个仓有什么」，一物一码的行直接给入口，点开就是逐件的码。
@@ -286,7 +300,7 @@
         '<button class="sm ghost" data-act="Warehouse.openMoves" data-args="' +
         escAttr(JSON.stringify([x.warehouse_id, x.material_id])) + '">流水</button></td>' +
       '</tr>';
-    }).join('') || '<tr><td colspan="10" class="muted">暂无库存记录</td></tr>';
+    }).join('') || '<tr><td colspan="11" class="muted">暂无库存记录</td></tr>';
 
     main.innerHTML =
       stockSwitchHtml() +
@@ -307,7 +321,7 @@
       (canPost() ? '<button class="sm ghost" data-act="Warehouse.openStockImport">期初导入</button>' : '') +
       '</div>' +
       '<div class="tbl-scroll"><table class="tbl"><thead><tr>' +
-      '<th>仓库</th><th>库位</th><th>物料编码</th><th>名称/规格</th><th class="u-tar">数量</th><th class="u-tar">单位</th>' +
+      '<th>仓库</th><th>库位</th><th>物料编码</th><th>名称/规格</th><th class="u-tar">可用量</th><th class="u-tar">待检量</th><th class="u-tar">单位</th>' +
       '<th class="u-tar">加权单价</th><th class="u-tar">金额</th><th>口径</th><th>更新时间</th><th>操作</th>' +
       '</tr></thead><tbody>' + rows + '</tbody></table></div>' +
       '<div id="wh_stock_pager"></div>' +
@@ -315,6 +329,9 @@
       '清仓（数量归零）的行不会删除，取消「仅看有库存」即可看到。' +
       '<br><b>口径</b>：「个别计价」的金额来自实物台账（一物一码逐件成本）；「移动加权」按批次均价。' +
       '两者金额<b>不可相加后比较</b>（口径不同），报表需分列看。' +
+      '<br><b>待检量</b>（数量物料）：客户退回处置选「待检」的实物 —— 已在我方仓、检验放行前<b>不计入可用量</b>，' +
+      '不能出库 / 调拨 / 组装 / 预留；在行内点「检验放行」按数量转入可用库存（成本按待检均价结转）。' +
+      '待检量不进入盘点账面（检验放行后才计入可用并参与盘点）。' +
       '<br><b>非自有仓</b>：「客户仓」是客户处的货（货权已转移，不是我方可用库存）；' +
       '「供应商仓」是<b>我方的采购发出量台账</b>——余额为<b>负数属正常</b>（表示累计已发出），' +
       '页面按绝对值显示，既不表示欠货，也不表示可继续出库。' +
@@ -461,6 +478,80 @@
     S.kitsNonzero = !!($('#wh_k_nz') || {}).checked;
     S.kitsPage = 1;
     await renderKits();
+  }
+
+  // ============================== 待检量台账 / 检验放行（2026-12-28 走查 M-15） ==============================
+  function _pendingRow(warehouseId, materialId) {
+    return (S.stock || []).find(x => Number(x.warehouse_id) === Number(warehouseId) &&
+      Number(x.material_id) === Number(materialId)) || null;
+  }
+  async function openPendingRelease(warehouseId, materialId) {
+    const row = _pendingRow(warehouseId, materialId);
+    if (!row) return toast('库存行不存在或已刷新，请重新载入');
+    const canRel = canWrite() && canPost();
+    const pend = Number(row.pending_qty) || 0;
+    const pendAmt = Number(row.pending_amount) || 0;
+    let logs = [];
+    try {
+      logs = await api('/warehouse/stock/pending/logs?warehouse_id=' + warehouseId +
+        '&material_id=' + materialId + '&limit=50');
+    } catch (e) { logs = []; }
+    const logRows = (logs || []).map(x => '<tr>' +
+      '<td class="muted u-fs11">' + dts(x.occurred_at) + '</td>' +
+      '<td>' + esc(x.biz_label || x.biz_type) + '</td>' +
+      '<td class="u-tar ' + (Number(x.qty_delta) < 0 ? 'u-cbad' : 'c-ok') + '">' +
+        (Number(x.qty_delta) > 0 ? '+' : '') + qn(x.qty_delta) + '</td>' +
+      '<td class="u-tar">' + qm(x.amount_delta) + '</td>' +
+      '<td class="u-tar">' + qn(x.balance_qty) + '</td>' +
+      '<td class="u-tar">' + qm(x.balance_amount) + '</td>' +
+      '<td>' + esc(x.doc_no || '—') + '</td>' +
+      '<td class="muted u-fs11">' + esc(x.remark || '') + '</td>' +
+      '</tr>').join('') || '<tr><td colspan="8" class="muted">暂无待检流水</td></tr>';
+    const formHtml = canRel
+      ? '<div class="d-flex u-g10 u-aic u-fww u-mt12">' +
+        '<label class="u-fs12">放行数量</label>' +
+        '<input id="pr_qty" class="u-w120" type="number" min="0.0001" step="0.0001" value="' + escAttr(String(pend)) + '">' +
+        '<label class="u-fs12">备注</label>' +
+        '<input id="pr_remark" class="u-w320" maxlength="200" placeholder="选填，如：检验合格 / 检验单号">' +
+        '<button class="sm primary" data-act="Warehouse.submitPendingRelease" data-args="' +
+          escAttr(JSON.stringify([warehouseId, materialId])) + '">检验放行</button>' +
+        '<span class="muted u-fs12">放行后计入可用库存（按待检均价结转成本）</span></div>'
+      : '<div class="muted u-fs12 u-mt12">只读：检验放行需要仓库制单（warehouse:write）与仓库过账（warehouse:post）权限。</div>';
+    openModal('<div class="d-flex u-g10 u-aic u-mb10"><b>待检量 · ' + esc(row.material_code + ' ' + row.material_name) + '</b>' +
+      '<span class="muted u-fs12">' + esc(row.warehouse_name) + '</span><span class="fx1"></span>' +
+      '<button class="sm ghost" data-act="Common.closeModal">关闭</button></div>' +
+      '<div class="u-mb8">待检量：<b>' + qn(pend) + '</b> ' + esc(row.unit || '') +
+        '<span class="muted u-fs12">（待检金额 ' + qm(pendAmt) + '；可用量 ' + qn(row.qty) +
+        '，待检不计入可用，不能出库/调拨/组装）</span></div>' +
+      formHtml +
+      '<div class="fw600 u-mt12 u-mb6">待检台账流水</div>' +
+      '<div class="tbl-scroll"><table class="tbl"><thead><tr>' +
+      '<th>时间</th><th>业务</th><th class="u-tar">待检数量</th><th class="u-tar">待检金额</th>' +
+      '<th class="u-tar">待检结存数量</th><th class="u-tar">待检结存金额</th><th>单据</th><th>备注</th>' +
+      '</tr></thead><tbody>' + logRows + '</tbody></table></div>', '980px');
+  }
+  async function submitPendingRelease(warehouseId, materialId) {
+    if (!canWrite() || !canPost()) return toast('检验放行需要仓库制单（warehouse:write）与仓库过账（warehouse:post）权限');
+    const el = $('#pr_qty');
+    const qty = Number(el ? el.value : NaN);
+    if (!(qty > 0)) return toast('放行数量必须大于 0');
+    const row = _pendingRow(warehouseId, materialId);
+    const pend = row ? (Number(row.pending_qty) || 0) : 0;
+    if (!row || pend <= 0) return toast('当前没有待检量可放行，请刷新后重试');
+    if (qty > pend + 1e-9) return toast('放行数量不能超过待检量 ' + qn(pend));
+    const ok = await confirmOverlay('确认将「' + row.material_code + ' ' + row.material_name + '」的待检量 ' +
+      qn(qty) + ' 检验放行？\n放行后计入可用库存（可出库/调拨/组装），并写入待检台账与库存流水。');
+    if (!ok) return;
+    const remark = (($('#pr_remark') || {}).value || '').trim() || null;
+    try {
+      const r = await api('/warehouse/stock/pending/release', {
+        method: 'POST',
+        body: JSON.stringify({ warehouse_id: warehouseId, material_id: materialId, qty: qty, remark: remark }),
+      });
+      toast('已检验放行 ' + qn(r.released_qty) + '，转入可用库存', true);
+      closeModal();
+      await renderStock();
+    } catch (e) { toast('放行失败：' + ((e && e.message) || e)); }
   }
 
   async function applyStockFilter() {
@@ -1069,7 +1160,7 @@
       '<th class="u-w120">单价</th>' + (f.locationEnabled ? '<th class="u-w160">库位</th>' : '') +
       '<th class="u-w160">备注</th><th class="u-w90"></th></tr></thead><tbody id="ib_items">' + rows + '</tbody></table></div>' +
       '<div class="muted u-para u-fs11">' + (f.locked
-        ? '本单由业务单据自动生成：物料/数量/单价锁定，可调整仓库、库位与备注；整笔变化请作废来源单据后重录。'
+        ? '本单由业务单据自动生成：物料/数量/单价锁定；可调整仓库' + (f.locationEnabled ? '、库位' : '') + '与备注；整笔变化请作废来源单据后重录。'
         : '保存为草稿后可再修改；过账才写库存，过账后不可撤销。库位仅在仓库启用库位管理时可选。' + (f.id ? '业务类型保存后不可改。' : '')) + '</div>', '980px');
   }
 
@@ -1107,12 +1198,11 @@
     if (items.some(x => !(x.qty > 0))) return toast('明细数量必须大于 0');
     try {
       if (S.form.id) {
-        // 编辑草稿：来源字段不可变；自动生成的单不提交 items（明细已锁定，只改仓/备注）
+        // 编辑草稿：来源字段不可变；自动生成的单也提交 items（物料/数量/单价由后端比对锁定，库位可改；2026-12-29 H-05 复核）
         const body = {
           warehouse_id: S.form.warehouse_id, supplier_id: S.form.supplier_id,
-          remark: S.form.remark || null,
+          remark: S.form.remark || null, items,
         };
-        if (!S.form.locked) body.items = items;
         await api('/warehouse/inbound/' + S.form.id, { method: 'PATCH', body: JSON.stringify(body) });
         closeModal(); toast('已保存', true);
       } else {
@@ -1135,13 +1225,6 @@
     if (!await confirmOverlay('确认过账这张入库单？过账后将写入库存，不能再修改明细。')) return;
     try { await api('/warehouse/inbound/' + id + '/post', { method: 'POST' }); toast('已过账', true); await renderInbound(); }
     catch (e) { toast('过账失败：' + e.message); }
-  }
-  async function voidInbound(id) {
-    const reason = await promptDialog('作废原因（必填）');
-    if (reason == null) return;
-    if (!String(reason).trim()) return toast('作废原因不能为空');
-    try { await api('/warehouse/inbound/' + id + '/void', { method: 'POST', body: JSON.stringify({ reason: String(reason).trim() }) }); toast('已作废并冲销库存', true); await renderInbound(); }
-    catch (e) { toast('作废失败：' + e.message); }
   }
   async function delInbound(id) {
     if (!await confirmOverlay('删除这张草稿入库单？')) return;
@@ -1217,8 +1300,9 @@
       await api('/warehouse/overlap-candidates/' + aid + '/' + mid + '/review',
         { method: 'POST', body: JSON.stringify({ status: status }) });
       toast(status === 'duplicate' ? '已标记「确认重复」——请开反向单冲减' : '已标记「确认是两批」', true);
-      closeModal();
-      await loadReconcile();
+      // 2026-12-28（走查 M-21）：保留弹窗；2026-12-29 复核补：疑似重复弹窗内没有 #rc_body，
+      //   此时改为重开疑似重复弹窗以刷新列表（已核实项消失），有对账体时才刷新对账体。
+      if (document.getElementById('rc_body')) { await loadReconcile(); } else { await openOverlap(); }
     } catch (e) { toast(e.message); }
   }
 
@@ -1585,7 +1669,8 @@
       '<div class="d-flex u-g10 u-fww u-mb10">' +
       '<label class="d-flex u-g6 u-aic">仓库 <select id="ob_wh" class="u-w200" data-ev="change" data-act="Warehouse.onObWarehouseChange">' +
         whOpts(f.warehouse_id, true, true) + '</select></label>' +
-      '<label class="d-flex u-g6 u-aic">业务 <select id="ob_biz" class="u-w160" data-ev="change" data-act="Warehouse.onObBizChange">' + metaOpts('outbound_biz_types', f.biz_type) + '</select></label>' +
+      // 2026-12-28（走查 H-06）：业务类型只在新建时可选（后端 OutboundUpdate 不接受 biz_type）。
+      '<label class="d-flex u-g6 u-aic">业务 <select id="ob_biz" class="u-w160"' + (f.id ? ' disabled title="业务类型保存后不可修改"' : '') + ' data-ev="change" data-act="Warehouse.onObBizChange">' + metaOpts('outbound_biz_types', f.biz_type) + '</select></label>' +
       // 🔴 2026-12-10：项目领用必须选项目节点（后端 400 硬拦），此前表单**没有这个控件** ⇒
       //    "项目领用"这条业务类型没有任何成功路径。仅在选中该业务类型时出现，避免干扰其他出库。
       (f.biz_type === 'project_out'
@@ -1602,7 +1687,7 @@
       (f.locationEnabled ? '<th class="u-w160">库位</th>' : '') +
       '<th class="u-w160">备注</th><th class="u-w90"></th></tr></thead><tbody id="ob_items">' + rows + '</tbody></table></div>' +
       '<div class="muted u-para u-fs11">' + (f.locked
-        ? '本单由业务单据自动生成：物料与数量锁定，可调整仓库、库位、领用人、客户与备注；整笔变化请作废来源单据后重录。'
+        ? '本单由业务单据自动生成：物料、数量锁定；可调整仓库、领用人、客户' + (f.locationEnabled ? '、库位' : '') + '与备注；整笔变化请作废来源单据后重录。'
         : '出库成本由服务端按移动加权平均回填；库存不足会在过账时被拒绝，过账后不可撤销。成品无库存行，请走供货移交。' +
           '<br><b>选了客户</b> = 卖给/送给该客户：过账时货权转移，同时写客户仓入库（客户处库存与累计交付都会增加）；' +
           '<b>不选客户</b> = 内部领用 / 报废，只减我方库存。' +
@@ -1800,13 +1885,13 @@
     try {
       if (S.form.id) {
         const body = {
-          warehouse_id: S.form.warehouse_id, biz_type: S.form.biz_type,
+          warehouse_id: S.form.warehouse_id,
           recipient: S.form.recipient || null, remark: S.form.remark || null,
           to_customer_id: S.form.to_customer_id,
           delivery_address: S.form.delivery_address.trim() || null,
           project_node_id: S.form.project_node_id || null,
+          items,
         };
-        if (!S.form.locked) body.items = items;
         await api('/warehouse/outbound/' + S.form.id, { method: 'PATCH', body: JSON.stringify(body) });
         closeModal(); toast('已保存', true);
       } else {
@@ -1830,13 +1915,6 @@
     if (!await confirmOverlay('确认过账这张出库单？过账后将扣减库存，不能再修改。')) return;
     try { await api('/warehouse/outbound/' + id + '/post', { method: 'POST' }); toast('已过账', true); await renderOutbound(); }
     catch (e) { toast('过账失败：' + e.message); }
-  }
-  async function voidOutbound(id) {
-    const reason = await promptDialog('作废原因（必填）');
-    if (reason == null) return;
-    if (!String(reason).trim()) return toast('作废原因不能为空');
-    try { await api('/warehouse/outbound/' + id + '/void', { method: 'POST', body: JSON.stringify({ reason: String(reason).trim() }) }); toast('已作废', true); await renderOutbound(); }
-    catch (e) { toast('作废失败：' + e.message); }
   }
   async function delOutbound(id) {
     if (!await confirmOverlay('删除这张草稿出库单？')) return;
@@ -1890,6 +1968,10 @@
           '<button class="sm primary" data-act="Warehouse.shipTransfer" data-args="' + escAttr(JSON.stringify([o.id])) + '">发出</button> ' : '') +
         (o.status === 'draft' && canWrite() && !o.source_id ?
           '<button class="sm ghost" data-act="Warehouse.delTransfer" data-args="' + escAttr(JSON.stringify([o.id])) + '">删除</button> ' : '') +
+        // 2026-12-28（走查 M-13）：草稿补齐「编辑 / 作废」（与删除同为草稿可写，权限同 canWrite）
+        (o.status === 'draft' && canWrite() && !o.source_id ?
+          '<button class="sm ghost" data-act="Warehouse.openTransferForm" data-args="' + escAttr(JSON.stringify([o.id])) + '">编辑</button> ' +
+          '<button class="sm ghost" data-act="Warehouse.voidTransfer" data-args="' + escAttr(JSON.stringify([o.id])) + '">作废</button> ' : '') +
         // 已发出/已接收不可作废：撤销请创建反向调拨单
         (o.status === 'shipped' && canPost() ?
           '<button class="sm primary" data-act="Warehouse.receiveTransfer" data-args="' + escAttr(JSON.stringify([o.id])) + '">接收</button> ' : '') +
@@ -1974,14 +2056,31 @@
 
   function blankTrRow() { return { material_id: null, qty: '', from_location_id: null, to_location_id: null, remark: '' }; }
 
-  async function openTransferForm() {
+  async function openTransferForm(id) {
     S.form = {
-      kind: 'transfer',
+      kind: 'transfer', id: null,
       from_warehouse_id: (S.whs.find(w => w.is_active && (w.owner_type || 'self') === 'self') || {}).id,
       to_warehouse_id: (S.whs.filter(w => w.is_active && (w.owner_type || 'self') === 'self')[1] || {}).id,
       remark: '', rows: [blankTrRow()],
       avail: [], fromLocs: [], toLocs: [], fromLocEnabled: false, toLocEnabled: false,
     };
+    // 2026-12-28（走查 M-13）：传 id = 编辑草稿调拨单（后端 PATCH /warehouse/transfers/{id} 早已支持）
+    if (id) {
+      try {
+        const o = await api('/warehouse/transfers/' + id);
+        S.form = {
+          kind: 'transfer', id: o.id,
+          from_warehouse_id: o.from_warehouse_id, to_warehouse_id: o.to_warehouse_id,
+          remark: o.remark || '',
+          rows: (o.items && o.items.length ? o.items.map(x => ({
+            material_id: x.material_id, qty: x.qty,
+            from_location_id: x.from_location_id || null, to_location_id: x.to_location_id || null,
+            remark: x.remark || '',
+          })) : [blankTrRow()]),
+          avail: [], fromLocs: [], toLocs: [], fromLocEnabled: false, toLocEnabled: false,
+        };
+      } catch (e) { return toast('加载失败：' + e.message); }
+    }
     await hydrateTransferContext();
     renderTransferForm();
   }
@@ -2008,7 +2107,7 @@
       '<td><button class="sm ghost" title="删除本行" data-act="Warehouse.delTrRow" data-args="' + escAttr(JSON.stringify([i])) + '">删</button></td>' +
       '</tr>').join('');
 
-    openModal('<div class="d-flex u-g10 u-aic u-mb10"><b>新建调拨单</b><span class="fx1"></span>' +
+    openModal('<div class="d-flex u-g10 u-aic u-mb10"><b>' + (f.id ? '编辑调拨单' : '新建调拨单') + '</b><span class="fx1"></span>' +
       '<button class="sm ghost" data-act="Common.closeModal">取消</button>' +
       '<button class="sm primary" data-act="Warehouse.saveTransfer">保存草稿</button></div>' +
       '<div class="d-flex u-g10 u-aic u-fww u-mb10">' +
@@ -2017,6 +2116,7 @@
       '<label class="d-flex u-g6 u-aic">调入 <select id="tr_tw" class="u-w200" data-ev="change" data-act="Warehouse.onTransferWarehouseChange">' +
         // 调入排除调出仓（2026-12-10）：同仓调拨保存时必被拒，列出来只是让人白选一次
         whOpts(f.to_warehouse_id, true, true, f.from_warehouse_id) + '</select></label>' +
+      '<label class="d-flex u-g6 u-aic">备注 <input id="tr_remark" class="u-w220" value="' + escAttr(f.remark || '') + '"></label>' +
       '<span class="fx1"></span><button class="sm ghost" data-act="Warehouse.addTrRow">添加明细行</button></div>' +
       '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>物料（源仓可用量）</th><th class="u-w120">数量</th>' +
       (f.fromLocEnabled ? '<th class="u-w120">调出库位</th>' : '') +
@@ -2045,6 +2145,7 @@
     }));
     S.form.from_warehouse_id = Number($('#tr_fw').value) || null;
     S.form.to_warehouse_id = Number($('#tr_tw').value) || null;
+    if ($('#tr_remark')) S.form.remark = $('#tr_remark').value;
   }
 
   async function onTransferWarehouseChange() {
@@ -2067,11 +2168,14 @@
     if (!items.length) return toast('至少填写一行明细');
     if (items.some(x => !(x.qty > 0))) return toast('明细数量必须大于 0');
     try {
-      await api('/warehouse/transfers', {
-        method: 'POST',
-        body: JSON.stringify({ from_warehouse_id: f.from_warehouse_id, to_warehouse_id: f.to_warehouse_id, items }),
-      });
-      closeModal(); toast('调拨单已保存（草稿）；点「发出」后进入在途', true);
+      const payload = { from_warehouse_id: f.from_warehouse_id, to_warehouse_id: f.to_warehouse_id, remark: f.remark || null, items };
+      if (f.id) {
+        await api('/warehouse/transfers/' + f.id, { method: 'PATCH', body: JSON.stringify(payload) });
+        closeModal(); toast('调拨单已保存', true);
+      } else {
+        await api('/warehouse/transfers', { method: 'POST', body: JSON.stringify(payload) });
+        closeModal(); toast('调拨单已保存（草稿）；点「发出」后进入在途', true);
+      }
       await renderTransfer();
     } catch (e) { toast('保存失败：' + e.message); }
   }
@@ -2260,7 +2364,8 @@
 
   // ============================== 客户退回（R-0309） ==============================
   // 后端：POST /warehouse/returns（客户仓 → 自有仓，一步过账，单据是 transfer/return）。
-  // 两种物料：一物一码逐件选（必须是该客户已交付的件）；数量记账按数量填（不能标待检）。
+  // 两种物料：一物一码逐件选（必须是该客户已交付的件）；
+  // 数量记账按数量填：处置「可用」直接入可用库存，「待检」入待检量台账（检验放行后才可用，2026-12-28 M-15）。
   // kind = 'customer'（客户退回：客户仓→自有仓）| 'supplier'（采购退货：自有仓→供应商仓，R-0325）
   let _ret = null;   // { kind, party_id, wh_id, rows:[{material_id, qty, asset_ids:[]}], remark }
   let _retMatErrShown = false;   // 物料候选加载失败只 toast 一次（行内仍保留错误项）
@@ -2276,6 +2381,13 @@
       };
     }
     const isSup = _ret.kind === 'supplier';
+    // 2026-12-28（走查 H-09）：目标仓若启用库位管理（或停用/非自有）不能用于退回 —— 清空重选
+    if (_ret.to_warehouse_id) {
+      const _rw = (S.whs || []).find(w => Number(w.id) === Number(_ret.to_warehouse_id));
+      if (!_rw || !_rw.is_active || (_rw.owner_type || 'self') !== 'self' || _rw.location_enabled) {
+        _ret.to_warehouse_id = null;
+      }
+    }
     let parties = [];
     let partyErr = '';
     try {
@@ -2295,8 +2407,9 @@
         '<div class="muted u-fs12 u-mb8">' + (isSup
           ? '采购退货：自有仓扣减 → 供应商仓增加（供应商仓余额是累计销售额，退货让它向 0 靠近）。'
           + '只支持数量记账物料；一物一码退供应商需先走报废/拆解。'
-          : '退回单立即过账：客户仓扣减 → 目的仓入库。'
-          + '一物一码物料必须逐件选择（只能选该客户已交付的件）；数量物料按数量登记，不支持「待检」。') + '</div>' +
+          : '退回单立即过账：客户仓扣减 → 目的仓入库（或待检量）。'
+          + '一物一码物料必须逐件选择（只能选该客户已交付的件）；数量物料按数量登记：'
+          + '处置「可用」直接进可用库存，处置「待检」进入待检量台账（不计入可用，需在库存总览「检验放行」后才可出库/调拨/组装）。') + '</div>' +
         (partyErr
           ? '<div class="err u-mb6">' + (isSup ? '供应商' : '客户') + '候选加载失败：' + esc(partyErr) +
             ' <button class="sm ghost" data-act="Warehouse.renderReturns">重试</button></div>'
@@ -2305,9 +2418,10 @@
           '<label class="u-fs12">' + (isSup ? '供应商' : '客户') + '</label><select id="rt_cust" class="u-w220"' +
             ' data-act="Warehouse.onRetCustomer" data-ev="change" data-args="[&quot;$el&quot;]">' +
             '<option value="">' + (partyErr ? '加载失败' : (isSup ? '请选择供应商' : '请选择客户')) + '</option>' + custOpts + '</select>' +
-          '<label class="u-fs12">退回入库仓</label><select id="rt_wh" class="u-w200"' +
+          '<label class="u-fs12">' + (isSup ? '退货出库仓' : '退回入库仓') + '</label><select id="rt_wh" class="u-w200"' +
             ' data-act="Warehouse.onRetWh" data-ev="change" data-args="[&quot;$el&quot;]">' +
-            whOpts(_ret.to_warehouse_id, true, true) + '</select>' +
+            (whOpts(_ret.to_warehouse_id, true, true, null, true) ||
+              '<option value="">（无可用仓库：启用了库位管理的仓库不支持退回，请先关闭库位管理）</option>') + '</select>' +
         '</div>' +
         '<div class="u-mt10"><table class="tbl"><thead><tr>' +
           '<th class="u-w320">物资</th><th class="u-w120">数量</th><th>实物码（一物一码必选）</th>' +
@@ -2439,7 +2553,7 @@
     const whId = Number($('#rt_wh').value);
     const isSup = _ret.kind === 'supplier';
     if (!partyId) return toast(isSup ? '请选择供应商' : '请选择客户');
-    if (!whId) return toast('请选择退回入库仓');
+    if (!whId) return toast(isSup ? '请选择退货出库仓' : '请选择退回入库仓');
     const items = [];
     for (let i = 0; i < _ret.rows.length; i++) {
       const r = _ret.rows[i];
@@ -3191,7 +3305,8 @@
     S.stWbIssues = issues;
     S.stWbWh = Number(o.warehouse_id) || null;   // F4-01：库位问题处理必须用盘点单自己的仓
 
-    const editable = ["draft", "counting", "recheck"].indexOf(o.status) >= 0 && canWrite();
+    // 2026-12-28（走查 H-10）：recheck（待复盘）只能走「复盘录数」；工作台 scan/resolve 后端只认 draft/counting
+    const editable = ["draft", "counting"].indexOf(o.status) >= 0 && canWrite();
     // 库位下拉（仅该仓启用库位时）
     let locOpts = "";
     if (o.location_enabled) {
@@ -3400,16 +3515,16 @@
   }
 
   async function postStocktake(id) {
-    if (!await confirmOverlay('确认审核调账？将按实盘数调整库存，此操作不可撤销（已调账的盘点单不能作废）。')) return;
+    if (!await confirmOverlay('确认审核调账？将按实盘数调整库存，此操作不可撤销（已过账的盘点单不能作废）。')) return;
     try {
       await api('/warehouse/stocktakes/' + id + '/post', { method: 'POST' });
-      toast('已调账', true); await renderStocktake();
+      toast('已过账', true); await renderStocktake();
     } catch (e) {
       if (String(e.message).indexOf('未录入') >= 0) {
         if (await confirmOverlay(e.message + '\n\n是否确认「未录入的行按账面数处理」并继续调账？')) {
           try {
             await api('/warehouse/stocktakes/' + id + '/post?allow_unlisted=true', { method: 'POST' });
-            toast('已调账（未录入行按账面数）', true); await renderStocktake();
+            toast('已过账（未录入行按账面数）', true); await renderStocktake();
           } catch (e2) { toast('调账失败：' + e2.message); }
         }
       } else { toast('调账失败：' + e.message); }
@@ -3477,8 +3592,11 @@
           esc(m.name) + '</option>').join('') + '</select></label>' +
       '</div>' +
       '<div class="d-flex u-g10 u-fww u-mb10">' +
+      // 2026-12-28（走查 H-11）：后端 v4 起不再接受「其他」所有者（必 400）⇒ 下拉只留三类；
+      // 存量「其他」仓只读回显一个禁用项（不提供再选入口）。
       '<label class="d-flex u-g6 u-aic">所有者 <select id="whf_owner" class="u-w160">' +
-        [['self','自有'],['customer','客户'],['supplier','供应商'],['other','其他']].map(([v,t])=>
+        (w.owner_type==='other' ? '<option value="other" selected disabled>其他（历史存量，不可再选）</option>' : '') +
+        [['self','自有'],['customer','客户'],['supplier','供应商']].map(([v,t])=>
           '<option value="'+v+'"'+(w.owner_type===v?' selected':'')+'>'+t+'</option>').join('') +
       '</select></label>' +
       '<label class="d-flex u-g6 u-aic u-dn" id="whf_cust_box">客户 <select id="whf_cust" class="u-w200"></select></label>' +
@@ -3628,15 +3746,16 @@
     render, ensureReady, setTab, applyStockFilter, openMoves,
     applyMovesFilter, exportMoves,
     exportStock, openStockImport, doStockImport, afterStockImport, exportStocktake, printDoc,
+    openPendingRelease, submitPendingRelease,
     setStockView, applyKitsFilter, toggleKitTree,
     openReconcile, applyReconcileGroup,
     openCustomerSummary, loadCustomerSummary,
     openSupplierSummary, loadSupplierSummary,
     applyInboundFilter, openInboundForm, openInboundDetail, addIbRow, delIbRow, onIbWarehouseChange, saveInbound,
-    editInbound, postInbound, voidInbound, delInbound,
+    editInbound, postInbound, delInbound,
     applyOutboundFilter, openOutboundForm, openOutboundDetail, editOutbound, addObRow, delObRow, onObWarehouseChange, onObBizChange, onObCustomerChange,
     onObMaterial, pickObAssets, confirmObAssets, cancelObAssets, saveOutbound,
-    postOutbound, voidOutbound, delOutbound,
+    postOutbound, delOutbound,
     applyTransferFilter, openTransferDetail, openTransit, openTransferForm, addTrRow, delTrRow,
     onTransferWarehouseChange, saveTransfer, shipTransfer, receiveTransfer, voidTransfer, delTransfer,
     applyStocktakeFilter, openStocktakeDetail, openStocktakeForm, onStWarehouseChange, onStScopeChange,

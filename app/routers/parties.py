@@ -97,13 +97,11 @@ async def update_customer(cid: int, payload: schemas.CustomerUpdate, db: AsyncSe
     if not c:
         raise HTTPException(status_code=404, detail="客户不存在")
     data = payload.model_dump(exclude_unset=True)
-    new_code = data.get("code")
+    # 2026-12-28（走查 L-01）：编码由后端自动分配、界面只读展示 ⇒ PATCH 不得改编码
+    # （此前允许改码，属界面与接口能力不一致的隐性后门）。
+    new_code = data.pop("code", None)
     if new_code is not None and new_code != c.code:
-        dup = await db.scalar(
-            select(models.Customer).where(models.Customer.code == new_code, models.Customer.id != cid)
-        )
-        if dup:
-            raise HTTPException(status_code=400, detail="客户编码已存在")
+        raise HTTPException(status_code=400, detail="客户编码由系统自动分配，不可修改")
     for k, v in data.items():
         setattr(c, k, v)
     await db.commit()
@@ -189,13 +187,10 @@ async def update_supplier(sid: int, payload: schemas.SupplierUpdate, db: AsyncSe
     if not s:
         raise HTTPException(status_code=404, detail="供应商不存在")
     data = payload.model_dump(exclude_unset=True)
-    new_code = data.get("code")
+    # 2026-12-28（走查 L-01）：与客户侧同口径 —— 编码自动分配，PATCH 不可改码。
+    new_code = data.pop("code", None)
     if new_code is not None and new_code != s.code:
-        dup = await db.scalar(
-            select(models.Supplier).where(models.Supplier.code == new_code, models.Supplier.id != sid)
-        )
-        if dup:
-            raise HTTPException(status_code=400, detail="供应商编码已存在")
+        raise HTTPException(status_code=400, detail="供应商编码由系统自动分配，不可修改")
     for k, v in data.items():
         setattr(s, k, v)
     await db.commit()
@@ -265,6 +260,26 @@ async def _clear_party_defaults(db: AsyncSession, customer_id: Optional[int],
     await db.execute(stmt)
 
 
+async def _promote_party_default(db: AsyncSession, customer_id: Optional[int],
+                                 supplier_id: Optional[int], *, exclude_id: int) -> None:
+    """停用/删除默认地址后，把同主体另一条启用地址提升为默认（走查 L-02）。
+
+    此前停用唯一默认地址后，主体会停在「有启用地址但没有默认」的悬空态：
+    地址簿里看不出哪条是默认、下单对照也没了落点。这里按「已有默认优先，否则最早启用行」补位。
+    """
+    cond = (models.PartyAddress.customer_id == customer_id) if customer_id \
+        else (models.PartyAddress.supplier_id == supplier_id)
+    other = await db.scalar(
+        select(models.PartyAddress).where(
+            cond,
+            models.PartyAddress.is_active.is_(True),
+            models.PartyAddress.id != exclude_id,
+        ).order_by(models.PartyAddress.is_default.desc(), models.PartyAddress.id).limit(1)
+    )
+    if other is not None and not other.is_default:
+        other.is_default = True
+
+
 @router.get("/party-addresses", response_model=List[schemas.PartyAddressRead],
             dependencies=[Depends(require_permission("party:read"))])
 async def list_party_addresses(
@@ -314,7 +329,14 @@ async def create_party_address(payload: schemas.PartyAddressCreate,
         select(func.count(models.PartyAddress.id)).where(
             cond, models.PartyAddress.is_active.is_(True))
     ) or 0
-    is_default = bool(payload.is_default) or existing == 0
+    # 2026-12-28（走查 L-02）：不仅「首条自动默认」——若该主体当前没有任何启用的默认
+    # （历史遗留 0 默认态），新条也自动补位，避免继续悬空。
+    has_default = await db.scalar(
+        select(func.count(models.PartyAddress.id)).where(
+            cond, models.PartyAddress.is_active.is_(True),
+            models.PartyAddress.is_default.is_(True))
+    ) or 0
+    is_default = bool(payload.is_default) or existing == 0 or not has_default
     if is_default:
         await _clear_party_defaults(db, cid, sid)
 
@@ -343,18 +365,31 @@ async def update_party_address(aid: int, payload: schemas.PartyAddressUpdate,
     if addr is None:
         raise HTTPException(404, "地址条目不存在")
     data = payload.model_dump(exclude_unset=True)
+    was_default = bool(addr.is_default)
+    new_active = bool(data.get("is_active", addr.is_active))
 
     if data.get("is_default") is True:
         # B5-42：停用地址不得占默认位（唯一索引不看 is_active）；同次 PATCH 显式启用的除外
-        if not data.get("is_active", addr.is_active):
+        if not new_active:
             raise HTTPException(400, "停用的地址不能设为默认地址，请先启用再设默认")
         await _clear_party_defaults(db, addr.customer_id, addr.supplier_id, exclude_id=addr.id)
+    elif data.get("is_default") is False and was_default and new_active:
+        # 2026-12-28（走查 L-02）：编辑时直接取消当前默认 ⇒ 主体变 0 默认（悬空态）。
+        # 不静默改选别的地址（会背着用户换默认），明确提示改走「把另一条设默认」。
+        raise HTTPException(
+            status_code=400,
+            detail="每个往来单位需保留一个默认地址：不能直接取消默认；请先在地址簿把另一条启用地址设为默认",
+        )
+    deactivating_default = (data.get("is_active") is False and was_default)
     if data.get("is_active") is False:
         data["is_default"] = False
     if data.get("address") is not None:
         data["address"] = data["address"].strip()
     for k, v in data.items():
         setattr(addr, k, v)
+    if deactivating_default:
+        await db.flush()   # 先落「本行已让出默认位」，再提升另一条（否则撞每主体一个默认的唯一索引）
+        await _promote_party_default(db, addr.customer_id, addr.supplier_id, exclude_id=addr.id)
     await db.commit()
     await db.refresh(addr)
     return _pa_read(addr)
@@ -362,11 +397,18 @@ async def update_party_address(aid: int, payload: schemas.PartyAddressUpdate,
 
 @router.delete("/party-addresses/{aid}", dependencies=[Depends(require_permission("party:write"))])
 async def delete_party_address(aid: int, db: AsyncSession = Depends(get_db)):
-    """停用地址条目（不物理删：历史单据通过外键引用它，删了会 RESTRICT 报错）。"""
+    """停用地址条目（不物理删：历史单据通过外键引用它，删了会 RESTRICT 报错）。
+
+    停用的是默认地址时，自动把另一条启用地址提升为默认（走查 L-02）。
+    """
     addr = await db.get(models.PartyAddress, aid)
     if addr is None:
         raise HTTPException(404, "地址条目不存在")
+    was_default = bool(addr.is_default)
     addr.is_active = False
     addr.is_default = False   # 释放「每主体一个默认」的唯一索引位
+    await db.flush()
+    if was_default:
+        await _promote_party_default(db, addr.customer_id, addr.supplier_id, exclude_id=addr.id)
     await db.commit()
     return {"ok": True, "id": aid, "is_active": False}

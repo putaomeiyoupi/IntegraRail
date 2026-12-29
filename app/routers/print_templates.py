@@ -102,6 +102,7 @@ async def list_print_templates(
     response: Response,
     form: Optional[str] = None,
     print_content: Optional[str] = None,
+    include_inactive: bool = Query(False, description="含已停用模板（模板编辑器用；打印页默认只取在用）"),
     limit: int = Query(default=100, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
@@ -121,6 +122,9 @@ async def list_print_templates(
         stmt = stmt.where(models.PrintTemplate.form == form)
     if print_content:
         stmt = stmt.where(models.PrintTemplate.print_content == print_content)
+    # 2026-12-28（走查 M-18）：默认只回在用模板（打印页候选）；停用项仅编辑器 include_inactive=1 可见
+    if not include_inactive:
+        stmt = stmt.where(models.PrintTemplate.is_active.is_(True))
     rows = await paginate(db, stmt, response=response, limit=limit, offset=offset)
     return [_read(t) for t in rows]
 
@@ -164,8 +168,15 @@ async def update_print_template(
         tpl.name = data["name"]
     if "config" in data and data["config"] is not None:
         tpl.config = data["config"]
-    if "is_default" in data:
-        tpl.is_default = bool(data["is_default"])
+    # 2026-12-28（走查 M-18）：停用/启用切换；停用即清默认；已停用不得设为默认
+    new_active = bool(data["is_active"]) if data.get("is_active") is not None else bool(tpl.is_active)
+    new_default = bool(data["is_default"]) if "is_default" in data and data["is_default"] is not None else bool(tpl.is_default)
+    if new_default and not new_active:
+        raise HTTPException(status_code=400, detail="已停用的模板不能设为默认，请先启用")
+    if not new_active:
+        new_default = False
+    tpl.is_active = new_active
+    tpl.is_default = new_default
     if payload.clear_bg or ("bg" in data and not data["bg"]):
         _clear_bg(tpl.bg_key)
         tpl.bg_key = None
@@ -178,19 +189,23 @@ async def update_print_template(
     return _read(tpl)
 
 
-@router.delete("/{tid}", summary="删除打印模板")
+@router.delete("/{tid}", summary="停用打印模板（软停用，保留历史引用）")
 async def delete_print_template(
     tid: int,
     db: AsyncSession = Depends(get_db),
     _: models.User = Depends(require_permission("print_template_edit")),
 ):
+    """2026-12-28（走查 M-18）：由硬删改为**软停用**（保留底图与历史 print_logs 引用可追溯）。
+
+    停用同时清 is_default（该打印内容回落到「系统默认」模板）；重新启用走 PUT {is_active:true}。
+    """
     tpl = await db.get(models.PrintTemplate, tid)
     if not tpl:
         raise HTTPException(status_code=404, detail="打印模板不存在")
-    _clear_bg(tpl.bg_key)
-    await db.delete(tpl)
+    tpl.is_active = False
+    tpl.is_default = False
     await db.commit()
-    return {"ok": True, "deleted": tid}
+    return {"ok": True, "deactivated": tid}
 
 
 # ------------------------- 打印二维码签名 / 打印日志（2026-08-26） -------------------------

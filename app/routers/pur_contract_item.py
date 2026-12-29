@@ -176,7 +176,7 @@ async def adjust_purchase_qty(
     item_id: int,
     payload: schemas.PurchaseQtyAdjustmentCreate,
     db: AsyncSession = Depends(get_db),
-    current: models.User = Depends(make_contract_item_dep("purchase:write", item_model=models.PurchaseItem)),
+    current: models.User = Depends(make_contract_item_dep("purchase:write", item_model=models.PurchaseItem, block_if_closed=True)),
 ):
     item = await db.get(models.PurchaseItem, item_id)
     if not item or item.deleted_at is not None:
@@ -253,7 +253,7 @@ async def list_purchase_adjustments(item_id: int,
 
 
 # ------------------------- 明细删除（进度核验 + 关联记录严格拦截） -------------------------
-@router.delete("/items/{item_id}", dependencies=[Depends(make_contract_item_dep("purchase:write", item_model=models.PurchaseItem))])
+@router.delete("/items/{item_id}", dependencies=[Depends(make_contract_item_dep("purchase:write", item_model=models.PurchaseItem, block_if_closed=True))])
 async def delete_purchase_item(item_id: int, db: AsyncSession = Depends(get_db)):
     """软删采购明细（0097 / R-0232 P2：主语义=软删，不物理删；与供货侧同口径）。
 

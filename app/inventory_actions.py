@@ -348,6 +348,23 @@ class StockResult:
     move: Optional[models.StockMove] = None
 
 
+@dataclass
+class PendingResult:
+    """一次待检量动作的结果（M-15）。
+
+    ``qty``/``amount`` 是本次进出待检量的数量与成本；``pending_*`` 是变动后待检结存；
+    ``available_*`` 是变动后**可用**结存（待检入库时不变，检验放行时增加）。
+    """
+    qty: Decimal
+    amount: Decimal
+    unit_cost: Decimal
+    pending_qty: Decimal
+    pending_amount: Decimal
+    available_qty: Decimal = _ZERO
+    available_amount: Decimal = _ZERO
+    log_id: Optional[int] = None
+
+
 def _check_doc_item_assets(
     assets: Sequence[models.InventoryAsset], qty: Decimal, *, need: bool, label: str,
 ) -> None:
@@ -633,6 +650,129 @@ async def stock_adjust(
     return StockResult(_ZERO, da, _q6(unit_cost or 0), _q4(bal.qty), new_a, [], move)
 
 
+async def pending_in(
+    db: AsyncSession, *,
+    warehouse: models.Warehouse,
+    material_id: int,
+    qty,
+    amount: Any = None,
+    unit_cost: Any = None,
+    biz_type: str = "in_return_pending",
+    doc_type: Optional[str] = None,
+    doc_id: Optional[int] = None,
+    doc_no: Optional[str] = None,
+    doc_item_id: Optional[int] = None,
+    user_id: Optional[int] = None,
+    remark: Optional[str] = None,
+) -> PendingResult:
+    """**待检量入库**（唯一入口，M-15）：数量物料退回处置=待检时调用。
+
+    只增加 ``stock_balances.pending_qty/pending_amount``，**不动可用 qty/amount**，
+    因此不写 ``stock_moves``（可用余额无变动），只写 ``stock_pending_logs``；
+    待检货不能出库/调拨/组装/预留，检验放行走 ``pending_release``。
+    """
+    q = _q4(qty)
+    if q <= 0:
+        raise InvalidError("待检入库数量必须大于 0")
+    mid, wid = int(material_id), int(warehouse.id)
+    mat = await db.get(models.Material, mid)
+    if mat is None:
+        raise InvalidError(f"物料不存在：id={mid}")
+    if (mat.tracking_mode or "quantity") == "serial":
+        raise InvalidError(f"「{mat.name}」是一物一码物料，不使用待检量台账（走资产状态 pending_inspection）")
+
+    amt = _q2(amount) if amount is not None else _q2(_d(unit_cost) * q)
+    uc = _q6(unit_cost) if unit_cost is not None else (_q6(_d(amt) / q) if q else _ZERO)
+    await ensure_balance_rows(db, wid, [(mid, None)])
+    bal = await lock_balance(db, wid, mid, None)
+    new_pq = _q4(_d(bal.pending_qty) + q)
+    new_pa = _q2(_d(bal.pending_amount) + amt)
+    bal.pending_qty, bal.pending_amount = new_pq, new_pa
+    log = models.StockPendingLog(
+        warehouse_id=wid, material_id=mid, biz_type=biz_type,
+        qty_delta=q, amount_delta=amt, unit_cost=uc,
+        balance_qty=new_pq, balance_amount=new_pa,
+        doc_type=doc_type, doc_id=doc_id, doc_no=doc_no, doc_item_id=doc_item_id,
+        operator_id=user_id, remark=remark,
+    )
+    db.add(log)
+    await db.flush()
+    return PendingResult(
+        qty=q, amount=amt, unit_cost=uc, pending_qty=new_pq, pending_amount=new_pa,
+        available_qty=_q4(bal.qty), available_amount=_q2(bal.amount), log_id=int(log.id),
+    )
+
+
+async def pending_release(
+    db: AsyncSession, *,
+    warehouse: models.Warehouse,
+    material_id: int,
+    qty,
+    biz_type: str = "inspect_release",
+    doc_type: str = "pending",
+    doc_id: Optional[int] = None,
+    doc_no: Optional[str] = None,
+    user_id: Optional[int] = None,
+    remark: Optional[str] = None,
+) -> PendingResult:
+    """**检验放行**（M-15）：待检量 → 可用库存。
+
+    1. 从 ``pending_qty/pending_amount`` 按待检均价扣减（整批放行带走全部尾差金额）；
+    2. 写一条 ``stock_pending_logs`` 负数流水（待检台账，留给审计）；
+    3. 调 ``stock_in`` 把该批成本计入可用余额并写 ``stock_moves``（biz_type=inspect_release）。
+    """
+    q = _q4(qty)
+    if q <= 0:
+        raise InvalidError("检验放行数量必须大于 0")
+    mid, wid = int(material_id), int(warehouse.id)
+    mat = await db.get(models.Material, mid)
+    if mat is None:
+        raise InvalidError(f"物料不存在：id={mid}")
+    if (mat.tracking_mode or "quantity") == "serial":
+        raise InvalidError(f"「{mat.name}」是一物一码物料，不使用待检量台账（走资产状态 pending_inspection）")
+
+    await ensure_balance_rows(db, wid, [(mid, None)])
+    bal = await lock_balance(db, wid, mid, None)
+    pq, pa = _d(bal.pending_qty), _d(bal.pending_amount)
+    if pq <= 0 or pq < q:
+        raise InvalidError(
+            f"待检量不足：{mat.name} 当前待检 {pq:g}，本次放行 {q:g}"
+        )
+    if q == pq:
+        out_amt = _q2(pa)
+        new_pq, new_pa = _ZERO, _ZERO
+    else:
+        out_amt = _q2(pa / pq * q)
+        new_pq = _q4(pq - q)
+        new_pa = _q2(pa - out_amt)
+        if new_pq == 0:
+            out_amt, new_pa = _q2(pa), _ZERO
+    uc = _q6(out_amt / q) if q else _ZERO
+    bal.pending_qty, bal.pending_amount = new_pq, new_pa
+    await db.flush()
+    log = models.StockPendingLog(
+        warehouse_id=wid, material_id=mid, biz_type=biz_type,
+        qty_delta=-q, amount_delta=-out_amt, unit_cost=uc,
+        balance_qty=new_pq, balance_amount=new_pa,
+        doc_type=None, doc_id=None, doc_no=None, doc_item_id=None,
+        operator_id=user_id, remark=remark,
+    )
+    db.add(log)
+    await db.flush()
+    res = await stock_in(
+        db, warehouse=warehouse, location_id=None, material_id=mid, qty=q,
+        amount=out_amt, unit_cost=uc, biz_type=biz_type,
+        doc_type=doc_type, doc_id=(int(log.id) if doc_id is None else int(doc_id)),
+        doc_no=doc_no, doc_item_id=None, user_id=user_id,
+        remark=remark or "检验放行（待检转可用）",
+    )
+    return PendingResult(
+        qty=q, amount=out_amt, unit_cost=uc, pending_qty=new_pq, pending_amount=new_pa,
+        available_qty=_q4(res.balance_qty), available_amount=_q2(res.balance_amount),
+        log_id=int(log.id),
+    )
+
+
 async def relocate_asset(
     db: AsyncSession, asset: models.InventoryAsset, *, location_id: Optional[int],
 ) -> None:
@@ -642,9 +782,9 @@ async def relocate_asset(
 
 
 __all__ = [
-    "ASSET_ATTR_KEYS", "SERIAL_STOCK_STATUSES", "NewAssets", "StockResult",
+    "ASSET_ATTR_KEYS", "SERIAL_STOCK_STATUSES", "NewAssets", "PendingResult", "StockResult",
     "apply_in", "apply_out_normal", "apply_out_supplier", "asset_stock_snapshot",
     "avg_cost", "contracts_of_source", "default_entry_origin", "ensure_balance_rows",
-    "lock_balance", "lock_balances_sorted", "relocate_asset", "set_balance",
-    "stock_adjust", "stock_in", "stock_out",
+    "lock_balance", "lock_balances_sorted", "pending_in", "pending_release",
+    "relocate_asset", "set_balance", "stock_adjust", "stock_in", "stock_out",
 ]

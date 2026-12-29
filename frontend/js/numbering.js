@@ -123,6 +123,7 @@ async function saveNtEdit(key){
     closeModal();
     toast(`「${upd.label}」格式已更新：${upd.format}`,true);
     if(rows.some(x=>!x.is_default)) hideNumberingBanner();   // 已非全默认 → 撤下首登横幅
+    await renderNumberingPage();   // 2026-12-28（走查 M-19）：保存后重绘列表，否则表格停在旧格式
   }catch(e){ errEl.textContent=e.message; }
 }
 

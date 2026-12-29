@@ -52,6 +52,8 @@ MOVE_BIZ_TYPES: tuple = (
     # 套装（BOM）组装：移交时递归耗用组件 / 产出成品（仅出现在移交事务内）。
     # `stock_moves.biz_type` 是 String(30) 且无 CHECK，故只需登记常量。
     "out_assemble", "in_assemble",
+    # 2026-12-28（走查 M-15）：数量物料「待检量」检验放行 → 可用库存（stock_moves 行）。
+    "inspect_release",
 )
 
 
